@@ -1,0 +1,76 @@
+# cleanroom-ai Rust pack v0.1. Install as .github/workflows/cleanroom-gate.yml.
+# The workflow, the gate scripts and the policy all come from one commit: the
+# commit this workflow file was read from (github.workflow_sha).
+name: cleanroom
+on:
+  pull_request_target:            # workflow and gate scripts come from the base repo, not from the PR
+    branches: [main]              # must be the default branch
+permissions:
+  contents: read                  # no secrets, no caches, no write scopes anywhere in this workflow
+concurrency:
+  group: cleanroom-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  PR: ${{ github.event.pull_request.number }}
+  BASE_SHA: ${{ github.workflow_sha }}                   # the commit this workflow came from; both jobs check it out
+  EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }} # logged for comparison only
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}   # both jobs check exactly this commit
+  GIT_LFS_SKIP_SMUDGE: "1"
+  CLEANROOM_RUST: "1.85.0"        # one toolchain for workspace-check and cargo-deny
+  CLEANROOM_CARGO_ROOT: "."       # directory of the workspace root Cargo.toml, relative to the repo root
+
+jobs:
+  cleanroom-diff:                 # reads git objects only; nothing from the PR is checked out or run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+      - name: Fetch the PR head, check it against the event and check that it contains the base
+        id: fetch
+        run: |
+          echo "workflow commit ${BASE_SHA}; event pull_request.base.sha ${EVENT_BASE_SHA}"
+          .github/cleanroom/fetch-pr.sh "$PR" "$BASE_SHA" "$HEAD_SHA"
+      - name: diff-scan
+        run: .github/cleanroom/diff-scan.sh "$BASE_SHA" "$HEAD_SHA"
+      - name: gap-gate
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        run: .github/cleanroom/gap-gate.sh "$HEAD_SHA"
+      - name: lock-delta
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        run: .github/cleanroom/lock-delta.sh "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  cleanroom-deps:                 # cargo touches the PR tree here: checkout keeps no credential, the fetch gets the token for one command
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Fetch the PR head with a one-shot credential and check it against the event
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "workflow commit ${BASE_SHA}; event pull_request.base.sha ${EVENT_BASE_SHA}"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            .github/cleanroom/fetch-pr.sh "$PR" "$BASE_SHA" "$HEAD_SHA" 1
+      - name: Materialise the PR tree, reject symlinks and gitlinks, neutralise tool configuration
+        run: .github/cleanroom/prepare-tree.sh "$HEAD_SHA" pr
+      - name: Install the pinned Rust toolchain for workspace-check
+        run: rustup toolchain install "$CLEANROOM_RUST" --profile minimal --no-self-update
+      - name: Check that every Cargo.toml is a member of the checked workspace
+        run: .github/cleanroom/workspace-check.sh pr
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: pr/${{ env.CLEANROOM_CARGO_ROOT }}/Cargo.toml
+          arguments: --all-features --config deny.toml   # policy from the base commit; --config is a top-level option
+          command: check
+          command-arguments: licenses sources bans
+          rust-version: ${{ env.CLEANROOM_RUST }}           # the action's image ships this version

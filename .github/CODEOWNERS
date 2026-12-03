@@ -1,0 +1,14 @@
+# FinalTools CODEOWNERS: the cleanroom-ai Rust pack v0.1 example with the owner filled in.
+# GitHub reads this file from the base branch of a pull request; the last matching line wins.
+/.github/             @yohaneowo
+.cargo/               @yohaneowo
+Cargo.toml            @yohaneowo
+Cargo.lock            @yohaneowo
+deny.toml             @yohaneowo
+rust-toolchain        @yohaneowo
+rust-toolchain.toml   @yohaneowo
+/specs/               @yohaneowo
+/specs/GAPS.md
+/AGENTS.md            @yohaneowo
+/CLAUDE.md            @yohaneowo
+/.gitattributes       @yohaneowo

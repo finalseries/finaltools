@@ -1,0 +1,25 @@
+# cleanroom-ai gate policy. Read by diff-scan.sh and prepare-tree.sh from the base commit.
+# Only a code owner changes this file. One "<key> <value>" per line.
+#
+#   spdx <expression>      a value allowed after an SPDX license tag, compared as an exact
+#                          string with the whole value (diff-scan.sh says which comment
+#                          closers it removes first). List every expression in full: "MIT"
+#                          does not allow "MIT OR Apache-2.0", and the letter case counts.
+#   copyright <holder>     a copyright holder allowed in the files a pull request changes
+#                          (exact text)
+#   license-file <path>    a file allowed to contain license text
+#   exempt <path>          a file (or a directory, ending in /) skipped by every diff-scan rule,
+#                          including the rule that a scanned file must be UTF-8 text
+#   allow-symlink <path>   a symlink prepare-tree.sh accepts; it must resolve inside the tree
+#   allow-gitlink <path>   a gitlink (submodule) prepare-tree.sh accepts
+#
+# Edit the holder and license lines for your repository before installing.
+
+spdx MIT OR Apache-2.0
+spdx MIT
+spdx Apache-2.0
+
+copyright The FinalTools contributors
+
+license-file LICENSE-MIT
+license-file LICENSE-APACHE
