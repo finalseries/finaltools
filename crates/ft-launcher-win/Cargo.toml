@@ -1,0 +1,11 @@
+[package]
+name = "ft-launcher-win"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Windows adapters for the launcher: window, input, rendering, sources, launching."
+
+[dependencies]
+ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }

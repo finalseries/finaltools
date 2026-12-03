@@ -1,7 +1,25 @@
 [package]
 name = "finaltools"
 version = "0.0.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
-description = "Placeholder package: gives the dependency gate a workspace to check until the implementation starts."
+description = "FinalTools: summon a search box with a hotkey and open local apps, files and folders."
+
+[dependencies]
+ft-launcher-core = { path = "crates/ft-launcher-core", version = "0.0.0" }
+ft-launcher-win = { path = "crates/ft-launcher-win", version = "0.0.0" }
+
+[workspace]
+members = ["crates/ft-launcher-core", "crates/ft-launcher-win"]
+resolver = "3"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+codegen-units = 1
+lto = true
