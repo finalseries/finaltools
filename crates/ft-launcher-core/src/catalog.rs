@@ -112,8 +112,18 @@ pub enum RawTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanOutcome {
     Ok(Vec<RawItem>),
+    /// The folder was read, but these shortcut files in it could not be: each keeps the item it gave in an
+    /// earlier scan, if any, and the source is scanned again later (REQ-27).
+    Partial { items: Vec<RawItem>, unreadable: Vec<String> },
     Failed,
     TimedOut,
+}
+
+impl ScanOutcome {
+    /// Whether the source should be scanned again soon.
+    pub fn needs_retry(&self) -> bool {
+        !matches!(self, ScanOutcome::Ok(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,17 +165,32 @@ impl CatalogBuilder {
         CatalogBuilder::default()
     }
 
-    /// `Ok` replaces that source's items; `Failed` and `TimedOut` keep the previous ones (REQ-27).
+    /// `Ok` replaces that source's items; `Partial` replaces them too but keeps the earlier items of the files
+    /// that could not be read; `Failed` and `TimedOut` keep the previous ones (REQ-27). A source never loses an
+    /// item because one of its files could not be read.
     pub fn apply(&mut self, source: SourceId, outcome: ScanOutcome) {
         match outcome {
             ScanOutcome::Ok(items) => {
                 self.items.insert(source, items);
                 self.health.insert(source, SourceHealth::Fresh);
             }
+            ScanOutcome::Partial { mut items, unreadable } => {
+                let unreadable: std::collections::HashSet<&str> = unreadable.iter().map(String::as_str).collect();
+                if let Some(old) = self.items.get(&source) {
+                    items.extend(old.iter().filter(|it| it.file.as_deref().is_some_and(|f| unreadable.contains(f))).cloned());
+                }
+                self.items.insert(source, items);
+                self.health.insert(source, SourceHealth::Stale);
+            }
             ScanOutcome::Failed | ScanOutcome::TimedOut => {
                 self.health.insert(source, SourceHealth::Stale);
             }
         }
+    }
+
+    /// The items the source holds now.
+    pub fn items(&self, source: SourceId) -> &[RawItem] {
+        self.items.get(&source).map_or(&[], Vec::as_slice)
     }
 
     pub fn health(&self, source: SourceId) -> SourceHealth {

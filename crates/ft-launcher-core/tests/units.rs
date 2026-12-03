@@ -192,3 +192,33 @@ fn layout_slots_agree_with_hit_testing() {
         assert_eq!(window_height(&p, 100), p.max_height);
     }
 }
+
+/// REQ-27: a shortcut file that could not be read keeps the item it gave before; the others are replaced as
+/// usual, and a file that never gave an item adds none.
+#[test]
+fn an_unreadable_shortcut_keeps_its_previous_item() {
+    use ft_launcher_core::catalog::{CatalogBuilder, RawItem, RawTarget, ScanOutcome, SourceHealth, SourceId};
+    let item = |file: &str, name: &str| RawItem {
+        source: SourceId::StartMenuUser,
+        file: Some(file.into()),
+        display_name: name.into(),
+        target: RawTarget::File { path: format!("C:/Apps/{name}.exe"), arguments: String::new(), working_dir: String::new() },
+    };
+    let s = SourceId::StartMenuUser;
+    let mut b = CatalogBuilder::new();
+    b.apply(s, ScanOutcome::Ok(vec![item("m/a.lnk", "Alpha"), item("m/b.lnk", "Beta")]));
+    b.apply(
+        s,
+        ScanOutcome::Partial { items: vec![item("m/a.lnk", "Alpha"), item("m/c.lnk", "Gamma")], unreadable: vec!["m/b.lnk".into(), "m/d.lnk".into()] },
+    );
+    let mut names: Vec<&str> = b.items(s).iter().map(|i| i.display_name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(b.health(s), SourceHealth::Stale);
+    assert!(ScanOutcome::Partial { items: Vec::new(), unreadable: Vec::new() }.needs_retry());
+    // Once it reads again, the file's item is the one read now.
+    b.apply(s, ScanOutcome::Ok(vec![item("m/a.lnk", "Alpha"), item("m/b.lnk", "Beta 2")]));
+    let names: Vec<&str> = b.items(s).iter().map(|i| i.display_name.as_str()).collect();
+    assert_eq!(names, ["Alpha", "Beta 2"]);
+    assert_eq!(b.health(s), SourceHealth::Fresh);
+}
