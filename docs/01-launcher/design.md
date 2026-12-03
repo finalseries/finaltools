@@ -39,13 +39,20 @@ workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate ru
   (a file never read before adds nothing), the other files are taken as read, and the source counts as stale
   and is tried again on the retry schedule. Each build filters
   (REQ-21, REQ-22), dedupes (REQ-24), analyses names and publishes an immutable `Arc<CatalogSnapshot>`. The UI
-  thread only ever reads a snapshot.
+  thread only ever reads a snapshot. A scan that leaves a source's items and health as they were publishes
+  nothing (a build that failed is built again at the next scan), so the timed rescans of a shown window cost
+  the UI thread nothing. On a new snapshot the UI thread rebuilds its search set and prunes the icon cache;
+  the pruning makes each user item's key once per snapshot, so it is one lookup per cached icon.
 - **Dedupe.** Items group by (display name, target identity). Two display names are the same only when they
   are the same string: REQ-24 compares names as shown, and folding is for matching a query (REQ-41), so `A`
   and `Ａ`, or `Foo` and `foo`, stay two entries. One entry per group, chosen by source order and then path, so
   the choice is the same every time. Entries that share a name but not a target get a detail line (the path)
   so the user can tell them apart (SRC-11). When grouped shortcuts differ in arguments (compared as written)
-  or start directory (compared as paths), the code stops at an open question.
+  or start directory (compared as paths), the entry is still built, shown and searchable, and remembers that
+  its shortcuts disagree. Which arguments and start directory a launch of it uses is an open question, so the
+  code stops where a launch request for that entry is built (`Entry::launch_target`) and nowhere else. The
+  session contains that stop: nothing is launched or recorded, the window stays and shows a notice that this
+  entry's launch depends on an open question, and the program goes on. "Open location" still works.
 - **User data.** User items, aliases, the pinned list (its order is the display order), the recent list (most
   recent first, no duplicates), usage history, and the remembered position. History counts successful opens
   per (folded query, entry) and in total, with a logical clock for "most recent". History is not capped:
@@ -163,6 +170,11 @@ in the specification. The event that asked for the view still completes (a summo
 next input builds the view again. Any other panic is passed on. A contained stop costs about 2 to 5
 microseconds in a release build (measured by `crates/ft-launcher-core/examples/unresolved.rs`).
 
+**A stop at a launch.** The session builds a launch request ("open" or "run as administrator") inside
+`catch_unwind` as well. When building it reaches the marker of an open question, nothing is launched, nothing
+is recorded, the window stays shown, and a notice says that this entry's launch depends on an open question in
+the specification. Any other panic is passed on.
+
 How often input ends unresolved, measured with the same example after the forms, the order and the
 common-reading rule above (release build). On CAT-A, no prefix of any M, H, R or L query reaches a stop.
 Prefixes of vector queries that are not a stated form and so find nothing: `qqy` (M-20, H-05) and `qqy`,
@@ -268,9 +280,17 @@ waiting on its handles fails, it drops its watches and waits on the wake event a
 up to 60 seconds, rescanning the sources it can no longer watch; no loop spins on a failed wait. Dropping the
 indexer stops its thread and waits for it.
 
-Stops inside the search are contained by the session (section 3). For everything else, the window procedure
-and every thread entry catch a panic, log it, and keep the process alive; a stop at any other open question
-therefore costs that one action, not the process. Every profile keeps the default unwinding panic strategy.
+Stops inside the search and at a launch are contained by the session (section 3). For everything else, a
+panic is contained at the job that raised it, logged, and the thread goes on to its next job; a guard at a
+thread's entry alone would let one panic end the thread for good. The jobs are: on the indexer, each message
+it handles, each catalog build (a build that panics sends nothing, so the last good catalog stays, and the
+next scan builds again) and each scan start, with a guard around each turn as well that pauses on the wake
+event alone (1 second, doubling up to 60) so a panic that repeats cannot spin it; on the scan and check
+workers, the scan or the checks; on the icon thread, each request; on a launch thread, its launch (a panic is
+a failed launch, so the session retires it); on the writer, each file write (a panic is a failed write, kept
+and tried again); on the log thread, each batch of lines; on the settings watch, each change; on the UI
+thread, each window message. A stop at any other open question therefore costs that one action, not the
+thread or the process. Every profile keeps the default unwinding panic strategy.
 
 **Window and input.** One top-level popup with the tool-window and topmost styles, created hidden at start and
 reused, so it has no taskbar button and no Alt+Tab entry (REQ-09). The input box is the system edit control,
@@ -280,7 +300,8 @@ process key, so they reach the input method, not the launcher (REQ-54).
 
 **Start.** Open the data folder, then the single-instance check, then the window, then settings, user data,
 monitors and the hotkey; the known-folder lookups run later on the scan workers, so nothing slow sits before
-the hotkey is registered (PERF-04). The single-instance name is derived from the canonical data folder (links,
+the hotkey is registered (PERF-04). The window is created without its name and named only after the hotkey is
+registered: the name is how a second start (or anything else) finds it, so whoever can find it can summon it. The single-instance name is derived from the canonical data folder (links,
 `.` and `..` resolved, spelling as stored, compared without case), so every spelling of one folder gives one
 instance. A second start finds the first window and asks it to summon (REQ-07), waiting up to 10 seconds for
 it to appear. A second start that cannot hand over shows the reason in a message box and exits with code 4,
@@ -493,6 +514,8 @@ benchmark names with their readings. 40 summons with the render target kept, 40 
 The software target is kept: it meets PERF-01 with a wide margin and stays under both memory limits, while the
 hardware target loads the graphics driver into the process and is over the 30 MB hidden limit. Releasing the
 render target while hidden did not lower private memory, so the design keeps it and needs no timer for it.
+The phase 4 measurement of the shipped launcher, after the whole PERF-01 to PERF-08 sequence on the benchmark
+set and this machine's real sources, found 37.9 MB private while hidden: over the 30 MB limit. Where it goes is in the phase 4 report, section 2.
 
 **Spike 3: packaged apps.** The applications folder lists 175 items, 49 with a package family name; every
 item whose id has the form `family!app` is among them. Calculator is found by its application id
