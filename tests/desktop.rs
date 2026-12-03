@@ -330,6 +330,31 @@ fn l07_search_local_apps_off_through_the_settings_file() {
     assert_eq!(last, ["chrome.txt"], "L-07: the user file is still found");
 }
 
+/// PERF-07: the launcher executable carries a manifest asking for the segment heap, which gives freed memory
+/// back to the system (without it the default heap kept up to 15 MB of freed memory committed after use).
+#[test]
+fn the_launcher_asks_for_the_segment_heap() {
+    use ft_launcher_win::windows::core::{HSTRING, PCWSTR};
+    use ft_launcher_win::windows::Win32::Foundation::FreeLibrary;
+    use ft_launcher_win::windows::Win32::System::LibraryLoader::{
+        FindResourceW, LoadLibraryExW, LoadResource, LockResource, SizeofResource, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    };
+    let exe = env!("CARGO_BIN_EXE_finaltools");
+    // SAFETY: the executable is mapped as resources only; the resource bytes are read while it stays loaded.
+    let text = unsafe {
+        let module = LoadLibraryExW(&HSTRING::from(exe), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).expect("the executable maps");
+        // The application manifest: resource type 24, id 1.
+        let res = FindResourceW(Some(module), PCWSTR(1 as *const u16), PCWSTR(24 as *const u16));
+        assert!(!res.is_invalid(), "the executable has no application manifest");
+        let data = LoadResource(Some(module), res).expect("the manifest loads");
+        let bytes = std::slice::from_raw_parts(LockResource(data) as *const u8, SizeofResource(Some(module), res) as usize);
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let _ = FreeLibrary(module);
+        text
+    };
+    assert!(text.contains(">SegmentHeap</heapType>"), "the manifest does not ask for the segment heap: {text}");
+}
+
 /// D-01 on the monitor under the pointer: inside the work area, centred, W x scale wide.
 #[test]
 fn d01_pointer_monitor_placement() {
