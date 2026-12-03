@@ -186,8 +186,9 @@ pub fn run(opts: Options) -> i32 {
             return 4;
         }
     };
-    // The window first, so a second start finds it at once; then the settings and the hotkey (PERF-04).
-    let Some(h) = guarded("window creation", || create_windows(&opts)).flatten() else {
+    // The window first, then the settings and the hotkey (PERF-04). The window gets the name a second start
+    // finds it by only after the hotkey is registered: whoever finds it can summon it.
+    let Some(h) = guarded("window creation", create_windows).flatten() else {
         log("the launcher window could not be created");
         flush_log(Duration::from_secs(2));
         return 3;
@@ -252,6 +253,10 @@ pub fn run(opts: Options) -> i32 {
     apply(Effect::RegisterHotkey(settings.hotkey));
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
     opts.settings.attach(h.hwnd);
+    // SAFETY: naming our own window; from here a second start finds it.
+    if unsafe { SetWindowTextW(h.hwnd, &HSTRING::from(instance::window_title(&opts.data_dir))) }.is_err() {
+        log("the launcher window could not be named; a second start will not find it");
+    }
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -343,7 +348,7 @@ impl Drop for SetupGuard {
     }
 }
 
-fn create_windows(opts: &Options) -> Option<Handles> {
+fn create_windows() -> Option<Handles> {
     // SAFETY: class registration and window creation for this thread; strings outlive the calls; a failure
     // part way is undone by the guard.
     unsafe {
@@ -376,12 +381,12 @@ fn create_windows(opts: &Options) -> Option<Handles> {
             return None;
         }
         guard.classes.push(notice_class.clone());
-        let title = HSTRING::from(instance::window_title(&opts.data_dir));
-        // A tool window has no taskbar button and no Alt+Tab entry (REQ-09).
+        // A tool window has no taskbar button and no Alt+Tab entry (REQ-09). It is created without its name;
+        // `run` names it once the hotkey is registered, so nothing finds it before it can be summoned.
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             &class,
-            &title,
+            w!(""),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,

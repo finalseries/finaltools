@@ -176,6 +176,41 @@ fn a_second_start_that_cannot_hand_over_fails_visibly() {
     assert_eq!(code, Some(4), "a failure exit code");
 }
 
+/// A launcher that another process can find can be summoned: when its window first appears under its name,
+/// its hotkey is already registered (this test cannot register the same hotkey). Five starts.
+#[test]
+fn the_window_is_found_only_once_its_hotkey_is_registered() {
+    let _one = serial();
+    let _desk = Desk::new();
+    for i in 0..5 {
+        let setup = Setup::new(&format!("named{i}"));
+        setup.write_settings();
+        let child = ChildGuard::spawn(&mut setup.command());
+        let title = ft_launcher_win::instance::window_title(&setup.data);
+        let end = Instant::now() + WAIT;
+        let mut found = None;
+        while Instant::now() < end {
+            if let Some(h) = find(ft_launcher_win::instance::CLASS, &title) {
+                found = Some(h);
+                break;
+            }
+        }
+        let h = found.expect("the launcher window");
+        // SAFETY: a thread hotkey of this test process, released at once if it was granted.
+        let free = unsafe { RegisterHotKey(None, 0x3F01, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x78) }.is_ok();
+        if free {
+            // SAFETY: releasing the hotkey taken above.
+            unsafe {
+                let _ = UnregisterHotKey(None, 0x3F01);
+            }
+        }
+        assert!(!free, "start {i}: the window could be found before its hotkey was registered");
+        close(h);
+        let mut child = child;
+        child.wait_for(Duration::from_secs(5));
+    }
+}
+
 /// S-09: the hotkey is taken; the launcher starts and says so.
 #[test]
 fn s09_a_taken_hotkey_is_reported() {
