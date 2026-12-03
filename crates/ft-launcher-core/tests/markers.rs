@@ -20,9 +20,6 @@ fn rows_of(rows: &[(&str, &str)]) -> Vec<CatRow> {
     rows.iter().enumerate().map(|(i, (n, t))| CatRow { id: format!("X{i:02}"), name: n.to_string(), target: t.to_string() }).collect()
 }
 
-/// 事 reads shi or zi and no word fixes which is common. Same level, length and start: the order depends on
-/// whether "s" goes through the common reading.
-const READING_ORDER: &[(&str, &str)] = &[("计事本", "C:\\A\\a.exe"), ("记算器", "C:\\B\\b.exe")];
 const UMLAUT: &[(&str, &str)] = &[("绿色", "C:\\A\\a.exe")];
 const CASE_CHANGE: &[(&str, &str)] = &[("PowerShell", "C:\\A\\a.exe")];
 /// The first is the whole query only without its spaces and is longer than the second.
@@ -38,23 +35,6 @@ fn search_in(rows: &[(&str, &str)], q: &str) -> usize {
 fn search_with(rows: &[(&str, &str)], user: &UserData, q: &str) -> usize {
     let set = SearchSet::new(&snapshot(raw_items(&rows_of(rows))), user, &HashSet::new());
     search(&Query::parse(q).unwrap(), &set, &Default::default(), true, &mut Matcher::new()).len()
-}
-
-#[test]
-#[should_panic(expected = "GAP-01")]
-fn stops_when_order_depends_on_an_unknown_common_reading() {
-    search_in(READING_ORDER, "js");
-}
-
-#[test]
-#[should_panic(expected = "GAP-01")]
-fn stops_when_the_shown_name_depends_on_an_unknown_common_reading() {
-    // One entry, two names of one level and length: which is shown depends on the reading of 事.
-    let mut user = UserData::default();
-    let rows = [("计事本", "C:\\B\\b.exe")];
-    let key = snapshot(raw_items(&rows_of(&rows))).entries[0].key.clone();
-    user.set_aliases(&key, vec!["记算器".into()]);
-    search_with(&rows, &user, "js");
 }
 
 #[test]
@@ -196,7 +176,6 @@ fn unresolved_in_session(rows: &[(&str, &str)], q: &str, next: &str) {
 
 #[test]
 fn search_stops_end_in_the_unresolved_state() {
-    unresolved_in_session(READING_ORDER, "js", "jsb");
     unresolved_in_session(UMLAUT, "lv", "ls");
     unresolved_in_session(CASE_CHANGE, "ps", "pow");
     unresolved_in_session(WHOLE_WITHOUT_SPACES, "googlechrome", "googlechromes");
@@ -238,10 +217,6 @@ fn stops_outside_the_view_change_nothing() {
 /// The same states with the trigger taken away do not stop: the stops are narrow.
 #[test]
 fn the_same_states_without_the_trigger_do_not_stop() {
-    // Variable hit already last; other length; identical names.
-    assert_eq!(search_in(&[("记事本", "C:\\A\\a.exe"), ("计算器", "C:\\B\\b.exe")], "js"), 2);
-    assert_eq!(search_in(&[("计事本", "C:\\A\\a.exe"), ("记算器机", "C:\\B\\b.exe")], "js"), 2);
-    assert_eq!(search_in(&[("记事本", "C:\\A\\a.exe"), ("记事本", "C:\\B\\b.exe")], "js"), 2);
     assert_eq!(search_in(UMLAUT, "ls"), 1);
     assert_eq!(search_in(CASE_CHANGE, "pow"), 1);
     assert_eq!(search_in(&[("Goo gle Chrome", "C:\\A\\a.exe")], "googlechrome"), 1);

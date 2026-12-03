@@ -16,17 +16,6 @@ pub fn readings(ch: char) -> Vec<&'static str> {
     out
 }
 
-/// Where the common reading of one Han character in one name comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Basis {
-    /// The character has one reading.
-    Single,
-    /// A word in [`WORDS`] names the reading the character has in that word.
-    Word,
-    /// Several readings and no word entry: which one is common is not known.
-    CharOnly,
-}
-
 /// Words whose common readings the spec fixes: 银行 (M-24, R-09) and 音乐 (M-07, M-08). Nothing else.
 pub const WORDS: &[(&str, &[&str])] = &[("银行", &["yin", "hang"]), ("音乐", &["yin", "yue"])];
 
@@ -34,9 +23,9 @@ pub const WORDS: &[(&str, &[&str])] = &[("银行", &["yin", "hang"]), ("音乐",
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HanReadings {
     pub syllables: Box<[&'static str]>,
-    /// Index into `syllables` of the common reading; `None` when the basis is `CharOnly`.
-    pub common: Option<usize>,
-    pub basis: Basis,
+    /// Index into `syllables` of the common reading (REQ-47): the reading a word of [`WORDS`] gives the
+    /// character, and otherwise the first reading the data lists.
+    pub common: usize,
 }
 
 /// Readings for each character of `chars`; `None` for a character that has no reading.
@@ -45,11 +34,7 @@ pub fn analyse(chars: &[char]) -> Vec<Option<HanReadings>> {
         .iter()
         .map(|&c| {
             let r = readings(c);
-            match r.len() {
-                0 => None,
-                1 => Some(HanReadings { syllables: r.into(), common: Some(0), basis: Basis::Single }),
-                _ => Some(HanReadings { syllables: r.into(), common: None, basis: Basis::CharOnly }),
-            }
+            (!r.is_empty()).then(|| HanReadings { syllables: r.into(), common: 0 })
         })
         .collect();
     let mut i = 0;
@@ -64,10 +49,7 @@ pub fn analyse(chars: &[char]) -> Vec<Option<HanReadings>> {
                 for (k, s) in syl.iter().enumerate() {
                     if let Some(h) = out[i + k].as_mut() {
                         if let Some(pos) = h.syllables.iter().position(|x| x == s) {
-                            if h.basis != Basis::Single {
-                                h.common = Some(pos);
-                                h.basis = Basis::Word;
-                            }
+                            h.common = pos;
                         }
                     }
                 }

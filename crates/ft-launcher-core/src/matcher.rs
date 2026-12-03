@@ -17,7 +17,7 @@
 //! the readings, whose work is bounded by the reachable query positions per character.
 
 use crate::name::{Ch, Class, IndexedName};
-use crate::reading::{Basis, HanReadings};
+use crate::reading::HanReadings;
 use crate::text::Query;
 
 /// Answers to open questions. The determined rules have every field `false`; the search tries the other
@@ -62,11 +62,8 @@ pub struct Match {
     /// Q stands for the whole of N, but only after removing spaces or through readings. Its tier is reported
     /// as `Prefix`; which REQ-55 level it belongs to is an open question.
     pub whole_non_literal: bool,
-    /// Steps through a reading that is not the character's common reading, counting a character whose
-    /// common reading is not known as read commonly.
+    /// Steps through a reading that is not the character's common reading (REQ-47).
     pub alt: u16,
-    /// The same, counting such a character as read uncommonly: the most `alt` can be under any answer.
-    pub alt_hi: u16,
     /// Word-initial steps after the first.
     pub jumps: u16,
     /// Displayed-character index where the match starts.
@@ -75,39 +72,11 @@ pub struct Match {
     pub highlights: Vec<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Cost {
-    lo: u16,
-    hi: u16,
-}
-
-impl Cost {
-    const ZERO: Cost = Cost { lo: 0, hi: 0 };
-    fn add(self, o: Cost) -> Cost {
-        Cost { lo: self.lo.saturating_add(o.lo), hi: self.hi.saturating_add(o.hi) }
-    }
-}
-
-/// The best path's cost and the least `hi` of any path reaching the same state.
-#[derive(Clone, Copy, Debug)]
-struct St {
-    cost: Cost,
-    hi_min: u16,
-}
-
-impl St {
-    fn then(self, c: Cost) -> St {
-        St { cost: self.cost.add(c), hi_min: self.hi_min.saturating_add(c.hi) }
-    }
-    fn join(self, o: St) -> St {
-        St { cost: self.cost.add(o.cost), hi_min: self.hi_min.saturating_add(o.hi_min) }
-    }
-}
-
-/// Reachable query positions, each with its best state; reset in time proportional to what was touched.
+/// Reachable query positions, each with the fewest uncommon readings that reach it; reset in time
+/// proportional to what was touched.
 #[derive(Default)]
 struct Sparse {
-    slot: Vec<Option<St>>,
+    slot: Vec<Option<u16>>,
     keys: Vec<usize>,
 }
 
@@ -123,14 +92,9 @@ impl Sparse {
             self.slot.resize(size, None);
         }
     }
-    fn relax(&mut self, k: usize, st: St) {
+    fn relax(&mut self, k: usize, st: u16) {
         match &mut self.slot[k] {
-            Some(old) => {
-                if st.cost < old.cost {
-                    old.cost = st.cost;
-                }
-                old.hi_min = old.hi_min.min(st.hi_min);
-            }
+            Some(old) => *old = (*old).min(st),
             s @ None => {
                 *s = Some(st);
                 self.keys.push(k);
@@ -150,11 +114,9 @@ fn eq(q: char, s: char, rules: Rules) -> bool {
     q == s || (rules.umlaut_ascii && s == 'ü' && (q == 'v' || q == 'u'))
 }
 
-/// The cost of reading `r` with its `k`-th syllable (REQ-47).
-fn reading_cost(r: &HanReadings, k: usize) -> Cost {
-    let lo = u16::from(r.basis == Basis::Word && r.common != Some(k));
-    let hi = lo + u16::from(r.basis == Basis::CharOnly);
-    Cost { lo, hi }
+/// The cost of reading `r` with its `k`-th syllable: one for a reading other than the common one (REQ-47).
+fn reading_cost(r: &HanReadings, k: usize) -> u16 {
+    u16::from(r.common != k)
 }
 
 /// How many leading characters of `q` the syllable matches.
@@ -179,7 +141,7 @@ impl Matcher {
             reading_initials(q, name, rules),
             self.mixed(q, name, rules),
         ];
-        candidates.into_iter().flatten().min_by_key(|m| (m.tier, m.alt, m.alt_hi, m.jumps, m.start))
+        candidates.into_iter().flatten().min_by_key(|m| (m.tier, m.alt, m.jumps, m.start))
     }
 
     /// REQ-44: a prefix of the full readings of the Han characters from the start of N.
@@ -191,18 +153,15 @@ impl Matcher {
         let (cur, next) = (&mut self.a, &mut self.b);
         cur.reset(m + 1);
         next.reset(m + 1);
-        cur.relax(0, St { cost: Cost::ZERO, hi_min: 0 });
-        // (state, last character index, consumed every reading in full up to the last character of N)
-        let mut best: Option<(St, usize, bool)> = None;
-        let offer = |st: St, end: usize, whole: bool, best: &mut Option<(St, usize, bool)>| match best {
+        cur.relax(0, 0);
+        // (uncommon readings, last character index, consumed every reading in full up to the last character of N)
+        let mut best: Option<(u16, usize, bool)> = None;
+        let offer = |st: u16, end: usize, whole: bool, best: &mut Option<(u16, usize, bool)>| match best {
             Some((b, e, w)) => {
-                let hi_min = b.hi_min.min(st.hi_min);
-                if (whole && !*w) || (whole == *w && st.cost < b.cost) {
-                    *b = St { cost: st.cost, hi_min };
+                if (whole && !*w) || (whole == *w && st < *b) {
+                    *b = st;
                     *e = end;
                     *w = whole;
-                } else {
-                    b.hi_min = hi_min;
                 }
             }
             None => *best = Some((st, end, whole)),
@@ -215,7 +174,7 @@ impl Matcher {
                 for (k, syl) in r.syllables.iter().enumerate() {
                     let sl = syl.chars().count();
                     let common = common_len(&qc[i..], syl, rules);
-                    let st2 = st.then(reading_cost(r, k));
+                    let st2 = st.saturating_add(reading_cost(r, k));
                     if common == sl {
                         if i + sl == m {
                             offer(st2, ci, covers_name && ci + 1 == seq.len(), &mut best);
@@ -237,8 +196,7 @@ impl Matcher {
             tier: Tier::Prefix,
             form: Form::Readings,
             whole_non_literal: whole,
-            alt: st.cost.lo,
-            alt_hi: st.hi_min,
+            alt: st,
             jumps: 0,
             start: seq[0].src,
             highlights: seq[..=end].iter().map(|c| c.src).collect(),
@@ -256,7 +214,7 @@ impl Matcher {
         let (cur, next) = (&mut self.a, &mut self.b);
         cur.reset(size);
         next.reset(size);
-        cur.relax(1, St { cost: Cost::ZERO, hi_min: 0 });
+        cur.relax(1, 0);
         let mut inner = Sparse::default();
         let mut inner2 = Sparse::default();
         for part in &parts {
@@ -277,7 +235,7 @@ impl Matcher {
                         let i = k / 2;
                         // Initials: one letter per character.
                         if let Some(c) = initials_cost(&qc[i..], run, rules) {
-                            next.relax((i + run.len()) * 2, st.join(c));
+                            next.relax((i + run.len()) * 2, st.saturating_add(c));
                         }
                         // Full readings: every character in full.
                         inner.reset(m + 1);
@@ -290,7 +248,7 @@ impl Matcher {
                                 for (kk, syl) in r.syllables.iter().enumerate() {
                                     let sl = syl.chars().count();
                                     if common_len(&qc[p..], syl, rules) == sl {
-                                        inner2.relax(p + sl, s.then(reading_cost(r, kk)));
+                                        inner2.relax(p + sl, s.saturating_add(reading_cost(r, kk)));
                                     }
                                 }
                             }
@@ -320,8 +278,7 @@ impl Matcher {
             tier: Tier::Prefix,
             form: Form::Mixed,
             whole_non_literal: whole,
-            alt: st.cost.lo,
-            alt_hi: st.hi_min,
+            alt: st,
             jumps: 0,
             start: name.chars[0].src,
             highlights: name.chars.iter().map(|c| c.src).collect(),
@@ -348,7 +305,6 @@ fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
         form: Form::Literal,
         whole_non_literal,
         alt: 0,
-        alt_hi: 0,
         jumps: 0,
         start: name.flat_src[first],
         highlights,
@@ -388,7 +344,6 @@ fn word_initials(q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
         form: Form::WordInitials,
         whole_non_literal: false,
         alt: 0,
-        alt_hi: 0,
         jumps: (m - 1) as u16,
         start: seq[0].1,
         highlights: seq[..m].iter().map(|(_, s)| *s).collect(),
@@ -412,22 +367,21 @@ fn han_sequence(name: &IndexedName, rules: Rules) -> Vec<&Ch> {
 }
 
 /// The cost of `q` starting with one reading initial for each character of `run`, `None` when it does not.
-fn initials_cost(q: &[char], run: &[&Ch], rules: Rules) -> Option<St> {
+fn initials_cost(q: &[char], run: &[&Ch], rules: Rules) -> Option<u16> {
     if q.len() < run.len() {
         return None;
     }
-    let mut st = St { cost: Cost::ZERO, hi_min: 0 };
+    let mut st = 0u16;
     for (qc, ch) in q.iter().zip(run) {
         let r = ch.readings()?;
-        let costs = r
+        let best = r
             .syllables
             .iter()
             .enumerate()
             .filter(|(_, s)| s.chars().next().is_some_and(|c| eq(*qc, c, rules)))
-            .map(|(k, _)| reading_cost(r, k));
-        let best = costs.clone().min()?;
-        let hi_min = costs.map(|c| c.hi).min()?;
-        st = St { cost: st.cost.add(best), hi_min: st.hi_min.saturating_add(hi_min) };
+            .map(|(k, _)| reading_cost(r, k))
+            .min()?;
+        st = st.saturating_add(best);
     }
     Some(st)
 }
@@ -441,8 +395,7 @@ fn reading_initials(q: &Query, name: &IndexedName, rules: Rules) -> Option<Match
         tier: Tier::Prefix,
         form: Form::ReadingInitials,
         whole_non_literal: false,
-        alt: st.cost.lo,
-        alt_hi: st.hi_min,
+        alt: st,
         jumps: 0,
         start: seq[0].src,
         highlights: seq[..m].iter().map(|c| c.src).collect(),

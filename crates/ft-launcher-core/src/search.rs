@@ -5,7 +5,7 @@
 //! their order, or the name and the characters a row shows. For the questions about matching and about the
 //! level of a whole-name match, the search is run under every combination of answers that could matter for
 //! this query; when two combinations differ, it stops at the first question (in the order of the gap list)
-//! whose answer alone changes the result. The common-reading question is checked on the final order.
+//! whose answer alone changes the result.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
@@ -83,12 +83,6 @@ pub struct Hit {
     pub class: u8,
     pub learned: (u32, u64),
     pub total: u32,
-}
-
-impl Hit {
-    fn shown_name(&self) -> &str {
-        self.alias.as_deref().unwrap_or(&self.entry.name.display)
-    }
 }
 
 /// One combination of answers: bit 0 the ü spelling, bit 1 case word starts, bit 2 whole matches at the
@@ -188,30 +182,14 @@ fn find(q: &Query, item: &SearchItem, matcher: &mut Matcher) -> Found {
 }
 
 /// The entry's winning name under one combination: lowest level, then fewest word jumps, earliest start,
-/// fewest uncommon readings, display name before aliases. Checks the common-reading question between names
-/// of the same entry.
-fn winner(item: &SearchItem, found: &[Option<Match>], c: Combo, check: bool) -> Option<(usize, Match, u8)> {
+/// fewest uncommon readings, display name before aliases.
+fn winner(found: &[Option<Match>], c: Combo) -> Option<(usize, Match, u8)> {
     let (w, wm) = found
         .iter()
         .enumerate()
         .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
         .min_by_key(|(i, m)| (class(m, c), m.jumps, m.start, m.alt, *i))?;
-    let cw = class(wm, c);
-    if check {
-        let names: Vec<&IndexedName> = item.names().collect();
-        for (i, m) in found.iter().enumerate().filter_map(|(i, m)| m.as_ref().map(|m| (i, m))) {
-            if i == w || class(m, c) != cw || m.jumps != wm.jumps || m.start != wm.start {
-                continue;
-            }
-            if names[i].display == names[w].display {
-                continue;
-            }
-            if m.alt < wm.alt_hi || (m.alt == wm.alt_hi && i < w) {
-                stop_unknown_common_reading();
-            }
-        }
-    }
-    Some((w, wm.clone(), cw))
+    Some((w, wm.clone(), class(wm, c)))
 }
 
 /// Ranks the entries that match `q`. `include_apps` is the "search local apps" setting (REQ-29). A result
@@ -224,10 +202,10 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
     if whole {
         active |= WHOLE_EXACT;
     }
-    let ranked = |c: Combo, check: bool| -> Vec<Hit> {
+    let ranked = |c: Combo| -> Vec<Hit> {
         let mut hits = Vec::new();
         for (item, f) in items.iter().zip(&found) {
-            if let Some((w, m, class)) = winner(item, f.row(c & RULE_BITS), c, check) {
+            if let Some((w, m, class)) = winner(f.row(c & RULE_BITS), c) {
                 hits.push(Hit {
                     entry: item.entry.clone(),
                     alias: (w > 0).then(|| item.aliases[w - 1].text.clone()),
@@ -245,7 +223,7 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
         let mut outcomes: HashMap<Combo, Vec<Seen>> = HashMap::new();
         let mut sub = active;
         loop {
-            let seen = ranked(sub, false).into_iter().map(|h| (h.entry.key.clone(), h.alias, h.m.highlights)).collect();
+            let seen = ranked(sub).into_iter().map(|h| (h.entry.key.clone(), h.alias, h.m.highlights)).collect();
             outcomes.insert(sub, seen);
             if sub == 0 {
                 break;
@@ -258,53 +236,18 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
             }
         }
     }
-    let hits = ranked(0, true);
-    stop_if_unknown_common_reading_matters(&hits);
-    hits
+    ranked(0)
 }
 
 /// What the user sees of one hit: the entry, the name shown and the marked characters.
 type Seen = (EntryKey, Option<Box<str>>, Vec<u32>);
 
-type BeforeReading = (Reverse<(u32, u64)>, u8, u16, u32, Reverse<u32>, u32);
-
-/// Everything before the reading-priority key: learned entries first (REQ-56), the REQ-55 level, then word
-/// jumps, start, total opens and name length. Two hits equal on all of these are "equal in other conditions"
-/// for REQ-47 (R-09: same level, same name length).
-fn before_reading(h: &Hit) -> BeforeReading {
-    (Reverse(h.learned), h.class, h.m.jumps, h.m.start, Reverse(h.total), h.entry.name.char_count)
-}
-
-fn tie(h: &Hit) -> (&[char], &EntryKey) {
-    (&h.entry.name.folded, &h.entry.key)
-}
-
-/// The order of hits: [`before_reading`], then common readings before others (REQ-47), then name and key so
-/// the same inputs always give the same order (REQ-55).
+/// The order of hits: learned entries first (REQ-56), the REQ-55 level, word jumps, start, total opens and
+/// name length; then common readings before others (REQ-47; R-09: same level, same name length); then name
+/// and key, so the same inputs always give the same order (REQ-55).
 pub fn compare(a: &Hit, b: &Hit) -> Ordering {
-    before_reading(a).cmp(&before_reading(b)).then(a.m.alt.cmp(&b.m.alt)).then_with(|| tie(a).cmp(&tie(b)))
-}
-
-/// Open question: the common reading of a multi-reading character outside the word list. Stops when two hits
-/// equal in every other condition could swap depending on which reading is the common one. Hits shown under
-/// the same name read the same way under any answer and are skipped.
-fn stop_if_unknown_common_reading_matters(hits: &[Hit]) {
-    for (i, x) in hits.iter().enumerate() {
-        if x.m.alt_hi == x.m.alt {
-            continue;
-        }
-        for y in hits[i + 1..].iter().take_while(|y| before_reading(y) == before_reading(x)) {
-            if y.m.alt > x.m.alt_hi {
-                break;
-            }
-            if y.shown_name() == x.shown_name() {
-                continue;
-            }
-            if x.m.alt_hi > y.m.alt || tie(x) > tie(y) {
-                stop_unknown_common_reading();
-            }
-        }
-    }
+    let key = |h: &Hit| (Reverse(h.learned), h.class, h.m.jumps, h.m.start, Reverse(h.total), h.entry.name.char_count, h.m.alt);
+    key(a).cmp(&key(b)).then_with(|| (&a.entry.name.folded, &a.entry.key).cmp(&(&b.entry.name.folded, &b.entry.key)))
 }
 
 fn stop_for(bit: Combo) {
@@ -315,11 +258,6 @@ fn stop_for(bit: Combo) {
         DIGITS => stop_digit_words(),
         _ => stop_pass_over(),
     }
-}
-
-/// Open question: which reading of a multi-reading character is common outside the word list.
-fn stop_unknown_common_reading() {
-    todo!("GAP-01")
 }
 
 /// Open question: whether `v` or `u` in a query stands for `ü`.
