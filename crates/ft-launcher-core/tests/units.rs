@@ -1,0 +1,163 @@
+//! Checks of single pieces that the vectors reach only indirectly.
+
+mod common;
+
+use common::*;
+use ft_launcher_core::catalog::EntryKey;
+use ft_launcher_core::filter::{keep_shortcut, keep_url};
+use ft_launcher_core::matcher::{ranges, Matcher, DETERMINED};
+use ft_launcher_core::name::IndexedName;
+use ft_launcher_core::pathkey::{extension, file_name, parent, PathKey};
+use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError};
+use ft_launcher_core::placement::{place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
+use ft_launcher_core::session::{Command, Event, Key};
+use ft_launcher_core::settings::{InputRetention, Settings, SummonPosition};
+use ft_launcher_core::text::Query;
+use ft_launcher_core::user::UserData;
+
+#[test]
+fn path_keys_ignore_case_and_separator_spelling() {
+    let a = PathKey::from_windows_path("C:\\Apps\\Baz\\baz.exe");
+    for other in ["c:/apps/BAZ/Baz.exe", "C:\\Apps\\.\\Baz\\..\\Baz\\baz.exe", "\\\\?\\C:\\Apps\\Baz\\baz.exe", "C:\\\\Apps\\Baz\\baz.exe"] {
+        assert_eq!(PathKey::from_windows_path(other), a, "{other}");
+    }
+    assert_ne!(PathKey::from_windows_path("D:\\Apps\\Baz\\baz.exe"), a);
+    assert_eq!(
+        PathKey::from_windows_path("\\\\?\\UNC\\server\\share\\x.exe"),
+        PathKey::from_windows_path("\\\\SERVER\\share\\X.EXE")
+    );
+    assert_eq!(PathKey::from_windows_path("C:\\..\\..\\a.exe"), PathKey::from_windows_path("C:\\a.exe"));
+}
+
+#[test]
+fn path_pieces() {
+    assert_eq!(extension("C:\\A\\b.EXE").as_deref(), Some("exe"));
+    assert_eq!(extension("C:\\A.d\\b"), None);
+    assert_eq!(file_name("D:\\资料\\报告 2026.txt"), "报告 2026.txt");
+    assert_eq!(file_name("D:\\资料\\"), "资料");
+    assert_eq!(parent("C:\\Tools\\tool.exe"), Some("C:\\Tools"));
+    assert_eq!(parent("C:\\tool.exe"), Some("C:\\"));
+    assert_eq!(parent("tool.exe"), None);
+}
+
+#[test]
+fn filter_rules() {
+    assert!(keep_shortcut("C:\\Apps\\Cleaner\\cleaner.exe", ""));
+    assert!(!keep_shortcut("C:\\Apps\\Foo\\unins000.exe", ""));
+    assert!(!keep_shortcut("C:\\Apps\\Foo\\help.chm", ""));
+    assert!(!keep_shortcut("C:\\Apps\\Foo\\readme.txt", ""));
+    assert!(!keep_shortcut("C:\\Windows\\System32\\msiexec.exe", "/x {0000}"));
+    assert!(keep_shortcut("C:\\Windows\\System32\\msiexec.exe", "/i pkg.msi"));
+    assert!(!keep_shortcut("C:\\Apps\\Foo\\setup.exe", "--uninstall"));
+    assert!(!keep_shortcut("", ""));
+    assert!(keep_url("gamehub://run/12345", true));
+    assert!(!keep_url("gamehub://run/12345", false));
+    assert!(!keep_url("HTTPS://example.com/", true));
+}
+
+#[test]
+fn query_folding() {
+    let q = Query::parse("  ＱＱ　音乐  ").unwrap();
+    assert_eq!(q.key.as_ref(), "qq音乐");
+    assert_eq!(q.trimmed.iter().collect::<String>(), "qq 音乐");
+    assert!(Query::parse(" \u{3000} ").is_none());
+}
+
+#[test]
+fn highlight_ranges_merge() {
+    assert_eq!(ranges(&[0, 1, 2, 5, 7, 8]), vec![0..3, 5..6, 7..9]);
+}
+
+#[test]
+fn no_length_limit() {
+    let long: String = std::iter::repeat("网易云音乐").take(50).collect();
+    let name = IndexedName::new(&long);
+    let q: String = std::iter::repeat("wangyiyunyinyue").take(50).collect();
+    let m = Matcher::new().match_name(&Query::parse(&q).unwrap(), &name, DETERMINED).expect("matches");
+    assert_eq!(m.highlights.len(), 250);
+}
+
+#[test]
+fn stores_round_trip_and_reject_damage() {
+    let s = Settings { summon_position: SummonPosition::Remembered, input_retention: InputRetention::Never, ..Settings::default() };
+    assert_eq!(decode_settings(&encode_settings(&s)), Ok(s));
+    let mut u = UserData::default();
+    u.add_user_item("D:\\资料\\报告 2026.txt", false);
+    let k = EntryKey::new("lnk|C:\\APPS\\A.EXE|a");
+    u.set_aliases(&k, vec!["编辑器".into(), "  ".into()]);
+    u.pin(&k);
+    u.record_open(Some("a"), &k);
+    u.remembered_position = Some(PointPx { x: -100, y: 20 });
+    assert_eq!(decode_user_data(&encode_user_data(&u)), Ok(u));
+    assert_eq!(decode_user_data("{not json"), Err(LoadError::Unreadable));
+    assert_eq!(decode_user_data("{\"v\":9,\"data\":{}}"), Err(LoadError::Version(9)));
+    assert_eq!(decode_settings("{\"v\":1,\"data\":{}}"), Ok(Settings::default()));
+}
+
+#[test]
+fn narrow_work_area_narrows_the_window() {
+    let b = RectPx { left: 0, top: 0, right: 600, bottom: 300 };
+    let m = [MonitorInfo { primary: true, bounds: b, work: b, dpi: Dpi(192) }];
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    let p = place(SummonPosition::PointerMonitor, at, None, &m);
+    assert_eq!(p.width, 600);
+    assert!(m[0].work.contains(&p.max_rect()));
+    assert!(p.max_lines < 8);
+}
+
+#[test]
+fn selection_scrolls_into_view() {
+    let short = RectPx { left: 0, top: 0, right: 1920, bottom: 300 };
+    let monitors = vec![MonitorInfo { primary: true, bounds: short, work: short, dpi: Dpi(96) }];
+    let rows = cat_a();
+    let mut h = Harness::new(rows.clone(), snapshot(raw_items(&rows)), Settings::default(), UserData::default(), monitors);
+    h.search("e");
+    let lines = h.s.placement().unwrap().max_lines as usize;
+    let n = h.s.view().rows.len();
+    assert!(n > lines, "{n} rows, {lines} lines");
+    for _ in 0..n - 1 {
+        h.key(Key::Down);
+        let v = h.s.view();
+        let l = v.lines.iter().position(|x| *x == ft_launcher_core::session::Line::Row(v.selected.unwrap())).unwrap();
+        assert!(v.top <= l && l < v.top + lines, "line {l} outside {}..{}", v.top, v.top + lines);
+    }
+    h.key(Key::Down);
+    assert_eq!(h.s.view().top, 0);
+}
+
+#[test]
+fn retention_keeps_text_up_to_the_limit() {
+    let mut h = Harness::cat_a();
+    h.type_text("abc");
+    h.ev(Event::Deactivated);
+    h.advance(29_000);
+    h.summon();
+    assert_eq!(h.s.text(), "abc");
+    h.ev(Event::Deactivated);
+    h.advance(31_000);
+    h.summon();
+    assert_eq!(h.s.text(), "");
+}
+
+#[test]
+fn removing_a_user_item_clears_pins_recents_and_history() {
+    let mut h = Harness::cat_a();
+    h.ev(Event::Command(Command::AddUserItem { path: "D:\\x\\a.txt".into(), is_dir: false }));
+    h.open("a.txt", "a.txt");
+    let key = EntryKey::for_user_item("D:\\x\\a.txt");
+    h.ev(Event::Command(Command::Pin(key.clone())));
+    h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
+    let u = h.s.user();
+    assert!(u.user_items.is_empty() && !u.pinned.contains(&key) && !u.recents.contains(&key));
+    assert!(u.history.totals.is_empty() && u.history.by_query.is_empty());
+}
+
+#[test]
+fn opening_from_the_empty_view_does_not_teach_a_query() {
+    let mut h = Harness::cat_a();
+    h.open("chrome", "A08");
+    h.empty_view();
+    let (t, _) = h.click("A08");
+    h.finish(t, ft_launcher_core::session::LaunchOutcome::Started);
+    assert_eq!(h.s.user().history.by_query["chrome"].values().next().unwrap().count, 1);
+}
