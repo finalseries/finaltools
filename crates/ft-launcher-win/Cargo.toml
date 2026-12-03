@@ -9,3 +9,4 @@ description = "Windows adapters for the launcher: window, input, rendering, sour
 
 [dependencies]
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
+windows = "0.101"
