@@ -298,6 +298,13 @@ so caret, selection, clipboard and every input method behave as in any edit box.
 from the message loop before translation; during input-method composition the system delivers them as the
 process key, so they reach the input method, not the launcher (REQ-54).
 
+**Memory.** The executable embeds a manifest (`src/finaltools.manifest`, linked in by `build.rs`) asking for the
+segment heap. The default heap keeps memory that the launcher has freed committed, so the hidden launcher's
+private bytes followed the most it had ever held; the segment heap gives freed memory back to the system.
+Nothing is released when the window hides and no timer runs for memory. Test builds carry a memory probe
+(`memprobe.rs`): on `WM_MEMPROBE` it writes where its private bytes are (each heap, thread stacks, other
+private allocations, charged image pages, threads and modules), for the measurement harness.
+
 **Start.** Open the data folder, then the single-instance check, then the window, then settings, user data,
 monitors and the hotkey; the known-folder lookups run later on the scan workers, so nothing slow sits before
 the hotkey is registered (PERF-04). The window is created without its name and named only after the hotkey is
@@ -515,7 +522,11 @@ The software target is kept: it meets PERF-01 with a wide margin and stays under
 hardware target loads the graphics driver into the process and is over the 30 MB hidden limit. Releasing the
 render target while hidden did not lower private memory, so the design keeps it and needs no timer for it.
 The phase 4 measurement of the shipped launcher, after the whole PERF-01 to PERF-08 sequence on the benchmark
-set and this machine's real sources, found 37.9 MB private while hidden: over the 30 MB limit. Where it goes is in the phase 4 report, section 2.
+set and this machine's real sources, first found 37.9 MB private while hidden: over the 30 MB limit. The
+default heap kept up to 21 MB of freed memory committed, and no call at hide gave it back. The launcher
+therefore runs on the segment heap (see "Memory" in section 5), which brought the same run to 23.1 MB. The
+software target's rasterizer keeps a block of about 6 MB once a long list has been drawn, whatever is
+released; that is part of the 23.1 MB. The phase 4 report, section 2a, has the step-by-step table.
 
 **Spike 3: packaged apps.** The applications folder lists 175 items, 49 with a package family name; every
 item whose id has the form `family!app` is among them. Calculator is found by its application id
