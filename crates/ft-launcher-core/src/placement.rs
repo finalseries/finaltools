@@ -187,3 +187,26 @@ pub fn dragged(top_left: PointPx, monitor: usize, monitors: &[MonitorInfo]) -> P
     let (width, max_height, max_lines) = size_on(m);
     Placement { monitor: index, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, new_remembered: None }
 }
+
+/// The height of a window at this placement that shows `lines` result lines: at least one line, so a status
+/// text always has room, and never taller than the placement allows. Drawing and hit testing both use the
+/// slots below, so what is drawn and what is clickable agree.
+pub fn window_height(p: &Placement, lines: usize) -> i32 {
+    let n = u32::try_from(lines).unwrap_or(u32::MAX).clamp(1, p.max_lines.max(1));
+    p.dpi.px(INPUT_HEIGHT_DIP + n * LINE_HEIGHT_DIP).min(p.max_height)
+}
+
+/// The top and bottom pixel, inside the window, of the `slot`-th visible result line.
+pub fn slot_rect(p: &Placement, slot: usize) -> (i32, i32) {
+    let k = u32::try_from(slot).unwrap_or(u32::MAX).min(MAX_LINES);
+    (p.dpi.px(INPUT_HEIGHT_DIP + k * LINE_HEIGHT_DIP), p.dpi.px(INPUT_HEIGHT_DIP + (k + 1) * LINE_HEIGHT_DIP))
+}
+
+/// The visible result line under a pixel row inside the window; `None` over the input row or below the
+/// last line the placement allows.
+pub fn slot_at(p: &Placement, y: i32) -> Option<usize> {
+    (0..p.max_lines as usize).find(|&k| {
+        let (top, bottom) = slot_rect(p, k);
+        y >= top && y < bottom
+    })
+}

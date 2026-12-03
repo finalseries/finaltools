@@ -9,7 +9,7 @@ use ft_launcher_core::matcher::{ranges, Matcher, DETERMINED};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::pathkey::{extension, file_name, parent, PathKey};
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError};
-use ft_launcher_core::placement::{place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
+use ft_launcher_core::placement::{place, slot_at, slot_rect, window_height, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
 use ft_launcher_core::session::{Command, Event, Key};
 use ft_launcher_core::settings::{InputRetention, Settings, SummonPosition};
 use ft_launcher_core::text::Query;
@@ -163,4 +163,32 @@ fn opening_from_the_empty_view_does_not_teach_a_query() {
     let (t, _) = h.click("A08");
     h.finish(t, ft_launcher_core::session::LaunchOutcome::Started);
     assert_eq!(h.s.user().history.by_query["chrome"].values().next().unwrap().count, 1);
+}
+
+/// Drawing and hit testing share the line slots: every pixel row of a slot maps back to that slot, the input
+/// row maps to none, and the window grows with the shown lines up to the placement's limit.
+#[test]
+fn layout_slots_agree_with_hit_testing() {
+    for dpi in [96, 120, 144, 168, 192, 216] {
+        let m = MonitorInfo {
+            primary: true,
+            bounds: RectPx { left: 0, top: 0, right: 3840, bottom: 2160 },
+            work: RectPx { left: 0, top: 0, right: 3840, bottom: 2100 },
+            dpi: Dpi(dpi),
+        };
+        let p = place(SummonPosition::PointerMonitor, PlaceInput { pointer_monitor: 0, foreground_monitor: 0 }, None, &[m]);
+        assert_eq!(slot_at(&p, 0), None);
+        assert_eq!(slot_at(&p, Dpi(dpi).px(56) - 1), None);
+        for k in 0..p.max_lines as usize {
+            let (top, bottom) = slot_rect(&p, k);
+            assert!(bottom > top);
+            for y in top..bottom {
+                assert_eq!(slot_at(&p, y), Some(k), "dpi {dpi} y {y}");
+            }
+        }
+        assert_eq!(slot_at(&p, slot_rect(&p, p.max_lines as usize - 1).1), None);
+        assert_eq!(window_height(&p, 0), Dpi(dpi).px(56 + 44));
+        assert_eq!(window_height(&p, 3), Dpi(dpi).px(56 + 3 * 44));
+        assert_eq!(window_height(&p, 100), p.max_height);
+    }
 }
