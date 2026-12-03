@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PointPx, INPUT_HEIGHT_DIP};
@@ -39,14 +39,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::dialogs::{ask_alias, modal_open, ours, pick_path, text_of, track_menu};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
-use crate::instance::{self, WM_SECOND_INSTANCE};
+use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
+use crate::live::{LaunchMailbox, SettingsFileWatch, SettingsLink, WM_SETTINGS};
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::render::{Marked, Renderer, Scene, SceneLine, FONT, ICON_DIP};
 use crate::sources::SourceDirs;
 use crate::storage::Store;
 use crate::theme::{self, Palette};
-use crate::util::{guarded, log, open_log, Apartment};
+use crate::util::{flush_log, guarded, log, open_log, Apartment};
 
 const WM_INDEXER: u32 = WM_APP + 2;
 const WM_ICON: u32 = WM_APP + 3;
@@ -64,12 +65,33 @@ const EDIT_FONT_DIP: u32 = 20;
 pub struct Options {
     pub data_dir: PathBuf,
     pub sources: SourceDirs,
+    /// Asked before every summon (WIN-10); allows by default. 04-preferences supplies its own.
+    pub gate: Box<dyn SummonGate>,
+    /// The in-process entry point for settings (REQ-60). The settings file in the data folder is watched and
+    /// goes through it too.
+    pub settings: SettingsLink,
     /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
     #[cfg(feature = "desktop-tests")]
     pub detach_input_method: bool,
     /// Test builds only: after every event, write what the window shows to this file.
     #[cfg(feature = "desktop-tests")]
     pub state_file: Option<PathBuf>,
+}
+
+impl Options {
+    /// This data folder and these sources, with the default gate and a new settings link.
+    pub fn new(data_dir: PathBuf, sources: SourceDirs) -> Options {
+        Options {
+            data_dir,
+            sources,
+            gate: Box::new(AllowAll),
+            settings: SettingsLink::new(),
+            #[cfg(feature = "desktop-tests")]
+            detach_input_method: false,
+            #[cfg(feature = "desktop-tests")]
+            state_file: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -84,6 +106,9 @@ struct App {
     store: Store,
     monitors: Monitors,
     gate: Box<dyn SummonGate>,
+    settings_link: SettingsLink,
+    _settings_watch: Option<SettingsFileWatch>,
+    launched: LaunchMailbox,
     indexer: Indexer,
     from_indexer: Receiver<FromIndexer>,
     icon_tx: Sender<IconRequest>,
@@ -143,21 +168,35 @@ pub fn run(opts: Options) -> i32 {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let _apartment = Apartment::enter();
-    let Ok(store) = Store::open(&opts.data_dir) else { return 2 };
+    let Ok(store) = Store::open(&opts.data_dir) else {
+        refuse(&format!("无法使用数据文件夹 {}。", opts.data_dir.display()));
+        return 2;
+    };
     open_log(&opts.data_dir);
-    let Some(_instance) = instance::acquire(&opts.data_dir) else {
-        log("another launcher runs on this data folder; handed over");
-        return 0;
+    let _instance = match instance::acquire(&opts.data_dir) {
+        Acquired::First(i) => i,
+        Acquired::HandedOver => {
+            log("another launcher runs on this data folder; handed over");
+            flush_log(Duration::from_secs(2));
+            return 0;
+        }
+        Acquired::Failed(reason) => {
+            log(&format!("second start could not hand over: {reason}"));
+            refuse(&reason);
+            return 4;
+        }
+    };
+    // The window first, so a second start finds it at once; then the settings and the hotkey (PERF-04).
+    let Some(h) = guarded("window creation", || create_windows(&opts)).flatten() else {
+        log("the launcher window could not be created");
+        flush_log(Duration::from_secs(2));
+        return 3;
     };
     let settings = store.load_settings();
     let user = store.load_user_data();
     let monitors = monitors::enumerate();
     let session = Session::new(settings.clone(), user, monitors.infos.clone());
 
-    let Some(h) = guarded("window creation", || create_windows(&opts)).flatten() else {
-        log("the launcher window could not be created");
-        return 3;
-    };
     H.with(|c| c.set(h));
     #[cfg(feature = "desktop-tests")]
     let detach = opts.detach_input_method;
@@ -172,11 +211,18 @@ pub fn run(opts: Options) -> i32 {
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let palette = theme::current();
+    let settings_watch = SettingsFileWatch::start(&opts.data_dir, opts.settings.clone());
+    if settings_watch.is_none() {
+        log("the settings file cannot be watched; settings changes reach this launcher through its link only");
+    }
     let app = App {
         session,
         store,
         monitors,
-        gate: Box::new(AllowAll),
+        gate: opts.gate,
+        settings_link: opts.settings.clone(),
+        _settings_watch: settings_watch,
+        launched: LaunchMailbox::default(),
         indexer,
         from_indexer,
         icon_tx,
@@ -203,8 +249,9 @@ pub fn run(opts: Options) -> i32 {
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
     let user_items = user_item_paths();
-    with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
     apply(Effect::RegisterHotkey(settings.hotkey));
+    with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
+    opts.settings.attach(h.hwnd);
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -214,6 +261,8 @@ pub fn run(opts: Options) -> i32 {
             if r <= 0 {
                 break;
             }
+            // Outcomes and settings whose announcement could not be posted arrive with the next message.
+            guarded("mailboxes", drain_mailboxes);
             if guarded("key handling", || pre_translate(&msg)).unwrap_or(false) {
                 continue;
             }
@@ -221,16 +270,85 @@ pub fn run(opts: Options) -> i32 {
             DispatchMessageW(&msg);
         }
     }
-    // Dropping the app finishes every pending write.
+    // Dropping the app finishes every pending write and stops its threads.
     let app = APP.with(|c| c.borrow_mut().take());
     drop(app);
+    flush_log(Duration::from_secs(2));
     0
 }
 
+/// Says why this start ends, in a message box, since there is no launcher window to show it in.
+fn refuse(reason: &str) {
+    // SAFETY: a message box with no owner; the strings outlive the call.
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(reason), w!("FinalTools"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // SAFETY: GDI objects the app owns; the windows that used them are gone by now.
+        unsafe {
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
+            if !self.edit_brush.is_invalid() {
+                let _ = DeleteObject(self.edit_brush.into());
+            }
+        }
+    }
+}
+
+/// Launch outcomes and settings that wait in their mailboxes.
+fn drain_mailboxes() {
+    let Some((outcomes, settings)) = with(|a| (a.launched.drain(), a.settings_link.take())) else { return };
+    for (ticket, outcome) in outcomes {
+        dispatch(Event::LaunchFinished { ticket, outcome });
+    }
+    if let Some(s) = settings {
+        apply_settings(s);
+    }
+}
+
+/// New settings, from the link or the settings file, applied without a restart (REQ-60).
+fn apply_settings(s: ft_launcher_core::settings::Settings) {
+    let changed = with(|a| *a.session.settings() != s).unwrap_or(false);
+    if changed {
+        dispatch(Event::SettingsChanged(s));
+    }
+}
+
+/// Destroys what a partial setup created, unless disarmed.
+struct SetupGuard {
+    instance: HINSTANCE,
+    classes: Vec<HSTRING>,
+    windows: Vec<HWND>,
+    armed: bool,
+}
+
+impl Drop for SetupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: destroying windows and unregistering classes this setup made, in reverse order.
+        unsafe {
+            for w in self.windows.iter().rev() {
+                let _ = DestroyWindow(*w);
+            }
+            for c in &self.classes {
+                let _ = UnregisterClassW(c, Some(self.instance));
+            }
+        }
+    }
+}
+
 fn create_windows(opts: &Options) -> Option<Handles> {
-    // SAFETY: class registration and window creation for this thread; strings outlive the calls.
+    // SAFETY: class registration and window creation for this thread; strings outlive the calls; a failure
+    // part way is undone by the guard.
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let mut guard = SetupGuard { instance, classes: Vec::new(), windows: Vec::new(), armed: true };
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let class = HSTRING::from(instance::CLASS);
         let wc = WNDCLASSEXW {
@@ -244,6 +362,7 @@ fn create_windows(opts: &Options) -> Option<Handles> {
         if RegisterClassExW(&wc) == 0 {
             return None;
         }
+        guard.classes.push(class.clone());
         let notice_class = HSTRING::from(NOTICE_CLASS);
         let nc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -253,7 +372,10 @@ fn create_windows(opts: &Options) -> Option<Handles> {
             lpszClassName: PCWSTR(notice_class.as_ptr()),
             ..Default::default()
         };
-        RegisterClassExW(&nc);
+        if RegisterClassExW(&nc) == 0 {
+            return None;
+        }
+        guard.classes.push(notice_class.clone());
         let title = HSTRING::from(instance::window_title(&opts.data_dir));
         // A tool window has no taskbar button and no Alt+Tab entry (REQ-09).
         let hwnd = CreateWindowExW(
@@ -271,6 +393,7 @@ fn create_windows(opts: &Options) -> Option<Handles> {
             None,
         )
         .ok()?;
+        guard.windows.push(hwnd);
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
@@ -301,6 +424,8 @@ fn create_windows(opts: &Options) -> Option<Handles> {
             None,
         )
         .ok()?;
+        guard.windows.push(notice);
+        guard.armed = false;
         Some(Handles { hwnd, edit, notice })
     }
 }
@@ -400,17 +525,13 @@ fn apply(effect: Effect) {
         }
         Effect::Launch { ticket, request } => {
             let hwnd = h.hwnd.0 as isize;
+            let Some(mailbox) = with(|a| a.launched.clone()) else { return };
             let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || {
                 let _apartment = Apartment::enter();
                 let outcome = guarded("launch", || launch(&request)).unwrap_or(LaunchOutcome::Failed);
-                let code = match outcome {
-                    LaunchOutcome::Started => 0,
-                    LaunchOutcome::Failed => 1,
-                    LaunchOutcome::Cancelled => 2,
-                };
-                // SAFETY: posting to our window.
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_LAUNCHED, WPARAM(ticket as usize), LPARAM(code));
+                // Queued first, then announced; a lost announcement is made up by the next message.
+                if !mailbox.deliver(hwnd, WM_LAUNCHED, ticket, outcome) {
+                    log("launch outcome queued; its message could not be posted");
                 }
             });
             if spawned.is_err() {
@@ -872,7 +993,13 @@ fn on_hotkey() {
         let visible = IsWindowVisible(h.hwnd).as_bool();
         (visible, visible && ours(GetForegroundWindow()))
     };
-    let Some((at, allowed)) = with(|a| (a.monitors.place_input(), a.gate.allows_summon())) else { return };
+    // The pointer where it was when the hotkey was pressed, not where it is now (WIN-09).
+    let pointer = Monitors::pointer_of_message();
+    let Some((at, allowed, known)) = with(|a| (a.monitors.place_input(pointer), a.gate.allows_summon(), !a.monitors.infos.is_empty())) else { return };
+    if !known {
+        log("hotkey: no monitor is known; the window is not shown");
+        return;
+    }
     if !visible && !allowed {
         return;
     }
@@ -924,11 +1051,23 @@ fn drain_indexer() {
     })
     .unwrap_or_default();
     if let Some(c) = catalog {
+        with(|a| {
+            let keep = |k: &EntryKey| c.get(k).is_some() || a.session.user().user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == *k);
+            prune_icons(&mut a.icons, &mut a.icons_asked, keep);
+        });
         dispatch(Event::CatalogReady(c));
     }
     for list in checked {
         dispatch(Event::UserItemsChecked(list));
     }
+}
+
+/// After a catalog replacement: icons of entries that are gone are dropped, and icons that failed are asked
+/// for again when next shown.
+pub fn prune_icons<V>(icons: &mut HashMap<(EntryKey, u32), Option<V>>, asked: &mut HashSet<(EntryKey, u32)>, keep: impl Fn(&EntryKey) -> bool) {
+    let failed: HashSet<(EntryKey, u32)> = icons.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
+    icons.retain(|(k, _), v| v.is_some() && keep(k));
+    asked.retain(|k| keep(&k.0) && !failed.contains(k));
 }
 
 fn drain_icons() {
@@ -987,8 +1126,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_SECOND_INSTANCE => {
             refresh_monitors();
-            if let Some(at) = with(|a| a.monitors.place_input()) {
-                dispatch(Event::SecondInstance { at });
+            let pointer = Monitors::pointer_now();
+            match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
+                Some(at) => dispatch(Event::SecondInstance { at }),
+                None => log("second start: no monitor is known; the window is not shown"),
             }
             Some(LRESULT(0))
         }
@@ -1110,13 +1251,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_icons();
             Some(LRESULT(0))
         }
-        WM_LAUNCHED => {
-            let outcome = match lp.0 {
-                0 => LaunchOutcome::Started,
-                2 => LaunchOutcome::Cancelled,
-                _ => LaunchOutcome::Failed,
-            };
-            dispatch(Event::LaunchFinished { ticket: wp.0 as u64, outcome });
+        WM_LAUNCHED | WM_SETTINGS => {
+            drain_mailboxes();
             Some(LRESULT(0))
         }
         WM_CLOSE => {
@@ -1150,7 +1286,7 @@ fn show_notice(text: &str) {
         Some(v) => v,
         None => return,
     };
-    let at = mons.place_input();
+    let at = mons.place_input(Monitors::pointer_now());
     let Some(m) = mons.infos.get(at.pointer_monitor).or(mons.infos.first()) else { return };
     let dpi = m.dpi.0;
     let width = px(dpi, 480).min(m.work.width());

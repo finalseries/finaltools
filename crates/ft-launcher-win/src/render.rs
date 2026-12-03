@@ -133,11 +133,14 @@ impl Renderer {
     fn target(&mut self, hwnd: HWND, size: D2D_SIZE_U, dpi: f32) -> Result<ID2D1HwndRenderTarget> {
         if let Some(t) = &self.target {
             // SAFETY: plain calls on a target we own.
-            unsafe {
-                t.Resize(&size)?;
-                t.SetDpi(dpi, dpi);
+            let resized = unsafe { t.Resize(&size) };
+            if resized.is_ok() {
+                // SAFETY: as above.
+                unsafe { t.SetDpi(dpi, dpi) };
+                return Ok(t.clone());
             }
-            return Ok(t.clone());
+            // A target that cannot take the new size is replaced, so the window is not left blank.
+            self.target = None;
         }
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -267,10 +270,29 @@ impl Renderer {
     }
 }
 
-/// A point for the Direct2D calls. The `windows` crate takes its numerics type, which is a `#[repr(C)]` pair
-/// of `f32` in the order x, y; this builds one without depending on that crate directly.
+/// A point for the Direct2D calls. The `windows` crate takes the `Vector2` of its numerics crate, a
+/// `#[repr(C)]` pair of `f32` in the order x, y, which this crate cannot name; the caller's parameter type
+/// decides `T`. Any other `T` is refused before any bytes are reinterpreted.
 fn point<T: Copy>(x: f32, y: f32) -> T {
+    let name = std::any::type_name::<T>();
+    assert!(
+        name.starts_with("windows_numerics::") && name.ends_with("::Vector2"),
+        "point() builds the numerics Vector2 only, not {name}"
+    );
     assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<[f32; 2]>());
-    // SAFETY: only used where `T` is that two-`f32` point type (checked by size above).
+    assert_eq!(std::mem::align_of::<T>(), std::mem::align_of::<f32>());
+    // SAFETY: `T` is the numerics `Vector2` (checked above): two `f32` fields, x then y, with the size and
+    // alignment of `[f32; 2]`, and every bit pattern of an `f32` is valid.
     unsafe { std::mem::transmute_copy(&[x, y]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::point;
+
+    #[test]
+    #[should_panic(expected = "point() builds the numerics Vector2 only")]
+    fn point_refuses_other_types() {
+        let _: [u32; 2] = point(1.0, 2.0);
+    }
 }

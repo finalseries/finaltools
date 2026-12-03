@@ -18,26 +18,27 @@ fn main() {
     let opts = {
         // Test builds only: injected source folders (`none` turns a source off), no packaged apps, no input
         // method on the input boxes, and a state file for the desktop tests.
-        let folder = |name: &str, default: Option<PathBuf>| match value(name) {
-            Some(v) if v == "none" => None,
-            Some(v) => Some(PathBuf::from(v)),
-            None => default,
-        };
-        sources.start_menu_user = folder("--start-menu-user", sources.start_menu_user.take());
-        sources.start_menu_common = folder("--start-menu-common", sources.start_menu_common.take());
-        sources.desktop_user = folder("--desktop-user", sources.desktop_user.take());
-        sources.desktop_common = folder("--desktop-common", sources.desktop_common.take());
+        use ft_launcher_core::catalog::SourceId;
+        use ft_launcher_win::sources::Folder;
+        for (name, s) in [
+            ("--start-menu-user", SourceId::StartMenuUser),
+            ("--start-menu-common", SourceId::StartMenuCommon),
+            ("--desktop-user", SourceId::DesktopUser),
+            ("--desktop-common", SourceId::DesktopCommon),
+        ] {
+            if let (Some(v), Some(f)) = (value(name), sources.folder_mut(s)) {
+                *f = if v == "none" { Folder::Off } else { Folder::Path(PathBuf::from(v)) };
+            }
+        }
         if args.iter().any(|a| a == "--no-packaged") {
             sources.packaged = false;
         }
-        Options {
-            data_dir,
-            sources,
-            detach_input_method: args.iter().any(|a| a == "--no-ime"),
-            state_file: value("--state-file").map(PathBuf::from),
-        }
+        let mut opts = Options::new(data_dir, sources);
+        opts.detach_input_method = args.iter().any(|a| a == "--no-ime");
+        opts.state_file = value("--state-file").map(PathBuf::from);
+        opts
     };
     #[cfg(not(feature = "desktop-tests"))]
-    let opts = Options { data_dir, sources };
+    let opts = Options::new(data_dir, sources);
     std::process::exit(run(opts));
 }

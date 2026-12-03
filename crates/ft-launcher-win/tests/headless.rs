@@ -14,7 +14,7 @@ use ft_launcher_core::user::UserData;
 use ft_launcher_win::icons;
 use ft_launcher_win::indexer::{self, FromIndexer, ToIndexer, REFRESH_BOUND};
 use ft_launcher_win::launch::launch;
-use ft_launcher_win::sources::{self, scan, scan_folder, scan_packaged, SourceDirs};
+use ft_launcher_win::sources::{self, scan, scan_folder, scan_packaged, Folder, SourceDirs};
 use ft_launcher_win::storage::Store;
 use ft_launcher_win::util::Apartment;
 use windows::core::{Interface, HSTRING};
@@ -97,10 +97,10 @@ fn src_vectors_on_real_shortcut_files() {
     make_lnk(&user.join("卸载管家.lnk"), &target("Cleaner\\cleaner.exe"), "", "");
 
     let dirs = SourceDirs {
-        start_menu_user: Some(user),
-        start_menu_common: Some(common),
-        desktop_user: Some(desk),
-        desktop_common: None,
+        start_menu_user: Folder::Path(user),
+        start_menu_common: Folder::Path(common),
+        desktop_user: Folder::Path(desk),
+        desktop_common: Folder::Off,
         packaged: false,
     };
     let mut b = CatalogBuilder::new();
@@ -256,7 +256,7 @@ fn indexer_refreshes_within_the_bound_and_keeps_a_failed_source() {
     std::fs::write(&exe, b"").unwrap();
     make_lnk(&user.join("Old.lnk"), &exe.display().to_string(), "", "");
     make_lnk(&desk.join("Desk.lnk"), &exe.display().to_string(), "", "");
-    let dirs = SourceDirs { start_menu_user: Some(user.clone()), desktop_user: Some(desk.clone()), ..SourceDirs::default() };
+    let dirs = SourceDirs { start_menu_user: Folder::Path(user.clone()), desktop_user: Folder::Path(desk.clone()), ..SourceDirs::none() };
     let (ix, rx) = indexer::spawn(dirs, 0, 0);
 
     // U-05: entries come in as they are ready.
@@ -283,7 +283,7 @@ fn indexer_refreshes_within_the_bound_and_keeps_a_failed_source() {
     let restore = || {
         let _ = std::process::Command::new("icacls").args([folder.as_str(), "/remove:d", "*S-1-1-0"]).output();
     };
-    let result = std::panic::catch_unwind(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assert!(std::fs::read_dir(&user).is_err(), "the folder is unreadable now");
         make_lnk(&desk.join("Desk2.lnk"), &exe.display().to_string(), "", "");
         ix.send(ToIndexer::Summoned { user_items: Vec::new() });
@@ -293,7 +293,7 @@ fn indexer_refreshes_within_the_bound_and_keeps_a_failed_source() {
         let later = rx.try_iter().filter_map(|m| if let FromIndexer::Catalog(c) = m { Some(c) } else { None }).last().unwrap_or(c);
         let n = names(&later);
         assert!(n.contains(&"Old".to_string()) && n.contains(&"Desk".to_string()) && n.contains(&"Desk2".to_string()), "U-04: {n:?}");
-    });
+    }));
     restore();
     if let Err(p) = result {
         std::panic::resume_unwind(p);

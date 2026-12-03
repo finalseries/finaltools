@@ -6,6 +6,7 @@ pub mod icons;
 pub mod indexer;
 pub mod instance;
 pub mod launch;
+pub mod live;
 pub mod monitors;
 pub mod render;
 pub mod sources;

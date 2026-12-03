@@ -1,9 +1,10 @@
 //! Small helpers shared by the Windows adapters: COM apartments, wide strings, the log file, panic capture.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PWSTR;
@@ -45,31 +46,142 @@ pub unsafe fn take_co_string(p: PWSTR) -> String {
     }
 }
 
-/// The text before the first NUL of a fixed buffer.
-pub fn from_wide(buf: &[u16]) -> String {
-    String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())])
+/// A log file that starts afresh past a size limit: the full one is kept as `<name>.1`, replacing the one
+/// kept before.
+pub struct LogFile {
+    path: PathBuf,
+    file: Option<File>,
+    size: u64,
+    limit: u64,
 }
 
-static LOG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+impl LogFile {
+    pub fn open(path: &Path, limit: u64) -> LogFile {
+        let mut f = LogFile { path: path.to_path_buf(), file: None, size: 0, limit };
+        f.reopen();
+        if f.size > limit {
+            f.rotate();
+        }
+        f
+    }
 
-/// Opens the log in the data folder. A log over 1 MB is started afresh.
-pub fn open_log(dir: &Path) {
-    let path = dir.join("launcher.log");
-    let fresh = std::fs::metadata(&path).map(|m| m.len() > 1 << 20).unwrap_or(false);
-    let file = if fresh { File::create(&path) } else { OpenOptions::new().create(true).append(true).open(&path) };
-    let _ = LOG.set(Mutex::new(file.ok()));
-}
+    fn reopen(&mut self) {
+        self.file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        self.size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+    }
 
-pub fn log(line: &str) {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    if let Some(m) = LOG.get() {
-        if let Ok(mut g) = m.lock() {
-            if let Some(f) = g.as_mut() {
-                let _ = writeln!(f, "{secs:.3} {line}");
-                let _ = f.flush();
+    fn rotate(&mut self) {
+        self.file = None;
+        let mut kept = self.path.clone().into_os_string();
+        kept.push(".1");
+        let _ = std::fs::rename(&self.path, PathBuf::from(kept));
+        self.reopen();
+    }
+
+    pub fn write_lines(&mut self, lines: &[String]) {
+        for line in lines {
+            if let Some(f) = self.file.as_mut() {
+                if writeln!(f, "{line}").is_ok() {
+                    self.size += line.len() as u64 + 1;
+                }
+            }
+            if self.size > self.limit {
+                self.rotate();
             }
         }
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.flush();
+        }
     }
+}
+
+/// Lines waiting for the log thread. Bounded: when the disk cannot keep up, the oldest lines are dropped and
+/// counted, so no caller ever waits on the log.
+#[derive(Default)]
+struct LogQueue {
+    lines: VecDeque<String>,
+    dropped: usize,
+    path: Option<PathBuf>,
+    /// Lines handed to the log thread and not yet written.
+    writing: usize,
+}
+
+struct Logger {
+    queue: Mutex<LogQueue>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+const LOG_QUEUE: usize = 1000;
+const LOG_LIMIT: u64 = 1 << 20;
+
+static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+fn logger() -> &'static Logger {
+    LOGGER.get_or_init(|| Logger { queue: Mutex::new(LogQueue::default()), wake: Condvar::new(), done: Condvar::new() })
+}
+
+/// Starts the log thread, writing to `launcher.log` in the data folder. A log over 1 MB, at start or while
+/// running, is kept as `launcher.log.1` and started afresh.
+pub fn open_log(dir: &Path) {
+    let l = logger();
+    let Ok(mut q) = l.queue.lock() else { return };
+    if q.path.is_some() {
+        return;
+    }
+    let path = dir.join("launcher.log");
+    q.path = Some(path.clone());
+    drop(q);
+    let _ = std::thread::Builder::new().name("log".into()).spawn(move || {
+        let mut file = LogFile::open(&path, LOG_LIMIT);
+        loop {
+            let batch: Vec<String> = {
+                let Ok(mut q) = l.queue.lock() else { return };
+                while q.lines.is_empty() {
+                    q = match l.wake.wait(q) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                let mut batch: Vec<String> = q.lines.drain(..).collect();
+                if q.dropped > 0 {
+                    batch.push(format!("({} log lines dropped: the log could not keep up)", q.dropped));
+                    q.dropped = 0;
+                }
+                q.writing = batch.len();
+                batch
+            };
+            file.write_lines(&batch);
+            if let Ok(mut q) = l.queue.lock() {
+                q.writing = 0;
+            }
+            l.done.notify_all();
+        }
+    });
+}
+
+/// Queues one line for the log. Never waits on the disk.
+pub fn log(line: &str) {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let l = logger();
+    if let Ok(mut q) = l.queue.lock() {
+        if q.lines.len() >= LOG_QUEUE {
+            q.lines.pop_front();
+            q.dropped += 1;
+        }
+        q.lines.push_back(format!("{secs:.3} {line}"));
+    }
+    l.wake.notify_one();
+}
+
+/// Waits up to `within` for the queued lines to reach the file (at shutdown).
+pub fn flush_log(within: std::time::Duration) {
+    let l = logger();
+    let Ok(q) = l.queue.lock() else { return };
+    if q.path.is_none() {
+        return;
+    }
+    let _ = l.done.wait_timeout_while(q, within, |q| !q.lines.is_empty() || q.writing > 0);
 }
 
 /// The message of a caught panic.

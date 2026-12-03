@@ -7,8 +7,13 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetMessagePos, GetSystemMetrics, SystemParametersInfoW, MONITORINFOF_PRIMARY, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
+
+use crate::util::log;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Monitors {
@@ -27,8 +32,9 @@ unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
     BOOL(1)
 }
 
-/// Every monitor of the virtual desktop, with its work area and effective DPI. Never empty: when the system
-/// reports nothing, one 1920 x 1080 monitor at 100 % stands in.
+/// Every monitor of the virtual desktop, with its work area and effective DPI. When enumeration reports
+/// nothing, the system's primary work area stands in; when that fails too, the list is empty and the window is
+/// not shown.
 pub fn enumerate() -> Monitors {
     let mut list: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback only pushes into `list`, which outlives the call.
@@ -57,11 +63,31 @@ pub fn enumerate() -> Monitors {
         out.handles.push(h.0 as isize);
     }
     if out.infos.is_empty() {
-        let r = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
-        out.infos.push(MonitorInfo { primary: true, bounds: r, work: r, dpi: Dpi(96) });
-        out.handles.push(0);
+        match primary_from_system() {
+            Some(m) => {
+                log("monitor enumeration returned nothing; using the system's primary work area");
+                out.infos.push(m);
+                out.handles.push(0);
+            }
+            None => log("monitor enumeration and the primary work area both failed; the window is not shown"),
+        }
     }
     out
+}
+
+/// The primary monitor as the system reports it outside monitor enumeration: its size, its work area and the
+/// system DPI. `None` when the system reports no work area.
+pub fn primary_from_system() -> Option<MonitorInfo> {
+    let mut work = RECT::default();
+    // SAFETY: plain queries; `work` outlives the call.
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
+        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        if w <= 0 || h <= 0 || work.right <= work.left || work.bottom <= work.top {
+            return None;
+        }
+        Some(MonitorInfo { primary: true, bounds: RectPx { left: 0, top: 0, right: w, bottom: h }, work: rect(work), dpi: Dpi(GetDpiForSystem()) })
+    }
 }
 
 impl Monitors {
@@ -72,16 +98,31 @@ impl Monitors {
             .unwrap_or_else(|| self.infos.iter().position(|m| m.primary).unwrap_or(0))
     }
 
-    /// The monitor the system calls nearest to the pointer (WIN-09) and to the foreground window.
-    pub fn place_input(&self) -> PlaceInput {
-        let mut pt = POINT::default();
+    /// The monitor the system calls nearest to `pointer` (WIN-09) and the one of the foreground window.
+    pub fn place_input(&self, pointer: POINT) -> PlaceInput {
         // SAFETY: plain queries.
         unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let pointer = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let p = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
             let foreground = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-            PlaceInput { pointer_monitor: self.index_of(pointer), foreground_monitor: self.index_of(foreground) }
+            PlaceInput { pointer_monitor: self.index_of(p), foreground_monitor: self.index_of(foreground) }
         }
+    }
+
+    /// Where the pointer is now.
+    pub fn pointer_now() -> POINT {
+        let mut pt = POINT::default();
+        // SAFETY: plain query.
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        pt
+    }
+
+    /// Where the pointer was when the message being handled was posted (for the hotkey: when it was pressed).
+    pub fn pointer_of_message() -> POINT {
+        // SAFETY: plain query about the message this thread retrieved last.
+        let pos = unsafe { GetMessagePos() };
+        POINT { x: (pos & 0xFFFF) as u16 as i16 as i32, y: ((pos >> 16) & 0xFFFF) as u16 as i16 as i32 }
     }
 
     /// The monitor nearest to a window.

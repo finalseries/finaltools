@@ -1,0 +1,190 @@
+//! Changes that reach the running launcher from outside its window (REQ-60): new settings from a settings
+//! module in this process or from the settings file in the data folder, and launch outcomes from the launch
+//! threads. Each is kept in a shared mailbox and announced with a posted message; when posting fails, the
+//! mailbox is still drained on the next message the window thread handles.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime};
+
+use ft_launcher_core::persist::{decode_settings, SETTINGS_FILE};
+use ft_launcher_core::session::LaunchOutcome;
+use ft_launcher_core::settings::Settings;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Storage::FileSystem::{FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::indexer::OwnedWatch;
+use crate::util::log;
+
+/// Posted to the launcher window when new settings wait in its `SettingsLink`.
+pub const WM_SETTINGS: u32 = WM_APP + 5;
+
+#[derive(Default)]
+struct LinkState {
+    hwnd: isize,
+    pending: Option<Settings>,
+}
+
+/// The in-process entry point for settings: a later settings module calls `apply` from any thread, and the
+/// running launcher applies the settings without a restart. Cheap to clone; every clone reaches the same
+/// launcher.
+#[derive(Clone, Default)]
+pub struct SettingsLink(Arc<Mutex<LinkState>>);
+
+impl SettingsLink {
+    pub fn new() -> SettingsLink {
+        SettingsLink::default()
+    }
+
+    /// Hands new settings to the launcher. Settings given before the launcher window exists are applied
+    /// when it does; of several given quickly, the newest wins.
+    pub fn apply(&self, settings: Settings) {
+        let hwnd = match self.0.lock() {
+            Ok(mut s) => {
+                s.pending = Some(settings);
+                s.hwnd
+            }
+            Err(_) => return,
+        };
+        post(hwnd, WM_SETTINGS);
+    }
+
+    pub(crate) fn attach(&self, hwnd: HWND) {
+        let pending = match self.0.lock() {
+            Ok(mut s) => {
+                s.hwnd = hwnd.0 as isize;
+                s.pending.is_some()
+            }
+            Err(_) => false,
+        };
+        if pending {
+            post(hwnd.0 as isize, WM_SETTINGS);
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<Settings> {
+        self.0.lock().ok().and_then(|mut s| s.pending.take())
+    }
+}
+
+fn post(hwnd: isize, msg: u32) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: posting to a window of this process.
+    unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+/// Launch outcomes waiting for the window thread, in the order they finished.
+#[derive(Clone, Default)]
+pub struct LaunchMailbox(Arc<Mutex<VecDeque<(u64, LaunchOutcome)>>>);
+
+impl LaunchMailbox {
+    /// Queues an outcome and announces it with `msg`; returns whether the announcement was posted. The outcome
+    /// stays queued either way.
+    pub fn deliver(&self, hwnd: isize, msg: u32, ticket: u64, outcome: LaunchOutcome) -> bool {
+        if let Ok(mut q) = self.0.lock() {
+            q.push_back((ticket, outcome));
+        }
+        post(hwnd, msg)
+    }
+
+    pub fn drain(&self) -> Vec<(u64, LaunchOutcome)> {
+        self.0.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+}
+
+/// An unnamed manual-reset event, closed when dropped.
+struct StopEvent(HANDLE);
+
+// SAFETY: event handles may be signalled, waited on and closed from any thread of the process.
+unsafe impl Send for StopEvent {}
+// SAFETY: as above.
+unsafe impl Sync for StopEvent {}
+
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        // SAFETY: closing the event we own, once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Watches the settings file in the data folder: when it changes and parses, its settings go through the
+/// link like any other change. A file that does not parse while running is left alone (an editor may be in
+/// the middle of writing it) and logged. Stops when dropped.
+pub struct SettingsFileWatch {
+    stop: Arc<StopEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// After a change, wait this long for the writer to finish before reading.
+const SETTLE: Duration = Duration::from_millis(200);
+
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+impl SettingsFileWatch {
+    pub fn start(dir: &Path, link: SettingsLink) -> Option<SettingsFileWatch> {
+        // SAFETY: an unnamed manual-reset event, owned by `StopEvent`.
+        let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }.ok()?));
+        let watch = OwnedWatch::new(dir, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME)?;
+        let file: PathBuf = dir.join(SETTINGS_FILE);
+        let inner = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("settings-watch".into())
+            .spawn(move || {
+                let mut seen = stamp(&file);
+                loop {
+                    let handles = [inner.0, watch.handle()];
+                    // SAFETY: both handles stay open while this thread runs.
+                    let r = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
+                    if r != WAIT_OBJECT_0 && r.0 != WAIT_OBJECT_0.0 + 1 {
+                        log("settings watch: waiting failed; the settings file is no longer watched");
+                        return;
+                    }
+                    if r == WAIT_OBJECT_0 {
+                        return;
+                    }
+                    if !watch.rearm() {
+                        log("settings watch: the data folder can no longer be watched");
+                        return;
+                    }
+                    // SAFETY: waiting on our own event; returns early when stopping.
+                    if unsafe { WaitForSingleObject(inner.0, SETTLE.as_millis() as u32) } == WAIT_OBJECT_0 {
+                        return;
+                    }
+                    let now = stamp(&file);
+                    if now.is_none() || now == seen {
+                        continue;
+                    }
+                    seen = now;
+                    match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| decode_settings(&t).map_err(|e| format!("{e:?}"))) {
+                        Ok(s) => link.apply(s),
+                        Err(e) => log(&format!("settings file changed but could not be used ({e}); left as it is")),
+                    }
+                }
+            })
+            .ok()?;
+        Some(SettingsFileWatch { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for SettingsFileWatch {
+    fn drop(&mut self) {
+        // SAFETY: signalling our own event.
+        unsafe {
+            let _ = SetEvent(self.stop.0);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}

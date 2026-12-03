@@ -136,6 +136,18 @@ fn register_prompt_class(instance: HINSTANCE) {
     }
 }
 
+/// A window destroyed when this goes out of scope.
+struct DestroyOnDrop(HWND);
+
+impl Drop for DestroyOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: destroying a window this module created, once.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 /// The alias prompt (implementer-chosen means for REQ-33): one input line under a label, owned by the launcher
 /// window; Enter confirms, Esc cancels, and so does activating another application.
 pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_method: bool) -> Option<String> {
@@ -163,6 +175,8 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
             None,
         )
         .ok()?;
+        // Destroys the prompt and its children on every way out, early ones included.
+        let _prompt_guard = DestroyOnDrop(prompt);
         let label = HSTRING::from(format!("为「{name}」添加别名（Enter 确认，Esc 取消）"));
         let label_w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), &label, WS_CHILD | WS_VISIBLE, px(12), px(10), w - px(24), px(28), Some(prompt), None, Some(instance), None).ok();
         let edit = CreateWindowExW(
@@ -213,7 +227,6 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
             DispatchMessageW(&msg);
         };
         let text = text_of(edit);
-        let _ = DestroyWindow(prompt);
         let alias = text.trim().to_string();
         (confirmed && !alias.is_empty()).then_some(alias)
     }

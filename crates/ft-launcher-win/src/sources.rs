@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use ft_launcher_core::catalog::{RawItem, RawTarget, ScanOutcome, SourceId};
-use windows::core::{w, Interface, HSTRING};
-use windows::Win32::Foundation::{MAX_PATH, PROPERTYKEY};
+use windows::core::{w, Interface, GUID, HSTRING};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
@@ -16,40 +16,78 @@ use windows::Win32::UI::Shell::{
     KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 
-use crate::util::{from_wide, take_co_string};
+use crate::util::take_co_string;
+
+/// Where a shortcut source lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Folder {
+    /// Not scanned.
+    Off,
+    /// A known folder of this user, looked up on the thread that scans it, every time: a failed lookup is a
+    /// failed scan that is tried again, never a source turned off (REQ-27).
+    Known(GUID),
+    /// A fixed folder (tests).
+    Path(PathBuf),
+}
+
+impl Folder {
+    /// The folder's path now. Can block on a redirected folder: call it on a scan thread only.
+    pub fn resolve(&self) -> Option<PathBuf> {
+        match self {
+            Folder::Off => None,
+            Folder::Path(p) => Some(p.clone()),
+            // SAFETY: the returned string is ours and freed by `take_co_string`.
+            Folder::Known(id) => unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
+                .ok()
+                .map(|p| PathBuf::from(unsafe { take_co_string(p) }))
+                .filter(|p| !p.as_os_str().is_empty()),
+        }
+    }
+}
 
 /// Where each source lives. Tests point the folders at temporary trees and turn the packaged apps off.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SourceDirs {
-    pub start_menu_user: Option<PathBuf>,
-    pub start_menu_common: Option<PathBuf>,
-    pub desktop_user: Option<PathBuf>,
-    pub desktop_common: Option<PathBuf>,
+    pub start_menu_user: Folder,
+    pub start_menu_common: Folder,
+    pub desktop_user: Folder,
+    pub desktop_common: Folder,
     pub packaged: bool,
 }
 
 impl SourceDirs {
-    /// The known folders of this machine and the packaged apps.
+    /// The known folders of this user and the packaged apps. Looks nothing up: the scans do.
     pub fn system() -> SourceDirs {
-        let known = |id| {
-            // SAFETY: the returned string is ours and freed by `take_co_string`.
-            unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok().map(|p| PathBuf::from(unsafe { take_co_string(p) }))
-        };
         SourceDirs {
-            start_menu_user: known(&FOLDERID_Programs),
-            start_menu_common: known(&FOLDERID_CommonPrograms),
-            desktop_user: known(&FOLDERID_Desktop),
-            desktop_common: known(&FOLDERID_PublicDesktop),
+            start_menu_user: Folder::Known(FOLDERID_Programs),
+            start_menu_common: Folder::Known(FOLDERID_CommonPrograms),
+            desktop_user: Folder::Known(FOLDERID_Desktop),
+            desktop_common: Folder::Known(FOLDERID_PublicDesktop),
             packaged: true,
         }
     }
 
-    pub fn folder(&self, source: SourceId) -> Option<&Path> {
+    /// Every source off.
+    pub fn none() -> SourceDirs {
+        SourceDirs { start_menu_user: Folder::Off, start_menu_common: Folder::Off, desktop_user: Folder::Off, desktop_common: Folder::Off, packaged: false }
+    }
+
+    pub fn folder(&self, source: SourceId) -> &Folder {
         match source {
-            SourceId::StartMenuUser => self.start_menu_user.as_deref(),
-            SourceId::StartMenuCommon => self.start_menu_common.as_deref(),
-            SourceId::DesktopUser => self.desktop_user.as_deref(),
-            SourceId::DesktopCommon => self.desktop_common.as_deref(),
+            SourceId::StartMenuUser => &self.start_menu_user,
+            SourceId::StartMenuCommon => &self.start_menu_common,
+            SourceId::DesktopUser => &self.desktop_user,
+            SourceId::DesktopCommon => &self.desktop_common,
+            SourceId::PackagedApps => &Folder::Off,
+        }
+    }
+
+    pub fn folder_mut(&mut self, source: SourceId) -> Option<&mut Folder> {
+        match source {
+            SourceId::StartMenuUser => Some(&mut self.start_menu_user),
+            SourceId::StartMenuCommon => Some(&mut self.start_menu_common),
+            SourceId::DesktopUser => Some(&mut self.desktop_user),
+            SourceId::DesktopCommon => Some(&mut self.desktop_common),
             SourceId::PackagedApps => None,
         }
     }
@@ -57,7 +95,7 @@ impl SourceDirs {
     pub fn enabled(&self, source: SourceId) -> bool {
         match source {
             SourceId::PackagedApps => self.packaged,
-            s => self.folder(s).is_some(),
+            s => *self.folder(s) != Folder::Off,
         }
     }
 }
@@ -67,31 +105,41 @@ pub fn recursive(source: SourceId) -> bool {
     matches!(source, SourceId::StartMenuUser | SourceId::StartMenuCommon)
 }
 
-/// One scan of one source. Call on a thread with a COM apartment.
+/// One scan of one source. Call on a scan thread with a COM apartment.
 pub fn scan(source: SourceId, dirs: &SourceDirs) -> ScanOutcome {
     match source {
         SourceId::PackagedApps => scan_packaged(),
         s => match dirs.folder(s) {
-            Some(dir) => scan_folder(s, dir, recursive(s)),
-            None => ScanOutcome::Ok(Vec::new()),
+            Folder::Off => ScanOutcome::Ok(Vec::new()),
+            f => match f.resolve() {
+                Some(dir) => scan_folder(s, &dir, recursive(s)),
+                None => ScanOutcome::Failed,
+            },
         },
     }
 }
 
 /// A folder that cannot be read, or one of whose subfolders cannot be read, fails as a whole so the last
-/// good items stay (REQ-27).
+/// good items stay (REQ-27). A shortcut file in it that cannot be read is reported as such and keeps the item
+/// it gave before; the scan is then partial and is tried again.
 pub fn scan_folder(source: SourceId, dir: &Path, recurse: bool) -> ScanOutcome {
     let mut files = Vec::new();
     if walk(dir, recurse, &mut files).is_err() {
         return ScanOutcome::Failed;
     }
     let mut items = Vec::with_capacity(files.len());
+    let mut unreadable = Vec::new();
     for f in files {
-        if let Some(item) = read_item(source, &f) {
-            items.push(item);
+        match read_item(source, &f) {
+            Some(item) => items.push(item),
+            None => unreadable.push(f.to_string_lossy().to_string()),
         }
     }
-    ScanOutcome::Ok(items)
+    if unreadable.is_empty() {
+        ScanOutcome::Ok(items)
+    } else {
+        ScanOutcome::Partial { items, unreadable }
+    }
 }
 
 fn walk(dir: &Path, recurse: bool, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -114,10 +162,10 @@ fn extension(p: &Path) -> Option<String> {
     p.extension().map(|e| e.to_string_lossy().to_lowercase())
 }
 
-/// A shortcut or Internet shortcut as a raw item; `None` when the file cannot be read as one.
+/// A shortcut or Internet shortcut as a raw item; `None` when the file, its name or its data could not be read.
 pub fn read_item(source: SourceId, file: &Path) -> Option<RawItem> {
     let file_s = file.to_string_lossy().to_string();
-    let display_name = display_name(&file_s).unwrap_or_else(|| file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+    let display_name = display_name(&file_s)?;
     let target = match extension(file).as_deref() {
         Some("lnk") => {
             let link = read_link(&file_s)?;
@@ -149,19 +197,30 @@ pub struct Link {
     pub working_dir: String,
 }
 
-/// Target path (environment variables expanded), arguments and start directory of a shortcut file.
+/// The longest path the system handles, in UTF-16 units with the terminating NUL; it also covers the
+/// documented limits of a shortcut's arguments and start directory.
+const LONGEST: usize = 32_768;
+
+/// The text of a buffer a getter filled; `None` when it filled the whole buffer, so the text may be cut.
+fn whole(buf: &[u16]) -> Option<String> {
+    buf.iter().position(|&c| c == 0).map(|n| String::from_utf16_lossy(&buf[..n]))
+}
+
+/// Target path (environment variables expanded), arguments and start directory of a shortcut file; `None`
+/// when any of them could not be read whole.
 pub fn read_link(path: &str) -> Option<Link> {
     // SAFETY: COM calls on objects created here; buffers outlive the calls.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
-        let mut target = vec![0u16; 32768];
-        let _ = link.GetPath(&mut target, std::ptr::null_mut(), 0);
-        let mut args = vec![0u16; 32768];
-        let _ = link.GetArguments(&mut args);
-        let mut wd = vec![0u16; MAX_PATH as usize * 4];
-        let _ = link.GetWorkingDirectory(&mut wd);
-        Some(Link { target: from_wide(&target), arguments: from_wide(&args), working_dir: from_wide(&wd) })
+        let mut target = vec![0u16; LONGEST];
+        // A shortcut to something that is not a file has no path: that is an empty target, not an error.
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        let mut args = vec![0u16; LONGEST];
+        link.GetArguments(&mut args).ok()?;
+        let mut wd = vec![0u16; LONGEST];
+        link.GetWorkingDirectory(&mut wd).ok()?;
+        Some(Link { target: whole(&target)?, arguments: whole(&args)?, working_dir: whole(&wd)? })
     }
 }
 
@@ -208,18 +267,24 @@ pub fn scan_packaged() -> ScanOutcome {
         loop {
             let mut one = [None];
             let mut fetched = 0u32;
-            if en.Next(&mut one, Some(&mut fetched)).is_err() || fetched == 0 {
+            // An error partway is a failed scan, never a shorter list (REQ-27).
+            if en.Next(&mut one, Some(&mut fetched)).is_err() {
+                return ScanOutcome::Failed;
+            }
+            if fetched == 0 {
                 break;
             }
-            let Some(item) = one[0].take() else { break };
+            let Some(item) = one[0].take() else { return ScanOutcome::Failed };
             let family = item.cast::<IShellItem2>().ok().and_then(|i2| i2.GetString(&key).ok()).map(|s| take_co_string(s));
             if family.is_none_or(|f| f.is_empty()) {
                 continue;
             }
-            let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).map(|s| take_co_string(s)).unwrap_or_default();
-            let id = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(|s| take_co_string(s)).unwrap_or_default();
+            let (Ok(name), Ok(id)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else {
+                return ScanOutcome::Failed;
+            };
+            let (name, id) = (take_co_string(name), take_co_string(id));
             if name.is_empty() || id.is_empty() {
-                continue;
+                return ScanOutcome::Failed;
             }
             items.push(RawItem { source: SourceId::PackagedApps, file: None, display_name: name, target: RawTarget::Packaged { app_id: id } });
         }
@@ -235,4 +300,19 @@ pub fn app_parsing_name(app_id: &str) -> String {
 /// Whether a local path exists, without following anything over the network for longer than the system does.
 pub fn path_exists(path: &str) -> bool {
     Path::new(path).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole;
+
+    /// Finding 14: text that fills its whole buffer may have been cut, so it is not taken.
+    #[test]
+    fn a_filled_buffer_is_not_taken_as_whole_text() {
+        let full: Vec<u16> = "abc".encode_utf16().collect();
+        assert_eq!(whole(&full), None);
+        let mut ended = full.clone();
+        ended.push(0);
+        assert_eq!(whole(&ended).as_deref(), Some("abc"));
+    }
 }
