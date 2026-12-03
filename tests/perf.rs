@@ -119,7 +119,7 @@ impl Screen {
             let _ = BitBlt(self.mem, 0, 0, w, h, Some(self.screen), area.left, area.top, SRCCOPY);
             GetDIBits(self.mem, self.bmp, 0, self.h as u32, Some(self.buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
         }
-        let mut x: u64 = 0xcbf2_9ce4_8422_2325 ^ (w as u64) << 20 ^ h as u64;
+        let mut x: u64 = 0xcbf2_9ce4_8422_2325 ^ ((w as u64) << 20) ^ h as u64;
         for row in 0..h {
             let sy = area.top + row;
             for col in 0..w {
