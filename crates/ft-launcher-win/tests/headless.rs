@@ -1,0 +1,315 @@
+//! Windows tests without a window: real folder scans over temporary trees with shortcut files made at test time,
+//! the packaged apps of this machine (read only), storage, launch failures, and the indexer's refresh. Nothing
+//! here touches the operator's Start menu, desktop or settings.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, LaunchTarget, ScanOutcome, SourceHealth, SourceId, SOURCES};
+use ft_launcher_core::persist::{SETTINGS_FILE, USER_DATA_FILE};
+use ft_launcher_core::session::{LaunchOutcome, LaunchRequest};
+use ft_launcher_core::settings::Settings;
+use ft_launcher_core::user::UserData;
+use ft_launcher_win::icons;
+use ft_launcher_win::indexer::{self, FromIndexer, ToIndexer, REFRESH_BOUND};
+use ft_launcher_win::launch::launch;
+use ft_launcher_win::sources::{self, scan, scan_folder, scan_packaged, SourceDirs};
+use ft_launcher_win::storage::Store;
+use ft_launcher_win::util::Apartment;
+use windows::core::{Interface, HSTRING};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("ft-headless-{name}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        Temp(p)
+    }
+    fn dir(&self, rel: &str) -> PathBuf {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_lnk(file: &Path, target: &str, args: &str, workdir: &str) {
+    // SAFETY: COM calls on a shell link created here; strings outlive the calls.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        link.SetPath(&HSTRING::from(target)).unwrap();
+        link.SetArguments(&HSTRING::from(args)).unwrap();
+        link.SetWorkingDirectory(&HSTRING::from(workdir)).unwrap();
+        link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(file.as_os_str()), true).unwrap();
+    }
+}
+
+fn make_url(file: &Path, url: &str) {
+    std::fs::write(file, format!("[InternetShortcut]\r\nURL={url}\r\n")).unwrap();
+}
+
+fn names(snapshot: &CatalogSnapshot) -> Vec<String> {
+    let mut v: Vec<String> = snapshot.entries.iter().map(|e| e.name.display.to_string()).collect();
+    v.sort();
+    v
+}
+
+/// The SRC layout on real folders: a user menu, a common menu and a desktop under a temporary root. Targets
+/// are created where a vector needs one to exist; the rest are names only, as the vectors give them.
+#[test]
+fn src_vectors_on_real_shortcut_files() {
+    let _com = Apartment::enter();
+    let t = Temp::new("src");
+    let user = t.dir("menu-user");
+    let common = t.dir("menu-common");
+    let desk = t.dir("desktop");
+    let apps = t.dir("Apps");
+    for sub in ["Weixin", "Npp", "Foo", "Bar1", "Baz", "Cleaner"] {
+        t.dir(&format!("Apps/{sub}"));
+    }
+    let target = |rel: &str| apps.join(rel).display().to_string();
+    make_lnk(&user.join("微信.lnk"), &target("Weixin\\Weixin.exe"), "", "");
+    make_lnk(&t.dir("menu-user/工具").join("Notepad++.lnk"), &target("Npp\\notepad++.exe"), "", "");
+    make_lnk(&t.dir("menu-user/微信").join("卸载微信.lnk"), &target("Weixin\\uninst.exe"), "", "");
+    make_lnk(&t.dir("menu-common/Foo").join("Uninstall Foo.lnk"), &target("Foo\\unins000.exe"), "", "");
+    make_lnk(&common.join("Foo").join("Foo 帮助文档.lnk"), &target("Foo\\help.chm"), "", "");
+    make_url(&common.join("Foo").join("Foo 官方网站.url"), "https://example.com/");
+    make_url(&desk.join("某游戏.url"), "ms-calculator:");
+    make_url(&desk.join("新闻站.url"), "http://example.com/news");
+    make_lnk(&user.join("Foo.lnk"), &target("Foo\\foo.exe"), "", "");
+    make_lnk(&common.join("Foo.lnk"), &target("Foo\\foo.exe"), "", "");
+    make_lnk(&user.join("Foo（安全模式）.lnk"), &target("Foo\\foo.exe"), "", "");
+    make_lnk(&user.join("Bar.lnk"), &target("Bar1\\bar.exe"), "", "");
+    let bar2 = t.dir("D/Bar2");
+    make_lnk(&desk.join("Bar.lnk"), &bar2.join("bar.exe").display().to_string(), "", "");
+    make_lnk(&user.join("Baz.lnk"), &target("Baz\\baz.exe"), "", "");
+    make_lnk(&desk.join("Baz.lnk"), &target("Baz\\baz.exe").replace('\\', "/").to_uppercase(), "", "");
+    make_lnk(&user.join("卸载管家.lnk"), &target("Cleaner\\cleaner.exe"), "", "");
+
+    let dirs = SourceDirs {
+        start_menu_user: Some(user),
+        start_menu_common: Some(common),
+        desktop_user: Some(desk),
+        desktop_common: None,
+        packaged: false,
+    };
+    let mut b = CatalogBuilder::new();
+    for s in SOURCES {
+        b.apply(s, scan(s, &dirs));
+    }
+    let snap = b.build();
+    let all = names(&snap);
+    let count = |n: &str| all.iter().filter(|x| *x == n).count();
+    assert_eq!(count("微信"), 1, "SRC-01: {all:?}");
+    assert_eq!(count("Notepad++"), 1, "SRC-02");
+    assert_eq!(count("卸载微信"), 0, "SRC-03");
+    assert_eq!(count("Uninstall Foo"), 0, "SRC-04");
+    assert_eq!(count("Foo 帮助文档"), 0, "SRC-05");
+    assert_eq!(count("Foo 官方网站"), 0, "SRC-06");
+    assert_eq!(count("某游戏"), 1, "SRC-07");
+    assert_eq!(count("新闻站"), 0, "SRC-08");
+    assert_eq!(count("Foo"), 1, "SRC-09");
+    assert_eq!(count("Foo（安全模式）"), 1, "SRC-10");
+    assert_eq!(count("Bar"), 2, "SRC-11");
+    let bars: Vec<_> = snap.entries.iter().filter(|e| &*e.name.display == "Bar").collect();
+    assert!(bars.iter().all(|e| e.detail.is_some()) && bars[0].detail != bars[1].detail, "SRC-11 details");
+    assert_eq!(count("Baz"), 1, "SRC-12");
+    assert_eq!(count("卸载管家"), 1, "SRC-14");
+}
+
+/// SRC-13 on this machine's applications folder (read only): Calculator is listed under the name the shell
+/// shows and has an icon.
+#[test]
+fn src13_packaged_calculator_has_name_and_icon() {
+    let _com = Apartment::enter();
+    let ScanOutcome::Ok(items) = scan_packaged() else { panic!("the applications folder could not be read") };
+    let calc = items
+        .iter()
+        .find(|i| matches!(&i.target, ft_launcher_core::catalog::RawTarget::Packaged { app_id } if app_id == "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"))
+        .expect("Calculator is installed on the test machine");
+    let shown = sources::display_name(&sources::app_parsing_name("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")).unwrap();
+    assert_eq!(calc.display_name, shown);
+    let mut b = CatalogBuilder::new();
+    b.apply(SourceId::PackagedApps, ScanOutcome::Ok(vec![calc.clone()]));
+    let entry = b.build().entries[0].clone();
+    assert!(entry.location.is_none(), "O-09: a packaged app has no file to point at");
+    let (tx, rx) = icons::spawn(0, 0);
+    tx.send(icons::IconRequest { key: entry.key.clone(), source: icons::source_of(&entry), px: 48 }).unwrap();
+    let ready = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let pixels = ready.pixels.expect("an icon");
+    assert_eq!(pixels.len(), 48 * 48 * 4);
+    assert!(pixels.chunks(4).any(|p| p[3] != 0), "the icon has visible pixels");
+}
+
+/// REQ-25: an item the shell has no icon for comes back as `None`, which is drawn as the placeholder.
+#[test]
+fn a_missing_file_has_no_icon_and_gets_the_placeholder() {
+    let t = Temp::new("icon");
+    let (tx, rx) = icons::spawn(0, 0);
+    let key = ft_launcher_core::catalog::EntryKey::new("x");
+    tx.send(icons::IconRequest { key, source: t.0.join("gone.exe").display().to_string(), px: 32 }).unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().pixels.is_none());
+}
+
+/// REQ-27: a folder that cannot be read fails as a whole, so the last good items stay.
+#[test]
+fn an_unreadable_folder_fails_the_scan() {
+    let t = Temp::new("missing");
+    assert_eq!(scan_folder(SourceId::StartMenuUser, &t.0.join("not-there"), true), ScanOutcome::Failed);
+}
+
+/// REQ-73 data: the shortcut's own arguments and start directory are read, and the shortcut file is what the
+/// shell is handed.
+#[test]
+fn a_shortcut_keeps_its_arguments_and_start_directory() {
+    let _com = Apartment::enter();
+    let t = Temp::new("args");
+    let work = t.dir("Work");
+    let exe = t.dir("Tool").join("tool.exe");
+    std::fs::write(&exe, b"").unwrap();
+    let lnk = t.0.join("Tool.lnk");
+    make_lnk(&lnk, &exe.display().to_string(), "--safe", &work.display().to_string());
+    let link = sources::read_link(&lnk.display().to_string()).unwrap();
+    assert_eq!(link.arguments, "--safe");
+    assert_eq!(Path::new(&link.working_dir), work);
+    let item = sources::read_item(SourceId::StartMenuUser, &lnk).unwrap();
+    let mut b = CatalogBuilder::new();
+    b.apply(SourceId::StartMenuUser, ScanOutcome::Ok(vec![item]));
+    let e = b.build().entries[0].clone();
+    assert_eq!(e.launch, LaunchTarget::ShellFile { file: lnk.display().to_string(), working_dir: None });
+}
+
+/// REQ-74 and O-05: a target that is gone fails without asking the shell; so does a shortcut whose target is
+/// gone, and "open location" of a file that is gone.
+#[test]
+fn launching_what_is_gone_fails() {
+    let _com = Apartment::enter();
+    let t = Temp::new("gone");
+    let gone = t.0.join("gone.exe").display().to_string();
+    let open = |file: String| launch(&LaunchRequest::Open(LaunchTarget::ShellFile { file, working_dir: None }));
+    assert_eq!(open(gone.clone()), LaunchOutcome::Failed);
+    let lnk = t.0.join("Gone.lnk");
+    make_lnk(&lnk, &gone, "", "");
+    assert_eq!(open(lnk.display().to_string()), LaunchOutcome::Failed);
+    assert_eq!(launch(&LaunchRequest::OpenLocation { path: gone }), LaunchOutcome::Failed);
+    let bad_app = LaunchRequest::Open(LaunchTarget::Packaged { app_id: "FinalTools.NoSuchPackage_0000000000000!App".into() });
+    assert_eq!(launch(&bad_app), LaunchOutcome::Failed);
+}
+
+/// A stored file that does not parse is set aside under another name, never deleted, and the program starts
+/// from defaults; the next save writes a good file.
+#[test]
+fn an_unreadable_store_is_set_aside_and_defaults_apply() {
+    let t = Temp::new("store");
+    std::fs::write(t.0.join(SETTINGS_FILE), "{ not json").unwrap();
+    std::fs::write(t.0.join(USER_DATA_FILE), [0xFFu8, 0xFE, 0x00]).unwrap();
+    {
+        let store = Store::open(&t.0).unwrap();
+        assert_eq!(store.load_settings(), Settings::default());
+        assert_eq!(store.load_user_data(), UserData::default());
+        let kept: Vec<String> = std::fs::read_dir(&t.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(kept.iter().any(|n| n.starts_with("settings.json.unreadable-")), "{kept:?}");
+        assert!(kept.iter().any(|n| n.starts_with("userdata.json.unreadable-")), "{kept:?}");
+        assert!(!t.0.join(SETTINGS_FILE).exists());
+        store.save_settings(&Settings { recents_limit: 3, ..Settings::default() });
+    }
+    let again = Store::open(&t.0).unwrap();
+    assert_eq!(again.load_settings().recents_limit, 3);
+    let aside = std::fs::read_dir(&t.0).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("unreadable")).count();
+    assert_eq!(aside, 2, "the set-aside files are still there");
+}
+
+fn wait_catalog(rx: &Receiver<FromIndexer>, within: Duration, what: &str, pred: impl Fn(&CatalogSnapshot) -> bool) -> std::sync::Arc<CatalogSnapshot> {
+    let end = Instant::now() + within;
+    let mut last = None;
+    while Instant::now() < end {
+        if let Ok(FromIndexer::Catalog(c)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if pred(&c) {
+                return c;
+            }
+            last = Some(c);
+        }
+    }
+    panic!("{what}: not seen within {within:?}; last catalog {:?}", last.map(|c| names(&c)));
+}
+
+/// U-01, U-02, U-04 and U-05 on the indexer: the first snapshot comes as soon as a source is scanned; a new
+/// shortcut is found and a removed one is gone within the declared bound; a source folder that cannot be read
+/// keeps its earlier entries while the other sources go on.
+#[test]
+fn indexer_refreshes_within_the_bound_and_keeps_a_failed_source() {
+    let _com = Apartment::enter();
+    let t = Temp::new("indexer");
+    let user = t.dir("menu-user");
+    let desk = t.dir("desktop");
+    let exe = t.dir("Apps").join("app.exe");
+    std::fs::write(&exe, b"").unwrap();
+    make_lnk(&user.join("Old.lnk"), &exe.display().to_string(), "", "");
+    make_lnk(&desk.join("Desk.lnk"), &exe.display().to_string(), "", "");
+    let dirs = SourceDirs { start_menu_user: Some(user.clone()), desktop_user: Some(desk.clone()), ..SourceDirs::default() };
+    let (ix, rx) = indexer::spawn(dirs, 0, 0);
+
+    // U-05: entries come in as they are ready.
+    let first = wait_catalog(&rx, Duration::from_secs(5), "first snapshot", |c| c.entries.iter().any(|e| &*e.name.display == "Old"));
+    assert!(names(&first).contains(&"Old".to_string()));
+    wait_catalog(&rx, Duration::from_secs(5), "all sources scanned", |c| c.all_scanned());
+
+    // U-01.
+    let t0 = Instant::now();
+    make_lnk(&user.join("NewApp.lnk"), &exe.display().to_string(), "", "");
+    wait_catalog(&rx, REFRESH_BOUND, "U-01 NewApp", |c| names(c).contains(&"NewApp".to_string()));
+    println!("U-01 seen after {:?}", t0.elapsed());
+
+    // U-02.
+    let t0 = Instant::now();
+    std::fs::remove_file(user.join("NewApp.lnk")).unwrap();
+    wait_catalog(&rx, REFRESH_BOUND, "U-02 NewApp gone", |c| !names(c).contains(&"NewApp".to_string()));
+    println!("U-02 seen after {:?}", t0.elapsed());
+
+    // U-04: deny reading the user menu folder, make it signal, and wait past the bound.
+    let folder = user.display().to_string();
+    let deny = std::process::Command::new("icacls").args([folder.as_str(), "/deny", "*S-1-1-0:(RD)"]).output().unwrap();
+    assert!(deny.status.success(), "icacls deny: {}", String::from_utf8_lossy(&deny.stdout));
+    let restore = || {
+        let _ = std::process::Command::new("icacls").args([folder.as_str(), "/remove:d", "*S-1-1-0"]).output();
+    };
+    let result = std::panic::catch_unwind(|| {
+        assert!(std::fs::read_dir(&user).is_err(), "the folder is unreadable now");
+        make_lnk(&desk.join("Desk2.lnk"), &exe.display().to_string(), "", "");
+        ix.send(ToIndexer::Summoned { user_items: Vec::new() });
+        let c = wait_catalog(&rx, REFRESH_BOUND, "U-04 other source goes on", |c| names(c).contains(&"Desk2".to_string()));
+        std::thread::sleep(REFRESH_BOUND);
+        ix.send(ToIndexer::Summoned { user_items: Vec::new() });
+        let later = rx.try_iter().filter_map(|m| if let FromIndexer::Catalog(c) = m { Some(c) } else { None }).last().unwrap_or(c);
+        let n = names(&later);
+        assert!(n.contains(&"Old".to_string()) && n.contains(&"Desk".to_string()) && n.contains(&"Desk2".to_string()), "U-04: {n:?}");
+    });
+    restore();
+    if let Err(p) = result {
+        std::panic::resume_unwind(p);
+    }
+}
+
+/// A failed scan marks its source stale and keeps its entries (REQ-27), in the builder the indexer uses.
+#[test]
+fn a_failed_scan_keeps_the_last_good_items() {
+    let _com = Apartment::enter();
+    let t = Temp::new("stale");
+    let user = t.dir("menu-user");
+    make_lnk(&user.join("Keep.lnk"), "C:\\Apps\\keep.exe", "", "");
+    let mut b = CatalogBuilder::new();
+    b.apply(SourceId::StartMenuUser, scan_folder(SourceId::StartMenuUser, &user, true));
+    b.apply(SourceId::StartMenuUser, scan_folder(SourceId::StartMenuUser, &t.0.join("gone"), true));
+    assert_eq!(b.health(SourceId::StartMenuUser), SourceHealth::Stale);
+    assert_eq!(names(&b.build()), vec!["Keep".to_string()]);
+}
