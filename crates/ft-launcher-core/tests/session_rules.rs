@@ -225,3 +225,28 @@ fn the_window_menu_is_offered_only_while_shown() {
     assert!(!h.s.visible());
     assert!(h.labels(Section::Results).is_empty());
 }
+
+/// Remember-position mode before any drag, as the code owner answered it on 2026-12-03: the WIN-07 fallback,
+/// centred in the primary monitor's work area, and that position is remembered from then on.
+#[test]
+fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
+    let monitors: Vec<MonitorInfo> = layout_1().iter().map(monitor_info).collect();
+    let primary = monitors.iter().position(|m| m.primary).unwrap();
+    let other = (primary + 1) % monitors.len();
+    let at = PlaceInput { pointer_monitor: other, foreground_monitor: other };
+    let p = place(SummonPosition::Remembered, at, None, &monitors);
+    let centred = place(SummonPosition::PrimaryMonitor, at, None, &monitors);
+    assert_eq!((p.monitor, p.x, p.y, p.width), (primary, centred.x, centred.y, centred.width));
+    assert_eq!(p.new_remembered, Some(PointPx { x: centred.x, y: centred.y }));
+
+    let settings = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
+    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, UserData::default(), monitors);
+    h.at = at;
+    let fx = h.summon();
+    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
+    assert_eq!(h.s.user().remembered_position, Some(PointPx { x: centred.x, y: centred.y }));
+    h.key(Key::Escape);
+    let fx = h.summon();
+    assert!(!fx.contains(&Effect::SaveUserData), "the remembered position is used, not replaced: {fx:?}");
+    assert_eq!(h.s.placement().map(|p| (p.x, p.y)), Some((centred.x, centred.y)));
+}

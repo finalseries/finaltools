@@ -138,8 +138,9 @@ pub fn place(mode: SummonPosition, input: PlaceInput, remembered: Option<PointPx
             centred(p, &monitors[p])
         }
         SummonPosition::Remembered => {
+            // Before any drag there is nothing to remember: the same fallback as WIN-07.
             let Some(at) = remembered else {
-                return no_remembered_position();
+                return primary_fallback(monitors);
             };
             for (i, m) in monitors.iter().enumerate() {
                 let (width, max_height, max_lines) = size_on(m);
@@ -155,17 +156,17 @@ pub fn place(mode: SummonPosition, input: PlaceInput, remembered: Option<PointPx
                 }
             }
             // WIN-07: the remembered place is no longer fully visible.
-            let p = primary_index(monitors);
-            let mut placed = centred(p, &monitors[p]);
-            placed.new_remembered = Some(PointPx { x: placed.x, y: placed.y });
-            placed
+            primary_fallback(monitors)
         }
     }
 }
 
-/// Open question: in the remember-position mode, where the window appears before it has ever been dragged.
-fn no_remembered_position() -> Placement {
-    todo!("GAP-09")
+/// Centred in the primary monitor's work area, and remembered from now on (WIN-07).
+fn primary_fallback(monitors: &[MonitorInfo]) -> Placement {
+    let p = primary_index(monitors);
+    let mut placed = centred(p, &monitors[p]);
+    placed.new_remembered = Some(PointPx { x: placed.x, y: placed.y });
+    placed
 }
 
 /// Where a dragged window may stop: moved the least distance so that, at its maximum height, it lies inside

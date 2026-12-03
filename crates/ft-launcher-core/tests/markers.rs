@@ -12,7 +12,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, Sc
 use ft_launcher_core::matcher::Matcher;
 use ft_launcher_core::search::{search, SearchSet};
 use ft_launcher_core::session::{empty_areas, Command, Event, Key};
-use ft_launcher_core::settings::{Settings, SummonPosition};
+use ft_launcher_core::settings::Settings;
 use ft_launcher_core::text::Query;
 use ft_launcher_core::user::UserData;
 
@@ -96,14 +96,6 @@ fn stops_when_a_script_target_asks_for_its_menu() {
     let mut h = Harness::with_rows(rows_of(&[("Run Script", "C:\\Tools\\run.bat")]));
     h.type_text("run");
     h.menu("X00");
-}
-
-#[test]
-#[should_panic(expected = "GAP-09")]
-fn stops_when_remembered_mode_has_no_position_yet() {
-    let settings = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
-    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, Default::default(), one_monitor());
-    h.summon();
 }
 
 #[test]

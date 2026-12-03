@@ -9,7 +9,6 @@ mod kit;
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::catalog::EntryKey;
-use ft_launcher_core::placement::PointPx;
 use ft_launcher_core::settings::{InputRetention, SummonPosition};
 use ft_launcher_core::user::UserData;
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -201,7 +200,8 @@ fn d01_pointer_monitor_placement() {
     assert_eq!((s.rect.2, s.rect.3), (rc.right - rc.left, rc.bottom - rc.top));
 }
 
-/// D-06: remember-position mode shows the window where it was last dropped.
+/// D-06: remember-position mode shows the window where it was last dropped. Before any drag it is centred on
+/// the primary monitor's work area (the code owner's answer of 2026-12-03, the WIN-07 fallback).
 #[test]
 fn d06_remembered_position_after_a_drag() {
     let _one = serial();
@@ -210,15 +210,15 @@ fn d06_remembered_position_after_a_drag() {
     let m = *mons.infos.iter().find(|m| m.primary).unwrap();
     let mut setup = Setup::new("d06");
     setup.settings.summon_position = SummonPosition::Remembered;
-    let u = UserData { remembered_position: Some(PointPx { x: m.work.left + 40, y: m.work.top + 40 }), ..UserData::default() };
-    setup.write_user_data(&u);
     let l = setup.start();
     l.summon();
     let before = rect_of(l.hwnd);
-    assert_eq!((before.left, before.top), (m.work.left + 40, m.work.top + 40));
-    drag(before.left + m.dpi.px(6), before.top + m.dpi.px(30), 300, 200);
+    let w = m.work;
+    assert!((before.left + before.right) - (w.left + w.right) <= 2 && (w.left + w.right) - (before.left + before.right) <= 2, "centred: {before:?}");
+    assert!(before.top >= w.top && before.bottom <= w.bottom);
+    drag(before.left + m.dpi.px(6), before.top + m.dpi.px(30), -300, 150);
     let after = l.wait("dragged", |s| s.rect.0 != before.left).rect;
-    assert_eq!((after.0, after.1), (before.left + 300, before.top + 200));
+    assert_eq!((after.0, after.1), (before.left - 300, before.top + 150));
     press(VK_ESCAPE);
     l.wait("hidden", |s| !s.visible);
     l.summon();
