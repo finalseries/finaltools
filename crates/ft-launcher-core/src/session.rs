@@ -528,9 +528,6 @@ impl Session {
     }
 
     fn launch(&mut self, now: u64, entry: Arc<Entry>, query: Option<Box<str>>, action: Action, out: &mut Vec<Effect>) {
-        if !matches!(action, Action::OpenLocation) && entry.kind == EntryKind::UserFile && entry.target_class == TargetClass::Script {
-            start_directory_for_script();
-        }
         let (request, learns) = match action {
             Action::Open => (LaunchRequest::Open(entry.launch.clone()), true),
             Action::RunAsAdmin => (LaunchRequest::RunAsAdmin(entry.launch.clone()), true),
@@ -556,10 +553,8 @@ impl Session {
         } else if e.kind == EntryKind::AppProtocol {
             items.extend(open_location_for_protocol());
         }
-        match e.target_class {
-            TargetClass::Exe => items.push(MenuItem::RunAsAdmin),
-            TargetClass::Script => items.extend(run_as_admin_for_script()),
-            TargetClass::Other => {}
+        if e.target_class == TargetClass::Exe {
+            items.push(MenuItem::RunAsAdmin);
         }
         items.push(if self.user.pinned.contains(&e.key) { MenuItem::Unpin } else { MenuItem::Pin });
         items.push(MenuItem::AddAlias);
@@ -755,14 +750,4 @@ fn stop_app_entries_while_apps_off() {
 /// Open question: what "open location" opens for an entry whose target is a protocol address.
 fn open_location_for_protocol() -> Option<MenuItem> {
     todo!("GAP-10")
-}
-
-/// Open question: whether a `.com`, `.bat` or `.cmd` user item starts in its own folder.
-fn start_directory_for_script() {
-    todo!("GAP-12")
-}
-
-/// Open question: whether a `.com`, `.bat` or `.cmd` target offers run as administrator.
-fn run_as_admin_for_script() -> Option<MenuItem> {
-    todo!("GAP-08")
 }

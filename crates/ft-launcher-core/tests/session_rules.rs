@@ -250,3 +250,43 @@ fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
     assert!(!fx.contains(&Effect::SaveUserData), "the remembered position is used, not replaced: {fx:?}");
     assert_eq!(h.s.placement().map(|p| (p.x, p.y)), Some((centred.x, centred.y)));
 }
+
+/// `.com`, `.bat` and `.cmd` targets are executable entries, as the code owner answered it on 2026-12-03:
+/// their menu offers run as administrator (REQ-71), and a user item that is such a file starts in its own
+/// folder (REQ-73), exactly as `.exe` does.
+#[test]
+fn com_bat_and_cmd_are_handled_as_executables() {
+    for ext in ["exe", "com", "bat", "cmd", "BAT", "Cmd"] {
+        let rows = vec![CatRow { id: "X00".into(), name: "Run Tool".into(), target: format!(r"C:\Tools\run.{ext}") }];
+        let mut h = Harness::with_rows(rows);
+        h.type_text("run");
+        let items = h.menu("X00");
+        assert!(items.contains(&MenuItem::RunAsAdmin), "{ext}: {items:?}");
+        let (_, req) = {
+            let fx = h.choose("X00", MenuItem::RunAsAdmin);
+            fx.iter()
+                .find_map(|e| match e {
+                    Effect::Launch { ticket, request } => Some((*ticket, request.clone())),
+                    _ => None,
+                })
+                .expect("a launch")
+        };
+        assert!(matches!(req, LaunchRequest::RunAsAdmin(_)), "{ext}: {req:?}");
+
+        let path = format!(r"D:\Tools\build.{ext}");
+        let mut h = with_items(&[&path]);
+        h.type_text("build");
+        let items = h.menu(&format!("build.{ext}"));
+        assert!(items.contains(&MenuItem::RunAsAdmin), "{ext}: {items:?}");
+        let fx = h.enter_on(&format!("build.{ext}"));
+        let req = fx.iter().find_map(|e| if let Effect::Launch { request, .. } = e { Some(request.clone()) } else { None }).unwrap();
+        assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: path.clone(), working_dir: Some(r"D:\Tools".into()) }), "{ext}");
+    }
+    // Anything else still gets neither.
+    let mut h = with_items(&[A]);
+    h.type_text("报表甲");
+    assert!(!h.menu("报表甲.txt").contains(&MenuItem::RunAsAdmin));
+    let fx = h.enter_on("报表甲.txt");
+    let req = fx.iter().find_map(|e| if let Effect::Launch { request, .. } = e { Some(request.clone()) } else { None }).unwrap();
+    assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: A.into(), working_dir: None }));
+}

@@ -11,7 +11,7 @@ use common::*;
 use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, ScanOutcome, SourceId};
 use ft_launcher_core::matcher::Matcher;
 use ft_launcher_core::search::{search, SearchSet};
-use ft_launcher_core::session::{empty_areas, Command, Event, Key};
+use ft_launcher_core::session::{empty_areas, Command, Event};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::text::Query;
 use ft_launcher_core::user::UserData;
@@ -91,14 +91,6 @@ fn duplicates(a: &str, b: &str) {
 }
 
 #[test]
-#[should_panic(expected = "GAP-08")]
-fn stops_when_a_script_target_asks_for_its_menu() {
-    let mut h = Harness::with_rows(rows_of(&[("Run Script", "C:\\Tools\\run.bat")]));
-    h.type_text("run");
-    h.menu("X00");
-}
-
-#[test]
 #[should_panic(expected = "GAP-10")]
 fn stops_when_a_protocol_entry_asks_for_its_menu() {
     let mut h = Harness::with_rows(rows_of(&[("某游戏", "gamehub://run/12345")]));
@@ -116,15 +108,6 @@ fn stops_when_a_removed_user_item_with_an_alias_is_added_back() {
     h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "周报".into() }));
     h.ev(Event::Command(Command::RemoveUserItem(key)));
     h.ev(Event::Command(Command::AddUserItem { path: path.into(), is_dir: false }));
-}
-
-#[test]
-#[should_panic(expected = "GAP-12")]
-fn stops_when_a_script_user_item_is_opened() {
-    let mut h = Harness::cat_a();
-    h.ev(Event::Command(Command::AddUserItem { path: "D:\\Tools\\build.cmd".into(), is_dir: false }));
-    h.type_text("build");
-    h.key(Key::Enter);
 }
 
 #[test]
@@ -198,12 +181,6 @@ fn stops_outside_the_view_change_nothing() {
     let row = h.row_of("X00");
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.ev(Event::RowMenu(row)))).is_err());
     assert_eq!((h.s.view().selected, h.s.text().to_string(), h.s.user().clone()), before);
-    h.ev(Event::Command(Command::AddUserItem { path: "D:\\Tools\\build.cmd".into(), is_dir: false }));
-    h.type_text("build");
-    let user = h.s.user().clone();
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.key(Key::Enter))).is_err());
-    assert!(h.s.visible(), "nothing hid");
-    assert_eq!(h.s.user(), &user);
 }
 
 /// The same states with the trigger taken away do not stop: the stops are narrow.

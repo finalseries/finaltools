@@ -64,9 +64,8 @@ pub enum LaunchTarget {
 /// What kind of file the launch target is, for the run-as-administrator item (REQ-71).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetClass {
+    /// `.exe`, `.com`, `.bat`, `.cmd`: an executable entry.
     Exe,
-    /// `.com`, `.bat`, `.cmd`: whether these count as executable entries is an open question.
-    Script,
     Other,
 }
 
@@ -292,8 +291,7 @@ fn detail_of(e: &Entry) -> String {
 
 pub fn class_of(path: &str) -> TargetClass {
     match extension(path).as_deref() {
-        Some("exe") => TargetClass::Exe,
-        Some("com" | "bat" | "cmd") => TargetClass::Script,
+        Some("exe" | "com" | "bat" | "cmd") => TargetClass::Exe,
         _ => TargetClass::Other,
     }
 }
