@@ -247,6 +247,12 @@ pub fn raw_items(rows: &[CatRow]) -> Vec<RawItem> {
                 display_name: r.name.clone(),
                 target: RawTarget::Packaged { app_id: app.to_string() },
             },
+            None if r.target.contains("://") => RawItem {
+                source: SourceId::DesktopUser,
+                file: Some(format!(r"C:\Desktop\{}.url", r.name)),
+                display_name: r.name.clone(),
+                target: RawTarget::Url { url: r.target.clone(), scheme_has_handler: true },
+            },
             None => RawItem {
                 source: SourceId::StartMenuUser,
                 file: Some(format!("C:\\Menu\\{}.lnk", r.name)),
@@ -420,9 +426,25 @@ impl Harness {
             .expect("a menu is shown")
     }
 
-    pub fn choose(&mut self, label: &str, item: MenuItem) -> Vec<Effect> {
+    /// Moves the selection to a shown row with the arrow keys and presses Enter.
+    pub fn enter_on(&mut self, label: &str) -> Vec<Effect> {
         let row = self.row_of(label);
-        self.ev(Event::MenuChosen { row, item })
+        while self.s.view().selected != Some(row) {
+            self.key(Key::Down);
+        }
+        self.key(Key::Enter)
+    }
+
+    /// The catalog entry of a CAT-A id.
+    pub fn entry(&self, label: &str) -> Arc<ft_launcher_core::catalog::Entry> {
+        self.catalog.get(&self.key_of(label)).expect("entry in catalog").clone()
+    }
+
+    /// Opens the item menu of a shown row and chooses `item` from it.
+    pub fn choose(&mut self, label: &str, item: MenuItem) -> Vec<Effect> {
+        let key = self.s.view().rows[self.row_of(label)].entry.key.clone();
+        self.menu(label);
+        self.ev(Event::MenuChosen { key, item })
     }
 
     pub fn finish(&mut self, ticket: u64, outcome: LaunchOutcome) -> Vec<Effect> {

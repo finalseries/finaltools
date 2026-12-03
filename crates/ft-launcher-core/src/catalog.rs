@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::filter::{keep_shortcut, keep_url};
 use crate::name::IndexedName;
 use crate::pathkey::{extension, file_name, parent, PathKey};
-use crate::text::fold_str;
 
 /// Persistent identity of an entry; pins, recents, history and aliases refer to entries by it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -176,27 +175,28 @@ impl CatalogBuilder {
 
     /// Filter, dedupe and index. Deterministic: the same items give the same snapshot.
     pub fn build(&self) -> CatalogSnapshot {
+        // REQ-24: one entry per display name, compared as shown, and target. Folding is for matching only.
         let mut groups: BTreeMap<(String, String), Vec<&RawItem>> = BTreeMap::new();
         for items in self.items.values() {
             for it in items {
                 if let Some(identity) = target_identity(it) {
-                    groups.entry((fold_str(&it.display_name), identity)).or_default().push(it);
+                    groups.entry((it.display_name.clone(), identity)).or_default().push(it);
                 }
             }
         }
         let mut entries: Vec<Entry> = Vec::new();
-        for ((folded, identity), mut group) in groups {
+        for ((display, identity), mut group) in groups {
             group.sort_by(|a, b| (a.source, &a.file).cmp(&(b.source, &b.file)));
             stop_if_launch_settings_differ(&group);
-            entries.push(entry_from(group[0], &folded, &identity));
+            entries.push(entry_from(group[0], &display, &identity));
         }
         // Same name, other target: show where each one points (REQ-24, SRC-11).
-        let mut by_name: HashMap<Box<[char]>, usize> = HashMap::new();
+        let mut by_name: HashMap<Box<str>, usize> = HashMap::new();
         for e in &entries {
-            *by_name.entry(e.name.folded.clone()).or_default() += 1;
+            *by_name.entry(e.name.display.clone()).or_default() += 1;
         }
         for e in &mut entries {
-            if by_name[&e.name.folded] > 1 {
+            if by_name[&e.name.display] > 1 {
                 e.detail = Some(detail_of(e));
             }
         }
@@ -212,7 +212,8 @@ impl CatalogBuilder {
 }
 
 /// Open question: two shortcuts share display name and target but not their arguments or start directory.
-/// Which one the single entry launches with is not determined, so the build stops here.
+/// Which one the single entry launches with is not determined, so the build stops here. Arguments are
+/// compared as written; start directories as paths.
 fn stop_if_launch_settings_differ(group: &[&RawItem]) {
     if group.len() > 1 && launch_settings_differ(group) {
         todo!("GAP-07");
@@ -222,7 +223,7 @@ fn stop_if_launch_settings_differ(group: &[&RawItem]) {
 fn launch_settings_differ(group: &[&RawItem]) -> bool {
     let settings = |it: &RawItem| match &it.target {
         RawTarget::File { arguments, working_dir, .. } => {
-            (arguments.trim().to_string(), PathKey::from_windows_path(working_dir.trim()))
+            (arguments.clone(), PathKey::from_windows_path(working_dir))
         }
         _ => (String::new(), PathKey::from_windows_path("")),
     };
@@ -241,12 +242,12 @@ fn target_identity(it: &RawItem) -> Option<String> {
     }
 }
 
-fn entry_from(it: &RawItem, folded: &str, identity: &str) -> Entry {
+fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
     let name = IndexedName::new(&it.display_name);
     let file = it.file.clone();
     match &it.target {
         RawTarget::File { path, .. } => Entry {
-            key: EntryKey::new(format!("lnk|{}|{folded}", &identity["file|".len()..])),
+            key: EntryKey::new(format!("lnk|{}|{display}", &identity["file|".len()..])),
             kind: EntryKind::Shortcut,
             source: Some(it.source),
             name,
@@ -257,7 +258,7 @@ fn entry_from(it: &RawItem, folded: &str, identity: &str) -> Entry {
             broken: false,
         },
         RawTarget::Url { url, .. } => Entry {
-            key: EntryKey::new(format!("url|{url}|{folded}")),
+            key: EntryKey::new(format!("url|{url}|{display}")),
             kind: EntryKind::AppProtocol,
             source: Some(it.source),
             name,
@@ -307,8 +308,8 @@ pub fn user_entry(path: &str, is_dir: bool, exists: bool) -> Entry {
         detail: None,
         launch: LaunchTarget::ShellFile {
             file: path.to_string(),
-            // A file opens with its own folder as start directory (REQ-73, O-11).
-            working_dir: if is_dir { None } else { parent(path).map(str::to_string) },
+            // An executable starts in its own folder (REQ-73, O-11); for anything else the system decides.
+            working_dir: if !is_dir && class_of(path) == TargetClass::Exe { parent(path).map(str::to_string) } else { None },
         },
         location: Some(path.to_string()),
         target_class: if is_dir { TargetClass::Other } else { class_of(path) },

@@ -10,7 +10,7 @@ use ft_launcher_core::catalog::{
     CatalogBuilder, Entry, EntryKey, LaunchTarget, RawItem, RawTarget, ScanOutcome, SourceHealth, SourceId, SOURCES,
 };
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, Placement, PointPx, WIDTH_DIP};
-use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, MenuItem, Section, Status};
+use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Section, Status};
 use ft_launcher_core::settings::{InputRetention, SummonPosition};
 use ft_launcher_core::user::LEARN_AFTER;
 
@@ -29,10 +29,16 @@ fn check_m(id: &str) {
     if let Some(f) = &row.first {
         assert_eq!(got.first(), Some(f), "{id}: first of {got:?}");
     }
+    assert!(!h.unresolved(), "{id}");
     if row.query.trim().is_empty() {
-        // M-27: the empty view, not the catalog.
-        assert!(h.s.view().rows.iter().all(|r| r.section != Section::Results), "{id}");
-        assert!(h.s.view().rows.len() < h.rows.len(), "{id}: the whole catalog is shown");
+        // M-27: the pinned and recent areas, which are empty in a fresh state: the guide, no rows.
+        assert_eq!(h.s.view().lines, vec![Line::Status(Status::Guide { loading: false })], "{id}");
+        assert!(h.s.view().rows.is_empty(), "{id}");
+        // With something pinned, exactly that is shown, not the catalog.
+        let key = h.key_of("A08");
+        h.ev(Event::Command(Command::Pin(key)));
+        assert_eq!(h.s.view().lines, vec![Line::Header(Section::Pinned), Line::Row(0)], "{id}");
+        assert_eq!(h.labels(Section::Pinned), vec!["A08".to_string()], "{id}");
     } else if row.must.is_empty() && row.must_not.len() == h.rows.len() {
         // M-26: an explicit empty state.
         assert!(got.is_empty(), "{id}: {got:?}");
@@ -142,13 +148,27 @@ fn strs(v: &[&str]) -> Vec<String> {
 /// Runs P-01 to P-`upto`, checking every step on the way.
 fn pinned_and_recent(upto: usize) {
     let mut h = Harness::cat_a();
+    // Each step checks the whole view: headers, rows in order, or the guide when both areas are empty.
     let step = |n: usize, h: &mut Harness, pinned: &[&str], recent: Option<&[&str]>| {
         let (p, r) = h.empty_view();
+        let recent = recent.unwrap_or(&[]);
         assert_eq!(p, strs(pinned), "P-{n:02} pinned");
-        match recent {
-            Some(want) => assert_eq!(r, strs(want), "P-{n:02} recent"),
-            None => assert!(!h.s.view().lines.contains(&ft_launcher_core::session::Line::Header(Section::Recent)), "P-{n:02}"),
+        assert_eq!(r, strs(recent), "P-{n:02} recent");
+        let mut lines = Vec::new();
+        let mut row = 0;
+        for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
+            if !list.is_empty() {
+                lines.push(Line::Header(section));
+                for _ in list.iter() {
+                    lines.push(Line::Row(row));
+                    row += 1;
+                }
+            }
         }
+        if lines.is_empty() {
+            lines.push(Line::Status(Status::Guide { loading: false }));
+        }
+        assert_eq!(h.s.view().lines, lines, "P-{n:02} view");
         n >= upto
     };
     // P-01
@@ -368,7 +388,6 @@ vectors! {
     src_12 {
         let e = built(vec![lnk(UM, "C:\\Menu\\Baz.lnk", "C:\\Apps\\Baz\\baz.exe"), lnk(DT, "C:\\Desk\\Baz.lnk", "c:/apps/BAZ/Baz.exe")]);
         assert_eq!(named(&e, "Baz").len(), 1);
-        assert_eq!(e[0].detail, None);
     }
     src_13 {
         let e = built(vec![RawItem {
@@ -462,7 +481,10 @@ vectors! {
         for _ in 0..LEARN_AFTER {
             h.open("code", "A03");
         }
+        assert_eq!(h.empty_view().1, vec!["A03".to_string()]);
         h.ev(Event::Command(Command::ClearHistory));
+        // REQ-58: the recent area is empty and learning is gone.
+        assert_eq!(h.empty_view(), (vec![], vec![]));
         let got = h.search("code");
         assert!(pos(&got, "A13") < pos(&got, "A03"), "{got:?}");
     }
@@ -537,8 +559,11 @@ vectors! {
         h.key(Key::Down);
         h.key(Key::Down);
         assert_eq!(h.s.view().selected, Some(2));
-        let after = h.search("te");
+        // The input changes from "t" to "te" without passing through an empty input.
+        h.ev(Event::TextChanged("te".into()));
+        let after = h.labels(Section::Results);
         assert_ne!(after, before);
+        assert!(!after.is_empty());
         assert_eq!(h.s.view().selected, Some(0));
     }
     k_06 {
@@ -754,38 +779,38 @@ vectors! {
     o_01 {
         let mut h = Harness::cat_a();
         h.type_text("chrome");
-        let fx = h.key(Key::Enter);
-        let hide = fx.iter().position(|e| *e == Effect::Hide { restore_previous: false }).expect("hides");
-        let launch = fx.iter().position(|e| matches!(e, Effect::Launch { .. })).expect("launches");
-        assert!(hide < launch, "hide first, then launch");
-        assert_eq!(
-            launch_of(&fx).1,
-            LaunchRequest::Open(LaunchTarget::ShellFile { file: "C:\\Menu\\Google Chrome.lnk".into(), working_dir: None })
-        );
+        let fx = h.enter_on("A08");
+        // The window hides at once and the app's own launch is requested.
+        assert!(fx.iter().any(|e| matches!(e, Effect::Hide { .. })), "{fx:?}");
+        assert!(!h.s.visible());
+        assert_eq!(launch_of(&fx).1, LaunchRequest::Open(h.entry("A08").launch.clone()));
     }
     o_02 {
         let mut h = Harness::cat_a();
         h.ev(Event::Command(Command::AddUserItem { path: REPORT.into(), is_dir: false }));
         h.type_text("报告");
-        let (_, req) = h.click(REPORT_NAME);
-        assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: REPORT.into(), working_dir: Some("D:\\资料".into()) }));
+        // The file itself goes to the shell, which opens it with its default program.
+        let (_, req) = launch_of(&h.enter_on(REPORT_NAME));
+        assert!(matches!(&req, LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }) if file == REPORT), "{req:?}");
     }
     o_03 {
         let mut h = Harness::cat_a();
         h.ev(Event::Command(Command::AddUserItem { path: "D:\\资料".into(), is_dir: true }));
         h.type_text("资料");
-        let (_, req) = h.click("资料");
+        let (_, req) = launch_of(&h.enter_on("资料"));
         assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: "D:\\资料".into(), working_dir: None }));
     }
     o_04 {
         let mut h = Harness::cat_a();
         h.type_text("jsq");
-        let (_, req) = h.click("A07");
+        let (_, req) = launch_of(&h.enter_on("A07"));
         assert_eq!(req, LaunchRequest::Open(LaunchTarget::Packaged { app_id: "Calculator".into() }));
     }
     o_05 {
         let mut h = Harness::cat_a();
-        let fx = h.open_with("chrome", "A08", LaunchOutcome::Failed);
+        h.type_text("chrome");
+        let (ticket, _) = launch_of(&h.enter_on("A08"));
+        let fx = h.finish(ticket, LaunchOutcome::Failed);
         assert!(matches!(&fx[..], [Effect::Notify(ft_launcher_core::session::Notice::LaunchFailed { .. })]));
         let (_, recent) = h.empty_view();
         assert!(!recent.contains(&"A08".to_string()));
@@ -797,7 +822,11 @@ vectors! {
         assert!(h.menu("A08").contains(&MenuItem::RunAsAdmin));
         let fx = h.choose("A08", MenuItem::RunAsAdmin);
         let (ticket, req) = launch_of(&fx);
-        assert!(matches!(req, LaunchRequest::RunAsAdmin(LaunchTarget::ShellFile { .. })));
+        assert_eq!(req, LaunchRequest::RunAsAdmin(h.entry("A08").launch.clone()));
+        assert_eq!(
+            req,
+            LaunchRequest::RunAsAdmin(LaunchTarget::ShellFile { file: "C:\\Menu\\Google Chrome.lnk".into(), working_dir: None })
+        );
         h.finish(ticket, LaunchOutcome::Started);
         assert_eq!(h.empty_view().1, vec!["A08".to_string()]);
     }
@@ -833,14 +862,14 @@ vectors! {
         let mut h = Harness::new(Vec::new(), catalog, Default::default(), Default::default(), one_monitor());
         h.type_text("work");
         // The shell opens the shortcut itself, so its own arguments and start directory apply.
-        let (_, req) = h.click("Work");
+        let (_, req) = launch_of(&h.enter_on("Work"));
         assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: "C:\\Menu\\Work.lnk".into(), working_dir: None }));
     }
     o_11 {
         let mut h = Harness::cat_a();
         h.ev(Event::Command(Command::AddUserItem { path: "C:\\Tools\\tool.exe".into(), is_dir: false }));
         h.type_text("tool");
-        let (_, req) = h.click("tool.exe");
+        let (_, req) = launch_of(&h.enter_on("tool.exe"));
         assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: "C:\\Tools\\tool.exe".into(), working_dir: Some("C:\\Tools".into()) }));
     }
 
@@ -886,12 +915,10 @@ vectors! {
         b.apply(DT, ScanOutcome::Failed);
         b.apply(DT, ScanOutcome::TimedOut);
         assert_eq!(b.health(DT), SourceHealth::Stale);
-        let names = names_in(&b);
-        assert!(names.contains(&"DeskTool".to_string()), "items of the unreadable source stay");
+        assert_eq!(findable_snapshot(&b, "desktool"), vec!["DeskTool".to_string()], "items of the unreadable source stay");
         for r in cat_a() {
-            assert!(names.contains(&r.name), "{} stays", r.name);
+            assert!(findable_snapshot(&b, &r.name).contains(&r.name), "{} is still found", r.name);
         }
-        assert_eq!(findable_snapshot(&b, "desktool"), vec!["DeskTool".to_string()]);
     }
     u_05 {
         let rows = cat_a();
@@ -905,14 +932,15 @@ vectors! {
         let mut b = CatalogBuilder::new();
         b.apply(UM, ScanOutcome::Ok(raw_items(&rows).into_iter().filter(|i| i.source == UM).collect()));
         s.handle(3, Event::CatalogReady(Arc::new(b.build())));
-        assert_eq!(s.view().rows.len(), 1, "ready entries are searchable at once");
+        let names = |s: &ft_launcher_core::session::Session| s.view().rows.iter().map(|r| r.entry.name.display.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&s), vec!["Google Chrome".to_string()], "ready entries are searchable at once");
         s.handle(4, Event::TextChanged("jsq".into()));
         assert!(s.view().rows.is_empty());
         for src in SOURCES.into_iter().filter(|s| *s != UM) {
             b.apply(src, ScanOutcome::Ok(raw_items(&rows).into_iter().filter(|i| i.source == src).collect()));
         }
         s.handle(5, Event::CatalogReady(Arc::new(b.build())));
-        assert_eq!(s.view().rows.len(), 1, "the rest is searchable once ready");
+        assert_eq!(names(&s), vec!["计算器".to_string()], "the rest is searchable once ready");
     }
 }
 

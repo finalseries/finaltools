@@ -59,7 +59,10 @@ fn filter_rules() {
 fn query_folding() {
     let q = Query::parse("  ＱＱ　音乐  ").unwrap();
     assert_eq!(q.key.as_ref(), "qq音乐");
-    assert_eq!(q.trimmed.iter().collect::<String>(), "qq 音乐");
+    assert_eq!(q.trimmed.iter().collect::<String>(), "qq\u{3000}音乐");
+    // Symbols keep their width (REQ-49): a full-width plus is not an ASCII plus.
+    assert_eq!(Query::parse("＋").unwrap().key.as_ref(), "＋");
+    assert_eq!(Query::parse("Ａ１").unwrap().key.as_ref(), "a1");
     assert!(Query::parse(" \u{3000} ").is_none());
 }
 

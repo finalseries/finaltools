@@ -29,6 +29,12 @@ impl RectPx {
     pub fn contains(&self, r: &RectPx) -> bool {
         r.left >= self.left && r.top >= self.top && r.right <= self.right && r.bottom <= self.bottom
     }
+    /// The area shared with `r`, zero when they do not overlap.
+    pub fn overlap(&self, r: &RectPx) -> i64 {
+        let w = i64::from(self.right.min(r.right)) - i64::from(self.left.max(r.left));
+        let h = i64::from(self.bottom.min(r.bottom)) - i64::from(self.top.max(r.top));
+        w.max(0) * h.max(0)
+    }
 }
 
 /// Dots per inch of a monitor; 96 is 100 %.
@@ -137,8 +143,14 @@ pub fn place(mode: SummonPosition, input: PlaceInput, remembered: Option<PointPx
             };
             for (i, m) in monitors.iter().enumerate() {
                 let (width, max_height, max_lines) = size_on(m);
-                let r = RectPx { left: at.x, top: at.y, right: at.x + width, bottom: at.y + max_height };
-                if m.work.contains(&r) {
+                // Stored coordinates can be anything; compare in a wider type.
+                let (x, y) = (i64::from(at.x), i64::from(at.y));
+                let w = &m.work;
+                let inside = x >= i64::from(w.left)
+                    && y >= i64::from(w.top)
+                    && x + i64::from(width) <= i64::from(w.right)
+                    && y + i64::from(max_height) <= i64::from(w.bottom);
+                if inside {
                     return Placement { monitor: i, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, new_remembered: None };
                 }
             }

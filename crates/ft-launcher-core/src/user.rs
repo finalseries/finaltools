@@ -46,6 +46,22 @@ impl History {
     }
 }
 
+/// What a removed user item leaves behind: kept only so that adding the same path back reaches the open
+/// question of whether it applies again. Nothing else reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Removed {
+    pub aliases: Vec<String>,
+    pub by_query: BTreeMap<String, QueryUse>,
+    pub total: u32,
+}
+
+impl Removed {
+    fn is_empty(&self) -> bool {
+        self.aliases.is_empty() && self.by_query.is_empty() && self.total == 0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserData {
@@ -57,30 +73,54 @@ pub struct UserData {
     pub recents: Vec<EntryKey>,
     pub history: History,
     pub remembered_position: Option<PointPx>,
+    pub removed: BTreeMap<EntryKey, Removed>,
 }
 
 impl UserData {
-    /// Adds a user item; false when one with the same path identity is already there.
+    /// Makes stored numbers consistent after loading: the clock is at least every recorded open.
+    pub fn validate(&mut self) {
+        let lasts = self.history.by_query.values().flat_map(|m| m.values()).map(|u| u.last);
+        let removed = self.removed.values().flat_map(|r| r.by_query.values()).map(|u| u.last);
+        self.history.clock = lasts.chain(removed).fold(self.history.clock, u64::max);
+    }
+
+    /// Adds a user item; false when one with the same path identity is already there. Nothing changes when
+    /// the open question about a removed item's data is reached.
     pub fn add_user_item(&mut self, path: &str, is_dir: bool) -> bool {
         let key = EntryKey::for_user_item(path);
         if self.user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == key) {
             return false;
         }
+        if self.removed.contains_key(&key) {
+            stop_removed_item_data_returns();
+        }
         self.user_items.push(UserItem { path: path.to_string(), is_dir });
         true
     }
 
-    /// Removes a user item and every trace of it: pins, recents, history, aliases (REQ-31).
+    /// Removes a user item from the catalog, the pinned and the recent areas (REQ-31). Its aliases and usage
+    /// history no longer apply; they are set aside, not read.
     pub fn remove_user_item(&mut self, key: &EntryKey) {
+        if !self.user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == *key) {
+            return;
+        }
         self.user_items.retain(|u| EntryKey::for_user_item(&u.path) != *key);
         self.pinned.retain(|k| k != key);
         self.recents.retain(|k| k != key);
-        self.aliases.remove(key);
-        self.history.totals.remove(key);
-        for m in self.history.by_query.values_mut() {
-            m.remove(key);
+        let mut left = Removed {
+            aliases: self.aliases.remove(key).unwrap_or_default(),
+            by_query: BTreeMap::new(),
+            total: self.history.totals.remove(key).unwrap_or(0),
+        };
+        for (q, m) in self.history.by_query.iter_mut() {
+            if let Some(u) = m.remove(key) {
+                left.by_query.insert(q.clone(), u);
+            }
         }
         self.history.by_query.retain(|_, m| !m.is_empty());
+        if !left.is_empty() {
+            self.removed.insert(key.clone(), left);
+        }
     }
 
     /// Empty or blank aliases are dropped; an empty list removes the entry's aliases.
@@ -91,6 +131,32 @@ impl UserData {
         } else {
             self.aliases.insert(key.clone(), list);
         }
+    }
+
+    /// Adds one alias (trimmed); false when it is blank or already there.
+    pub fn add_alias(&mut self, key: &EntryKey, alias: &str) -> bool {
+        let alias = alias.trim();
+        let list = self.aliases.entry(key.clone()).or_default();
+        let added = !alias.is_empty() && !list.iter().any(|a| a == alias);
+        if added {
+            list.push(alias.to_string());
+        }
+        if list.is_empty() {
+            self.aliases.remove(key);
+        }
+        added
+    }
+
+    /// Removes one alias; false when the entry has no such alias.
+    pub fn remove_alias(&mut self, key: &EntryKey, alias: &str) -> bool {
+        let Some(list) = self.aliases.get_mut(key) else { return false };
+        let before = list.len();
+        list.retain(|a| a != alias);
+        let removed = list.len() != before;
+        if list.is_empty() {
+            self.aliases.remove(key);
+        }
+        removed
     }
 
     /// Appends to the pinned list (REQ-62).
@@ -120,11 +186,12 @@ impl UserData {
     /// A successful open (REQ-56, REQ-64). `query_key` is `None` when it was opened from the empty view.
     pub fn record_open(&mut self, query_key: Option<&str>, key: &EntryKey) {
         let h = &mut self.history;
-        h.clock += 1;
-        *h.totals.entry(key.clone()).or_default() += 1;
+        h.clock = h.clock.saturating_add(1);
+        let total = h.totals.entry(key.clone()).or_default();
+        *total = total.saturating_add(1);
         if let Some(q) = query_key {
             let u = h.by_query.entry(q.to_string()).or_default().entry(key.clone()).or_default();
-            u.count += 1;
+            u.count = u.count.saturating_add(1);
             u.last = h.clock;
         }
         self.recents.retain(|k| k != key);
@@ -135,5 +202,16 @@ impl UserData {
     pub fn clear_history(&mut self) {
         self.recents.clear();
         self.history = History::default();
+        for r in self.removed.values_mut() {
+            r.by_query.clear();
+            r.total = 0;
+        }
+        self.removed.retain(|_, r| !r.is_empty());
     }
+}
+
+/// Open question: whether a removed user item's aliases and usage history apply again when its path is
+/// added back.
+fn stop_removed_item_data_returns() {
+    todo!("GAP-11")
 }

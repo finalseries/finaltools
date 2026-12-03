@@ -55,5 +55,7 @@ pub fn encode_user_data(u: &UserData) -> String {
 }
 
 pub fn decode_user_data(text: &str) -> Result<UserData, LoadError> {
-    decode(text)
+    let mut u: UserData = decode(text)?;
+    u.validate();
+    Ok(u)
 }

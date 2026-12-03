@@ -1,13 +1,14 @@
 //! The launcher's state machine. Events go in, effects come out; nothing here calls the operating system.
 //! The Windows crate turns effects into calls and what the system reports into events.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
+use crate::catalog::{CatalogSnapshot, Entry, EntryKey, EntryKind, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
-use crate::placement::{dragged, place, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
+use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
 use crate::search::{search, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use crate::text::Query;
@@ -100,7 +101,8 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The item menu of one entry (REQ-71, REQ-31 to REQ-34).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuItem {
     OpenLocation,
     RunAsAdmin,
@@ -108,7 +110,20 @@ pub enum MenuItem {
     Unpin,
     RemoveFromRecents,
     RemoveUserItem,
+    AddAlias,
+    /// Removes this alias of the entry.
+    RemoveAlias(String),
 }
+
+/// The window menu, opened outside the input box and the rows (implementer-chosen means for REQ-30, REQ-58).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowItem {
+    AddFile,
+    AddFolder,
+    ClearHistory,
+}
+
+pub const WINDOW_ITEMS: [WindowItem; 3] = [WindowItem::AddFile, WindowItem::AddFolder, WindowItem::ClearHistory];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchRequest {
@@ -137,6 +152,8 @@ pub enum Command {
     AddUserItem { path: String, is_dir: bool },
     RemoveUserItem(EntryKey),
     SetAliases(EntryKey, Vec<String>),
+    AddAlias { key: EntryKey, alias: String },
+    RemoveAlias { key: EntryKey, alias: String },
     ClearHistory,
     Pin(EntryKey),
     Unpin(EntryKey),
@@ -156,7 +173,10 @@ pub enum Event {
     Key { key: Key, composing: bool },
     RowClicked(usize),
     RowMenu(usize),
-    MenuChosen { row: usize, item: MenuItem },
+    /// A choice from the item menu shown for this entry; it does nothing once the entry is gone.
+    MenuChosen { key: EntryKey, item: MenuItem },
+    WindowMenu,
+    WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
     Deactivated,
     DragEnded { top_left: PointPx, monitor: usize },
@@ -179,11 +199,26 @@ pub enum Effect {
     Redraw,
     Move(Placement),
     Launch { ticket: u64, request: LaunchRequest },
-    ShowMenu { row: usize, items: Vec<MenuItem> },
+    /// Show the item menu of this entry, at the selected row.
+    ShowMenu { key: EntryKey, items: Vec<MenuItem> },
+    ShowWindowMenu(Vec<WindowItem>),
+    /// Ask for the text of a new alias of this entry; the answer comes back as `Command::AddAlias`.
+    AskAlias { key: EntryKey, name: String },
+    /// Ask for a file (or a folder) to add; the answer comes back as `Command::AddUserItem`.
+    PickPath { folder: bool },
     Notify(Notice),
     RegisterHotkey(Hotkey),
     SaveSettings,
     SaveUserData,
+}
+
+/// The item menu last shown, bound to its entry.
+#[derive(Clone)]
+struct OpenMenu {
+    key: EntryKey,
+    items: Vec<MenuItem>,
+    /// The query an open from this menu is learned for.
+    query: Option<Box<str>>,
 }
 
 struct Pending {
@@ -207,6 +242,7 @@ pub struct Session {
     view: View,
     pending: BTreeMap<u64, Pending>,
     next_ticket: u64,
+    menu: Option<OpenMenu>,
 }
 
 impl Session {
@@ -230,6 +266,7 @@ impl Session {
             view: View::default(),
             pending: BTreeMap::new(),
             next_ticket: 1,
+            menu: None,
         }
     }
 
@@ -289,14 +326,32 @@ impl Session {
             }
             Event::RowMenu(row) => {
                 if self.visible && row < self.view.rows.len() {
+                    // Built before anything changes: the builder can reach an open question.
+                    let items = self.menu_items(row);
+                    let key = self.view.rows[row].entry.key.clone();
+                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query: self.row_query(row) });
                     self.view.selected = Some(row);
                     out.push(Effect::Redraw);
-                    out.push(Effect::ShowMenu { row, items: self.menu_items(row) });
+                    out.push(Effect::ShowMenu { key, items });
                 }
             }
-            Event::MenuChosen { row, item } => {
-                if self.visible && row < self.view.rows.len() {
-                    self.menu_chosen(now_ms, row, item, &mut out);
+            Event::MenuChosen { key, item } => {
+                if self.visible {
+                    self.menu_chosen(now_ms, key, item, &mut out);
+                }
+            }
+            Event::WindowMenu => {
+                if self.visible {
+                    out.push(Effect::ShowWindowMenu(WINDOW_ITEMS.to_vec()));
+                }
+            }
+            Event::WindowMenuChosen(item) => {
+                if self.visible {
+                    match item {
+                        WindowItem::AddFile => out.push(Effect::PickPath { folder: false }),
+                        WindowItem::AddFolder => out.push(Effect::PickPath { folder: true }),
+                        WindowItem::ClearHistory => self.command(Command::ClearHistory, &mut out),
+                    }
                 }
             }
             Event::Deactivated => {
@@ -330,8 +385,10 @@ impl Session {
             }
             Event::LaunchFinished { ticket, outcome } => {
                 if let Some(p) = self.pending.remove(&ticket) {
+                    // An entry removed since the launch records nothing.
+                    let exists = self.set.get(&p.key).is_some();
                     match outcome {
-                        LaunchOutcome::Started if p.learns => {
+                        LaunchOutcome::Started if p.learns && exists => {
                             self.user.record_open(p.query.as_deref(), &p.key);
                             out.push(Effect::SaveUserData);
                             self.refresh(&mut out);
@@ -354,12 +411,40 @@ impl Session {
             }
             Event::MonitorsChanged(monitors) => {
                 if !monitors.is_empty() {
+                    let moved = match (self.visible, self.placement) {
+                        (true, Some(p)) => Some(self.placed_again(p, &monitors)),
+                        _ => None,
+                    };
                     self.monitors = monitors;
+                    if let Some(p) = moved {
+                        if let Some(r) = p.new_remembered {
+                            self.user.remembered_position = Some(r);
+                            out.push(Effect::SaveUserData);
+                        }
+                        self.placement = Some(p);
+                        self.view.reveal(p.max_lines as usize);
+                        out.push(Effect::Move(p));
+                    }
                 }
             }
             Event::Command(c) => self.command(c, &mut out),
         }
         out
+    }
+
+    /// A visible window after the monitors changed: kept on the monitor that holds most of it, sized for it
+    /// and moved inside its work area; placed afresh when no monitor holds any of it.
+    fn placed_again(&self, p: Placement, monitors: &[MonitorInfo]) -> Placement {
+        let rect = p.max_rect();
+        let best = monitors.iter().enumerate().map(|(i, m)| (m.bounds.overlap(&rect), Reverse(i))).max();
+        match best {
+            Some((area, Reverse(i))) if area > 0 => dragged(PointPx { x: p.x, y: p.y }, i, monitors),
+            _ => {
+                let primary = primary_index(monitors);
+                let at = PlaceInput { pointer_monitor: primary, foreground_monitor: primary };
+                place(self.settings.summon_position, at, self.user.remembered_position, monitors)
+            }
+        }
     }
 
     fn summon(&mut self, now: u64, at: PlaceInput, out: &mut Vec<Effect>) {
@@ -369,6 +454,8 @@ impl Session {
                 return;
             }
         }
+        // Placed before anything changes: placing can reach an open question.
+        let placement = place(self.settings.summon_position, at, self.user.remembered_position, &self.monitors);
         // REQ-08: hidden for longer than the retention time clears the text; up to it keeps it.
         let keep = match self.settings.input_retention {
             InputRetention::Immediately => false,
@@ -380,7 +467,6 @@ impl Session {
         if !keep {
             self.text.clear();
         }
-        let placement = place(self.settings.summon_position, at, self.user.remembered_position, &self.monitors);
         if let Some(p) = placement.new_remembered {
             self.user.remembered_position = Some(p);
             out.push(Effect::SaveUserData);
@@ -393,6 +479,7 @@ impl Session {
 
     fn hide(&mut self, now: u64, restore_previous: bool, out: &mut Vec<Effect>) {
         self.visible = false;
+        self.menu = None;
         self.hidden_at = Some(now);
         out.push(Effect::Hide { restore_previous });
     }
@@ -426,13 +513,24 @@ impl Session {
         }
     }
 
-    fn open(&mut self, now: u64, row: usize, action: Action, out: &mut Vec<Effect>) {
-        let r = &self.view.rows[row];
-        let entry = r.entry.clone();
-        let query = match r.section {
+    /// The query an open from this row is learned for: none from the pinned and recent areas.
+    fn row_query(&self, row: usize) -> Option<Box<str>> {
+        match self.view.rows[row].section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
             Section::Pinned | Section::Recent => None,
-        };
+        }
+    }
+
+    fn open(&mut self, now: u64, row: usize, action: Action, out: &mut Vec<Effect>) {
+        let entry = self.view.rows[row].entry.clone();
+        let query = self.row_query(row);
+        self.launch(now, entry, query, action, out);
+    }
+
+    fn launch(&mut self, now: u64, entry: Arc<Entry>, query: Option<Box<str>>, action: Action, out: &mut Vec<Effect>) {
+        if !matches!(action, Action::OpenLocation) && entry.kind == EntryKind::UserFile && entry.target_class == TargetClass::Script {
+            start_directory_for_script();
+        }
         let (request, learns) = match action {
             Action::Open => (LaunchRequest::Open(entry.launch.clone()), true),
             Action::RunAsAdmin => (LaunchRequest::RunAsAdmin(entry.launch.clone()), true),
@@ -455,6 +553,8 @@ impl Session {
         let mut items = Vec::new();
         if e.location.is_some() {
             items.push(MenuItem::OpenLocation);
+        } else if e.kind == EntryKind::AppProtocol {
+            items.extend(open_location_for_protocol());
         }
         match e.target_class {
             TargetClass::Exe => items.push(MenuItem::RunAsAdmin),
@@ -462,6 +562,8 @@ impl Session {
             TargetClass::Other => {}
         }
         items.push(if self.user.pinned.contains(&e.key) { MenuItem::Unpin } else { MenuItem::Pin });
+        items.push(MenuItem::AddAlias);
+        items.extend(self.user.aliases.get(&e.key).into_iter().flatten().map(|a| MenuItem::RemoveAlias(a.clone())));
         if r.section == Section::Recent {
             items.push(MenuItem::RemoveFromRecents);
         }
@@ -471,23 +573,35 @@ impl Session {
         items
     }
 
-    fn menu_chosen(&mut self, now: u64, row: usize, item: MenuItem, out: &mut Vec<Effect>) {
-        if !self.menu_items(row).contains(&item) {
+    /// A choice is acted on only when it was offered for this entry in the menu last shown and the entry is
+    /// still there.
+    fn menu_chosen(&mut self, now: u64, key: EntryKey, item: MenuItem, out: &mut Vec<Effect>) {
+        let Some(menu) = self.menu.clone() else { return };
+        if menu.key != key || !menu.items.contains(&item) {
             return;
         }
-        let key = self.view.rows[row].entry.key.clone();
+        let Some(entry) = self.set.get(&key).map(|i| i.entry.clone()) else {
+            self.menu = None;
+            return;
+        };
         match item {
-            MenuItem::OpenLocation => self.open(now, row, Action::OpenLocation, out),
-            MenuItem::RunAsAdmin => self.open(now, row, Action::RunAsAdmin, out),
+            MenuItem::OpenLocation => self.launch(now, entry, None, Action::OpenLocation, out),
+            MenuItem::RunAsAdmin => self.launch(now, entry, menu.query, Action::RunAsAdmin, out),
             MenuItem::Pin => self.command(Command::Pin(key), out),
             MenuItem::Unpin => self.command(Command::Unpin(key), out),
             MenuItem::RemoveFromRecents => self.command(Command::RemoveRecent(key), out),
             MenuItem::RemoveUserItem => self.command(Command::RemoveUserItem(key), out),
+            MenuItem::AddAlias => out.push(Effect::AskAlias { key, name: entry.name.display.to_string() }),
+            MenuItem::RemoveAlias(alias) => self.command(Command::RemoveAlias { key, alias }, out),
         }
+        self.menu = None;
     }
 
+    /// The in-process commands; a settings module calls the same ones. A command about an entry that is not
+    /// there does nothing.
     fn command(&mut self, c: Command, out: &mut Vec<Effect>) {
         let mut set_changed = false;
+        let exists = |s: &Self, k: &EntryKey| s.set.get(k).is_some();
         match c {
             Command::AddUserItem { path, is_dir } => set_changed = self.user.add_user_item(&path, is_dir),
             Command::RemoveUserItem(key) => {
@@ -496,11 +610,26 @@ impl Session {
                 set_changed = true;
             }
             Command::SetAliases(key, list) => {
+                if !exists(self, &key) {
+                    return;
+                }
                 self.user.set_aliases(&key, list);
                 set_changed = true;
             }
+            Command::AddAlias { key, alias } => {
+                if !exists(self, &key) {
+                    return;
+                }
+                set_changed = self.user.add_alias(&key, &alias);
+            }
+            Command::RemoveAlias { key, alias } => set_changed = self.user.remove_alias(&key, &alias),
             Command::ClearHistory => self.user.clear_history(),
-            Command::Pin(key) => self.user.pin(&key),
+            Command::Pin(key) => {
+                if !exists(self, &key) {
+                    return;
+                }
+                self.user.pin(&key);
+            }
             Command::Unpin(key) => self.user.unpin(&key),
             Command::MovePinned { key, to } => self.user.move_pinned(&key, to),
             Command::RemoveRecent(key) => self.user.remove_recent(&key),
@@ -528,35 +657,39 @@ impl Session {
     }
 
     /// Results for the current text, or the pinned and recent areas when it is empty. The first row is
-    /// selected (REQ-67).
+    /// selected (REQ-67). A marker reached while the view is built ends in the unresolved state, here and
+    /// nowhere else, so the event that asked for the view still completes; the next input builds it again.
+    /// Any other panic goes on.
     fn rebuild_view(&mut self) {
+        let built = catch_unwind(AssertUnwindSafe(|| self.build_view()));
+        let mut view = match built {
+            Ok(view) => view,
+            Err(payload) if is_marker(payload.as_ref()) => {
+                self.matcher = Matcher::new();
+                View { lines: vec![Line::Status(Status::Unresolved)], ..View::default() }
+            }
+            Err(payload) => resume_unwind(payload),
+        };
+        view.selected = if view.rows.is_empty() { None } else { Some(0) };
+        self.view = view;
+    }
+
+    fn build_view(&mut self) -> View {
         let loading = !self.catalog.all_scanned();
         let mut view = View::default();
         match Query::parse(&self.text) {
             Some(q) => {
-                // The one search call. A marker reached inside it ends this query in the unresolved state;
-                // the next input searches again. Any other panic goes on.
-                let (set, history, include_apps) = (&self.set, &self.user.history, self.settings.search_local_apps);
-                let matcher = &mut self.matcher;
-                match catch_unwind(AssertUnwindSafe(|| search(&q, set, history, include_apps, matcher))) {
-                    Ok(hits) => {
-                        for h in hits {
-                            view.lines.push(Line::Row(view.rows.len()));
-                            view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
-                        }
-                        if view.rows.is_empty() {
-                            view.lines.push(Line::Status(Status::NoMatch { loading }));
-                        }
-                    }
-                    Err(payload) if is_marker(payload.as_ref()) => {
-                        self.matcher = Matcher::new();
-                        view.lines.push(Line::Status(Status::Unresolved));
-                    }
-                    Err(payload) => resume_unwind(payload),
+                let hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
+                for h in hits {
+                    view.lines.push(Line::Row(view.rows.len()));
+                    view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
+                }
+                if view.rows.is_empty() {
+                    view.lines.push(Line::Status(Status::NoMatch { loading }));
                 }
             }
             None => {
-                let (pinned, recent) = self.empty_lists();
+                let (pinned, recent) = empty_areas(&self.set, &self.user, &self.settings);
                 for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
                     if list.is_empty() {
                         continue;
@@ -572,29 +705,32 @@ impl Session {
                 }
             }
         }
-        view.selected = if view.rows.is_empty() { None } else { Some(0) };
-        self.view = view;
+        view
     }
+}
 
-    /// The pinned area in its order and the recent area most recent first, each cut to its limit; recent
-    /// leaves out pinned entries (REQ-61 to REQ-66). Keys with no entry right now are skipped, not dropped.
-    fn empty_lists(&self) -> (Vec<Arc<Entry>>, Vec<Arc<Entry>>) {
-        let resolve = |k: &EntryKey| self.set.get(k).map(|i| i.entry.clone());
-        let pinned: Vec<Arc<Entry>> = self.user.pinned.iter().filter_map(resolve).collect();
-        let recent: Vec<Arc<Entry>> = if self.settings.show_recents {
-            self.user.recents.iter().filter(|k| !self.user.pinned.contains(k)).filter_map(resolve).collect()
-        } else {
-            Vec::new()
-        };
-        if !self.settings.search_local_apps {
-            stop_if_app_entries_listed(&pinned, &recent);
+/// The pinned area in its order and the recent area most recent first, each cut to its limit; recent leaves
+/// out pinned entries (REQ-61 to REQ-66). Keys with no entry right now are skipped, not dropped.
+pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings) -> (Vec<Arc<Entry>>, Vec<Arc<Entry>>) {
+    let resolve = |k: &EntryKey| set.get(k).map(|i| i.entry.clone());
+    let pinned: Vec<Arc<Entry>> = user.pinned.iter().filter_map(resolve).collect();
+    let recent: Vec<Arc<Entry>> = if settings.show_recents {
+        user.recents.iter().filter(|k| !user.pinned.contains(k)).filter_map(resolve).collect()
+    } else {
+        Vec::new()
+    };
+    let (pl, rl) = (settings.pinned_limit as usize, settings.recents_limit as usize);
+    let cut = |v: &[Arc<Entry>], n: usize| v.iter().take(n).cloned().collect::<Vec<_>>();
+    let shown = (cut(&pinned, pl), cut(&recent, rl));
+    if !settings.search_local_apps {
+        let users = |v: &[Arc<Entry>]| v.iter().filter(|e| !e.is_system()).cloned().collect::<Vec<_>>();
+        let without = (cut(&users(&pinned), pl), cut(&users(&recent), rl));
+        let keys = |l: &[Arc<Entry>]| l.iter().map(|e| e.key.clone()).collect::<Vec<_>>();
+        if keys(&shown.0) != keys(&without.0) || keys(&shown.1) != keys(&without.1) {
+            stop_app_entries_while_apps_off();
         }
-        let cut = |mut v: Vec<Arc<Entry>>, n: u16| {
-            v.truncate(n as usize);
-            v
-        };
-        (cut(pinned, self.settings.pinned_limit), cut(recent, self.settings.recents_limit))
     }
+    shown
 }
 
 /// A panic from an open question's marker, as opposed to any other panic.
@@ -611,11 +747,19 @@ enum Action {
 }
 
 /// Open question: whether pinned and recent entries from the system sources show while searching local apps
-/// is off. Stops only when such an entry would be listed.
-fn stop_if_app_entries_listed(pinned: &[Arc<Entry>], recent: &[Arc<Entry>]) {
-    if pinned.iter().chain(recent).any(|e| e.is_system()) {
-        todo!("GAP-05");
-    }
+/// is off. Reached only when the two answers list different entries.
+fn stop_app_entries_while_apps_off() {
+    todo!("GAP-05")
+}
+
+/// Open question: what "open location" opens for an entry whose target is a protocol address.
+fn open_location_for_protocol() -> Option<MenuItem> {
+    todo!("GAP-10")
+}
+
+/// Open question: whether a `.com`, `.bat` or `.cmd` user item starts in its own folder.
+fn start_directory_for_script() {
+    todo!("GAP-12")
 }
 
 /// Open question: whether a `.com`, `.bat` or `.cmd` target offers run as administrator.

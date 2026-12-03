@@ -1,0 +1,227 @@
+//! Session rules that the vectors do not reach directly: menus bound to entries, removed entries, monitor
+//! changes, display limits, stored numbers, name identity, start directories, the alias and window menus.
+
+mod common;
+
+use common::*;
+use ft_launcher_core::catalog::{EntryKey, LaunchTarget, RawItem, RawTarget, SourceId};
+use ft_launcher_core::persist::{decode_user_data, encode_user_data};
+use ft_launcher_core::placement::{place, MonitorInfo, PlaceInput, PointPx};
+use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, MenuItem, Section, WindowItem};
+use ft_launcher_core::settings::{Settings, SummonPosition};
+use ft_launcher_core::user::{QueryUse, UserData};
+
+const A: &str = "D:\\资料\\报表甲.txt";
+const B: &str = "D:\\资料\\报表乙.txt";
+
+fn with_items(paths: &[&str]) -> Harness {
+    let mut h = Harness::cat_a();
+    for p in paths {
+        h.ev(Event::Command(Command::AddUserItem { path: p.to_string(), is_dir: false }));
+    }
+    h
+}
+
+fn menu_items(fx: &[Effect]) -> (EntryKey, Vec<MenuItem>) {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::ShowMenu { key, items } => Some((key.clone(), items.clone())),
+            _ => None,
+        })
+        .expect("a menu is shown")
+}
+
+#[test]
+fn a_menu_choice_acts_on_the_entry_it_was_shown_for() {
+    let mut h = with_items(&[A, B]);
+    h.type_text("报表");
+    let first = h.s.view().rows[0].entry.key.clone();
+    let (key, items) = menu_items(&h.ev(Event::RowMenu(0)));
+    assert_eq!(key, first);
+    assert!(items.contains(&MenuItem::RemoveUserItem));
+    // Before the choice arrives, an alias moves the other item to the first row.
+    let other = if first == EntryKey::for_user_item(A) { EntryKey::for_user_item(B) } else { EntryKey::for_user_item(A) };
+    h.ev(Event::Command(Command::AddAlias { key: other.clone(), alias: "报表".into() }));
+    assert_eq!(h.s.view().rows[0].entry.key, other);
+    h.ev(Event::MenuChosen { key: key.clone(), item: MenuItem::RemoveUserItem });
+    let left: Vec<EntryKey> = h.s.user().user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
+    assert_eq!(left, vec![other]);
+}
+
+#[test]
+fn a_choice_for_an_entry_that_is_gone_does_nothing() {
+    let mut h = with_items(&[A]);
+    h.type_text("报表");
+    let (key, _) = menu_items(&h.ev(Event::RowMenu(0)));
+    h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
+    let user = h.s.user().clone();
+    let fx = h.ev(Event::MenuChosen { key: key.clone(), item: MenuItem::Pin });
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(h.s.user(), &user);
+    // A choice that was not offered for that entry does nothing either.
+    h.type_text("chrome");
+    let (k, _) = menu_items(&h.ev(Event::RowMenu(0)));
+    assert!(h.ev(Event::MenuChosen { key: k, item: MenuItem::RemoveUserItem }).is_empty());
+    // Nor does an answer to the alias prompt once the entry is gone.
+    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "x".into() }));
+    assert!(!h.s.user().aliases.contains_key(&key));
+}
+
+#[test]
+fn a_launch_outcome_for_a_removed_entry_records_nothing() {
+    let mut h = with_items(&[A]);
+    h.type_text("报表");
+    let (ticket, _) = launch_of(&h.enter_on("报表甲.txt"));
+    h.summon();
+    h.ev(Event::Command(Command::RemoveUserItem(EntryKey::for_user_item(A))));
+    h.finish(ticket, LaunchOutcome::Started);
+    assert!(h.s.user().recents.is_empty());
+    assert!(h.s.user().history.totals.is_empty());
+    assert!(h.s.user().removed.is_empty());
+}
+
+#[test]
+fn removal_sets_aliases_and_history_aside_where_nothing_reads_them() {
+    let mut h = with_items(&[A]);
+    let key = EntryKey::for_user_item(A);
+    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "周报".into() }));
+    h.open("周报", "报表甲.txt");
+    h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
+    let u = h.s.user();
+    assert!(!u.aliases.contains_key(&key) && !u.history.totals.contains_key(&key) && !u.recents.contains(&key));
+    assert!(u.history.by_query.values().all(|m| !m.contains_key(&key)));
+    assert_eq!(u.removed[&key].aliases, vec!["周报".to_string()]);
+    assert!(h.search("周报").is_empty());
+}
+
+#[test]
+fn a_monitor_change_while_visible_places_the_window_again() {
+    let monitors: Vec<MonitorInfo> = layout_1().iter().map(monitor_info).collect();
+    let settings = Settings::default();
+    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, UserData::default(), monitors.clone());
+    h.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 1 };
+    h.summon();
+    assert_eq!(h.s.placement().unwrap().monitor, 1);
+    // The second monitor goes away.
+    let only = vec![monitors[0]];
+    let fx = h.ev(Event::MonitorsChanged(only.clone()));
+    let moved = fx.iter().find_map(|e| if let Effect::Move(p) = e { Some(*p) } else { None }).expect("moved");
+    assert_eq!(moved.monitor, 0);
+    assert!(only[0].work.contains(&moved.max_rect()));
+    // A second instance while visible shows it where it now is.
+    let fx = h.ev(Event::SecondInstance { at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+    assert!(fx.iter().any(|e| matches!(e, Effect::Show { placement, .. } if *placement == moved)), "{fx:?}");
+}
+
+#[test]
+fn display_limits_cut_both_areas() {
+    let mut h = Harness::cat_a();
+    for id in ["A08", "A03"] {
+        let key = h.key_of(id);
+        h.ev(Event::Command(Command::Pin(key)));
+    }
+    h.open("wx", "A01");
+    h.open("jsb", "A05");
+    assert_eq!(h.empty_view(), (vec!["A08".into(), "A03".into()], vec!["A05".into(), "A01".into()]));
+    h.set(|s| {
+        s.pinned_limit = 1;
+        s.recents_limit = 1;
+    });
+    assert_eq!(h.empty_view(), (vec!["A08".to_string()], vec!["A05".to_string()]));
+}
+
+#[test]
+fn clear_history_from_the_window_menu() {
+    let mut h = Harness::cat_a();
+    h.open("wx", "A01");
+    h.summon();
+    let fx = h.ev(Event::WindowMenu);
+    assert!(fx.contains(&Effect::ShowWindowMenu(vec![WindowItem::AddFile, WindowItem::AddFolder, WindowItem::ClearHistory])));
+    h.ev(Event::WindowMenuChosen(WindowItem::ClearHistory));
+    assert_eq!(h.empty_view(), (vec![], vec![]));
+    assert!(h.s.user().history.totals.is_empty());
+}
+
+#[test]
+fn add_file_and_folder_from_the_window_menu() {
+    let mut h = Harness::cat_a();
+    h.summon();
+    assert_eq!(h.ev(Event::WindowMenuChosen(WindowItem::AddFile)), vec![Effect::PickPath { folder: false }]);
+    assert_eq!(h.ev(Event::WindowMenuChosen(WindowItem::AddFolder)), vec![Effect::PickPath { folder: true }]);
+    h.ev(Event::Command(Command::AddUserItem { path: "D:\\资料".into(), is_dir: true }));
+    assert_eq!(h.search("资料"), vec!["资料".to_string()]);
+}
+
+#[test]
+fn aliases_through_the_item_menu() {
+    let mut h = Harness::cat_a();
+    h.type_text("vsc");
+    let key = h.key_of("A03");
+    let fx = h.choose("A03", MenuItem::AddAlias);
+    assert_eq!(fx, vec![Effect::AskAlias { key: key.clone(), name: "Visual Studio Code".into() }]);
+    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "编辑器".into() }));
+    assert_eq!(h.search("bjq"), vec!["A03".to_string()]);
+    let items = h.menu("A03");
+    assert!(items.contains(&MenuItem::RemoveAlias("编辑器".into())), "{items:?}");
+    assert!(!items.contains(&MenuItem::RemoveUserItem), "a system entry is not removable");
+    h.choose("A03", MenuItem::RemoveAlias("编辑器".into()));
+    assert!(h.search("bjq").is_empty());
+    assert!(!h.s.user().aliases.contains_key(&key));
+}
+
+#[test]
+fn stored_extremes_do_not_overflow() {
+    let monitors = one_monitor();
+    let far = PointPx { x: i32::MAX, y: 0 };
+    let p = place(SummonPosition::Remembered, AT_0, Some(far), &monitors);
+    assert!(monitors[0].work.contains(&p.max_rect()));
+    assert!(p.new_remembered.is_some());
+    let p = place(SummonPosition::Remembered, AT_0, Some(PointPx { x: i32::MIN, y: i32::MIN }), &monitors);
+    assert!(monitors[0].work.contains(&p.max_rect()));
+    // Counters at their limits stay at their limits; the clock is never behind a recorded open.
+    let mut u = UserData::default();
+    let key = EntryKey::new("item|x");
+    u.history.by_query.entry("x".into()).or_default().insert(key.clone(), QueryUse { count: u32::MAX, last: u64::MAX });
+    u.history.totals.insert(key.clone(), u32::MAX);
+    let mut u = decode_user_data(&encode_user_data(&u)).unwrap();
+    assert_eq!(u.history.clock, u64::MAX);
+    u.record_open(Some("x"), &key);
+    assert_eq!(u.history.by_query["x"][&key], QueryUse { count: u32::MAX, last: u64::MAX });
+    assert_eq!(u.history.totals[&key], u32::MAX);
+}
+
+#[test]
+fn names_that_look_alike_but_differ_stay_two_entries() {
+    let item = |name: &str| RawItem {
+        source: SourceId::StartMenuUser,
+        file: Some(format!("C:\\Menu\\{name}.lnk")),
+        display_name: name.into(),
+        target: RawTarget::File { path: "C:\\Apps\\A\\a.exe".into(), arguments: String::new(), working_dir: String::new() },
+    };
+    let catalog = snapshot(vec![item("A"), item("Ａ")]);
+    assert_eq!(catalog.entries.len(), 2);
+    let catalog = snapshot(vec![item("Foo"), item("foo")]);
+    assert_eq!(catalog.entries.len(), 2);
+}
+
+#[test]
+fn only_an_executable_user_item_gets_its_own_folder_as_start_directory() {
+    let mut h = with_items(&["C:\\Tools\\tool.exe", "D:\\资料\\notes.md"]);
+    h.type_text("tool");
+    let (_, req) = launch_of(&h.enter_on("tool.exe"));
+    assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: "C:\\Tools\\tool.exe".into(), working_dir: Some("C:\\Tools".into()) }));
+    h.type_text("notes");
+    let (_, req) = launch_of(&h.enter_on("notes.md"));
+    assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: "D:\\资料\\notes.md".into(), working_dir: None }));
+}
+
+#[test]
+fn the_window_menu_is_offered_only_while_shown() {
+    let mut h = Harness::cat_a();
+    assert!(h.ev(Event::WindowMenu).is_empty());
+    assert!(h.ev(Event::WindowMenuChosen(WindowItem::ClearHistory)).is_empty());
+    h.summon();
+    h.key(Key::Escape);
+    assert!(!h.s.visible());
+    assert!(h.labels(Section::Results).is_empty());
+}

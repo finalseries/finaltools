@@ -1,11 +1,12 @@
 //! Text folding for REQ-41 and the parsed query.
 
-/// Full-width forms U+FF01..U+FF5E become U+0021..U+007E and the ideographic space becomes a space. This is
-/// the compatibility mapping of the full-width block only; nothing else is normalized.
+/// Full-width letters and digits (U+FF10..U+FF19, U+FF21..U+FF3A, U+FF41..U+FF5A) become their ASCII forms.
+/// Nothing else is mapped: symbols keep their own width and match only as written (REQ-49).
 pub fn full_width_to_ascii(c: char) -> char {
     match c {
-        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        '\u{3000}' => ' ',
+        '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}' => {
+            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+        }
         _ => c,
     }
 }
@@ -15,15 +16,6 @@ pub fn fold_into(c: char, out: &mut Vec<char>) {
     out.extend(full_width_to_ascii(c).to_lowercase());
 }
 
-/// The folded form of a whole string.
-pub fn fold_str(s: &str) -> String {
-    let mut v = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        fold_into(c, &mut v);
-    }
-    v.into_iter().collect()
-}
-
 /// A query after REQ-41 folding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
@@ -31,7 +23,7 @@ pub struct Query {
     pub chars: Box<[char]>,
     /// Folded, with leading and trailing white space removed. Compared with a folded name for an exact match.
     pub trimmed: Box<[char]>,
-    /// The history key: `chars` as a string.
+    /// `chars` as a string: the history key and the needle of the literal search.
     pub key: Box<str>,
 }
 
