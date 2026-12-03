@@ -1,5 +1,5 @@
 //! One search entry point for the session: every name of every entry is matched, the stops for open
-//! questions run, and the hits are ranked (REQ-40 to REQ-58).
+//! questions always run, and the hits are ranked (REQ-40 to REQ-58).
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
@@ -10,15 +10,6 @@ use crate::matcher::{Match, Matcher, Rules, Tier, DETERMINED};
 use crate::name::{IndexedName, Kind};
 use crate::text::Query;
 use crate::user::{History, UserData};
-
-/// Whether the search checks if a result depends on an open question. Production runs `Active`; a result
-/// that would depend on one stops at that question's marker instead of guessing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Probes {
-    #[default]
-    Active,
-    Off,
-}
 
 #[derive(Clone, Debug)]
 pub struct Alias {
@@ -98,13 +89,13 @@ fn names(item: &SearchItem) -> impl Iterator<Item = (Option<&Alias>, &IndexedNam
     std::iter::once((None, &item.entry.name)).chain(item.aliases.iter().map(|a| (Some(a), &a.name)))
 }
 
-/// Ranks the entries that match `q`. `include_apps` is the "search local apps" setting (REQ-29).
+/// Ranks the entries that match `q`. `include_apps` is the "search local apps" setting (REQ-29). A result
+/// that would depend on an open question panics at that question's marker; the session contains it.
 pub fn search(
     q: &Query,
     set: &SearchSet,
     history: &History,
     include_apps: bool,
-    probes: Probes,
     matcher: &mut Matcher,
 ) -> Vec<Hit> {
     let mut hits = Vec::new();
@@ -115,19 +106,15 @@ pub fn search(
         }
         found.clear();
         found.extend(names(item).map(|(_, n)| matcher.match_name(q, n, DETERMINED)));
-        if probes == Probes::Active {
-            stop_if_umlaut_spelling_matters(q, item, &found, matcher);
-            stop_if_case_word_starts_matter(q, item, &found, matcher);
-            stop_if_later_starts_matter(q, item, &found, matcher);
-        }
+        stop_if_umlaut_spelling_matters(q, item, &found, matcher);
+        stop_if_case_word_starts_matter(q, item, &found, matcher);
+        stop_if_later_starts_matter(q, item, &found, matcher);
         if let Some(hit) = best_hit(q, item, &found, history) {
             hits.push(hit);
         }
     }
-    if probes == Probes::Active {
-        stop_if_whole_non_literal_tier_matters(&hits);
-        stop_if_unknown_common_reading_matters(&hits);
-    }
+    stop_if_whole_non_literal_tier_matters(&hits);
+    stop_if_unknown_common_reading_matters(&hits);
     hits.sort_by(compare);
     hits
 }

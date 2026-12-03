@@ -2,12 +2,13 @@
 //! The Windows crate turns effects into calls and what the system reports into events.
 
 use std::collections::{BTreeMap, HashSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::placement::{dragged, place, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
-use crate::search::{search, Probes, SearchSet};
+use crate::search::{search, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use crate::text::Query;
 use crate::user::UserData;
@@ -57,6 +58,8 @@ pub enum Status {
     NoMatch { loading: bool },
     /// Empty input, nothing pinned or recent (REQ-61).
     Guide { loading: bool },
+    /// The result for this input depends on an open question in the specification, so none is shown.
+    Unresolved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,7 +200,6 @@ pub struct Session {
     set: SearchSet,
     matcher: Matcher,
     monitors: Vec<MonitorInfo>,
-    probes: Probes,
     visible: bool,
     text: String,
     hidden_at: Option<u64>,
@@ -209,7 +211,7 @@ pub struct Session {
 
 impl Session {
     /// `monitors` must not be empty.
-    pub fn new(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>, probes: Probes) -> Session {
+    pub fn new(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>) -> Session {
         let catalog = Arc::new(CatalogSnapshot::default());
         let missing = HashSet::new();
         let set = SearchSet::new(&catalog, &user, &missing);
@@ -221,7 +223,6 @@ impl Session {
             set,
             matcher: Matcher::new(),
             monitors,
-            probes,
             visible: false,
             text: String::new(),
             hidden_at: None,
@@ -533,14 +534,25 @@ impl Session {
         let mut view = View::default();
         match Query::parse(&self.text) {
             Some(q) => {
-                let hits =
-                    search(&q, &self.set, &self.user.history, self.settings.search_local_apps, self.probes, &mut self.matcher);
-                for h in hits {
-                    view.lines.push(Line::Row(view.rows.len()));
-                    view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
-                }
-                if view.rows.is_empty() {
-                    view.lines.push(Line::Status(Status::NoMatch { loading }));
+                // The one search call. A marker reached inside it ends this query in the unresolved state;
+                // the next input searches again. Any other panic goes on.
+                let (set, history, include_apps) = (&self.set, &self.user.history, self.settings.search_local_apps);
+                let matcher = &mut self.matcher;
+                match catch_unwind(AssertUnwindSafe(|| search(&q, set, history, include_apps, matcher))) {
+                    Ok(hits) => {
+                        for h in hits {
+                            view.lines.push(Line::Row(view.rows.len()));
+                            view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
+                        }
+                        if view.rows.is_empty() {
+                            view.lines.push(Line::Status(Status::NoMatch { loading }));
+                        }
+                    }
+                    Err(payload) if is_marker(payload.as_ref()) => {
+                        self.matcher = Matcher::new();
+                        view.lines.push(Line::Status(Status::Unresolved));
+                    }
+                    Err(payload) => resume_unwind(payload),
                 }
             }
             None => {
@@ -583,6 +595,12 @@ impl Session {
         };
         (cut(pinned, self.settings.pinned_limit), cut(recent, self.settings.recents_limit))
     }
+}
+
+/// A panic from an open question's marker, as opposed to any other panic.
+fn is_marker(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+    text.is_some_and(|t| t.starts_with("not yet implemented"))
 }
 
 #[derive(Clone, Copy)]

@@ -1,5 +1,5 @@
 //! One test per vector id of section 4 that the core can decide, named by the id. Every test drives the
-//! session with the probes for open questions active, and one test runs them all in a row.
+//! session, typing each query one character at a time, and one test runs them all in a row.
 
 mod common;
 
@@ -301,7 +301,7 @@ macro_rules! vectors {
             $( pub fn $name() $body )*
         }
         $( #[test] fn $name() { run::$name() } )*
-        /// Every vector above, in one run, with the probes active: none reaches a stop.
+        /// Every vector above in one run. Probes are always active; no vector query reaches a stop.
         #[test]
         fn all_spec_vectors_with_probes_active_reach_no_marker() { $( run::$name(); )* }
     };
@@ -895,7 +895,7 @@ vectors! {
     }
     u_05 {
         let rows = cat_a();
-        let mut s = ft_launcher_core::session::Session::new(Default::default(), Default::default(), one_monitor(), ft_launcher_core::search::Probes::Active);
+        let mut s = ft_launcher_core::session::Session::new(Default::default(), Default::default(), one_monitor());
         let fx = s.handle(1, Event::Hotkey { focused: false, at: AT_0 });
         assert!(fx.iter().any(|e| matches!(e, Effect::Show { .. })), "summons before any scan");
         s.handle(2, Event::TextChanged("chrome".into()));

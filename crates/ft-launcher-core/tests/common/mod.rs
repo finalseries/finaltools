@@ -7,8 +7,10 @@ use std::sync::Arc;
 use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, RawItem, RawTarget, ScanOutcome, SourceId, SOURCES};
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
-use ft_launcher_core::search::Probes;
-use ft_launcher_core::session::{Effect, Event, Key, LaunchOutcome, LaunchRequest, MenuItem, Row, Section, Session, Status};
+use ft_launcher_core::matcher::{Matcher, DETERMINED};
+use ft_launcher_core::name::IndexedName;
+use ft_launcher_core::session::{Effect, Event, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Row, Section, Session, Status};
+use ft_launcher_core::text::Query;
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 
@@ -283,7 +285,7 @@ impl Harness {
     }
 
     pub fn new(rows: Vec<CatRow>, catalog: Arc<CatalogSnapshot>, settings: Settings, user: UserData, monitors: Vec<MonitorInfo>) -> Harness {
-        let mut s = Session::new(settings, user, monitors, Probes::Active);
+        let mut s = Session::new(settings, user, monitors);
         s.handle(0, Event::CatalogReady(catalog.clone()));
         Harness { s, now: 1, rows, catalog, at: AT_0 }
     }
@@ -321,9 +323,51 @@ impl Harness {
         self.ev(Event::Key { key, composing: false })
     }
 
+    /// Types `q` into an emptied input one character at a time, the way a user does. After every character
+    /// the view is the empty view, results for exactly that text, or the unresolved state; never rows of an
+    /// earlier text and never an escaped panic.
     pub fn type_text(&mut self, q: &str) -> Vec<Effect> {
         self.ensure_visible();
-        self.ev(Event::TextChanged(q.to_string()))
+        let mut fx = self.ev(Event::TextChanged(String::new()));
+        let mut typed = String::new();
+        for c in q.chars() {
+            typed.push(c);
+            fx = self.ev(Event::TextChanged(typed.clone()));
+            self.check_view_for(&typed);
+        }
+        fx
+    }
+
+    /// The view belongs to `text`.
+    pub fn check_view_for(&self, text: &str) {
+        let v = self.s.view();
+        assert_eq!(self.s.text(), text);
+        let Some(q) = Query::parse(text) else {
+            assert!(v.rows.iter().all(|r| r.section != Section::Results), "{text:?}: results for an empty input");
+            return;
+        };
+        if v.lines.contains(&Line::Status(Status::Unresolved)) {
+            assert!(v.rows.is_empty(), "{text:?}: rows kept in the unresolved state");
+            assert_eq!(v.selected, None);
+            return;
+        }
+        let mut m = Matcher::new();
+        for r in &v.rows {
+            assert_eq!(r.section, Section::Results, "{text:?}");
+            let name = match &r.alias {
+                Some(a) => IndexedName::new(a),
+                None => r.entry.name.clone(),
+            };
+            assert!(m.match_name(&q, &name, DETERMINED).is_some(), "{text:?}: row {} is not a match", r.entry.name.display);
+        }
+        assert_eq!(v.selected, if v.rows.is_empty() { None } else { Some(0) }, "{text:?}");
+        if v.rows.is_empty() {
+            assert!(matches!(v.lines[..], [Line::Status(Status::NoMatch { .. })]), "{text:?}: {:?}", v.lines);
+        }
+    }
+
+    pub fn unresolved(&self) -> bool {
+        self.s.view().lines.contains(&Line::Status(Status::Unresolved))
     }
 
     /// The catalog id of a row, or its display name when it is not a catalog row.
@@ -343,7 +387,7 @@ impl Harness {
 
     pub fn status(&self) -> Option<Status> {
         self.s.view().lines.iter().find_map(|l| match l {
-            ft_launcher_core::session::Line::Status(s) => Some(*s),
+            Line::Status(s) => Some(*s),
             _ => None,
         })
     }
