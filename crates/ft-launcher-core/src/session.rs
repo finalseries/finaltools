@@ -145,6 +145,8 @@ pub enum LaunchOutcome {
 pub enum Notice {
     HotkeyUnavailable(Hotkey),
     LaunchFailed { name: String },
+    /// How this entry launches depends on an open question in the specification; nothing was launched.
+    LaunchUnresolved { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -527,14 +529,22 @@ impl Session {
         self.launch(now, entry, query, action, out);
     }
 
+    /// Builds the launch request before anything changes. A marker reached while building it is contained here:
+    /// nothing is launched or recorded, the window stays, and a notice says why. Any other panic goes on.
     fn launch(&mut self, now: u64, entry: Arc<Entry>, query: Option<Box<str>>, action: Action, out: &mut Vec<Effect>) {
-        let (request, learns) = match action {
-            Action::Open => (LaunchRequest::Open(entry.launch.clone()), true),
-            Action::RunAsAdmin => (LaunchRequest::RunAsAdmin(entry.launch.clone()), true),
-            Action::OpenLocation => match &entry.location {
-                Some(path) => (LaunchRequest::OpenLocation { path: path.clone() }, false),
-                None => return,
-            },
+        let built = catch_unwind(AssertUnwindSafe(|| match action {
+            Action::Open => Some((LaunchRequest::Open(entry.launch_target().clone()), true)),
+            Action::RunAsAdmin => Some((LaunchRequest::RunAsAdmin(entry.launch_target().clone()), true)),
+            Action::OpenLocation => entry.location.as_ref().map(|path| (LaunchRequest::OpenLocation { path: path.clone() }, false)),
+        }));
+        let (request, learns) = match built {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(payload) if is_marker(payload.as_ref()) => {
+                out.push(Effect::Notify(Notice::LaunchUnresolved { name: entry.name.display.to_string() }));
+                return;
+            }
+            Err(payload) => resume_unwind(payload),
         };
         let ticket = self.next_ticket;
         self.next_ticket += 1;

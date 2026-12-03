@@ -8,10 +8,12 @@ mod common;
 use std::collections::HashSet;
 
 use common::*;
-use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, ScanOutcome, SourceId};
+use std::sync::Arc;
+
+use ft_launcher_core::catalog::{CatalogBuilder, Entry, EntryKey, RawItem, RawTarget, ScanOutcome, SourceId};
 use ft_launcher_core::matcher::Matcher;
 use ft_launcher_core::search::{search, SearchSet};
-use ft_launcher_core::session::{empty_areas, Command, Event};
+use ft_launcher_core::session::{empty_areas, Command, Effect, Event, Key, LaunchRequest, MenuItem, Notice};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::text::Query;
 use ft_launcher_core::user::UserData;
@@ -68,26 +70,65 @@ fn stops_when_the_level_of_a_whole_name_match_without_spaces_decides_order() {
 
 #[test]
 #[should_panic(expected = "GAP-07")]
-fn stops_when_duplicate_shortcuts_differ_in_arguments() {
-    duplicates("", "--safe");
+fn stops_when_the_launch_of_shortcuts_differing_in_arguments_is_built() {
+    duplicates("", "--safe").launch_target();
 }
 
 #[test]
 #[should_panic(expected = "GAP-07")]
-fn stops_when_duplicate_shortcut_arguments_differ_only_in_white_space() {
-    duplicates("--safe", "--safe ");
+fn stops_when_the_launch_of_shortcuts_differing_only_in_white_space_is_built() {
+    duplicates("--safe", "--safe ").launch_target();
 }
 
-fn duplicates(a: &str, b: &str) {
+fn duplicate_items(a: &str, b: &str) -> Vec<RawItem> {
     let item = |file: &str, args: &str| RawItem {
         source: SourceId::StartMenuUser,
         file: Some(file.into()),
         display_name: "Foo".into(),
-        target: RawTarget::File { path: "C:\\Apps\\Foo\\foo.exe".into(), arguments: args.into(), working_dir: String::new() },
+        target: RawTarget::File { path: r"C:\Apps\Foo\foo.exe".into(), arguments: args.into(), working_dir: String::new() },
     };
+    vec![item(r"C:\Menu\Foo.lnk", a), item(r"C:\Menu\Sub\Foo.lnk", b)]
+}
+
+/// The catalog build never stops on such shortcuts: they are one entry (REQ-24), which remembers that they
+/// disagree.
+fn duplicates(a: &str, b: &str) -> Arc<Entry> {
     let mut b2 = CatalogBuilder::new();
-    b2.apply(SourceId::StartMenuUser, ScanOutcome::Ok(vec![item("C:\\Menu\\Foo.lnk", a), item("C:\\Menu\\Sub\\Foo.lnk", b)]));
-    b2.build();
+    b2.apply(SourceId::StartMenuUser, ScanOutcome::Ok(duplicate_items(a, b)));
+    let c = b2.build();
+    assert_eq!(c.entries.len(), 1, "one entry");
+    c.entries[0].clone()
+}
+
+/// The launch stop is contained where the request is built: the entry is shown and searchable, Enter and
+/// "run as administrator" launch nothing, record nothing, keep the window and give a notice; "open
+/// location" does not depend on the open question and works.
+#[test]
+fn a_launch_stop_launches_nothing_and_gives_a_notice() {
+    let mut b = CatalogBuilder::new();
+    for s in ft_launcher_core::catalog::SOURCES {
+        b.apply(s, ScanOutcome::Ok(if s == SourceId::StartMenuUser { duplicate_items("", "--safe") } else { Vec::new() }));
+    }
+    let mut h = Harness::new(Vec::new(), Arc::new(b.build()), Settings::default(), UserData::default(), one_monitor());
+    h.summon();
+    h.ev(Event::TextChanged("foo".into()));
+    assert!(!h.unresolved());
+    assert_eq!(h.s.view().rows.len(), 1, "shown and searchable");
+    let user = h.s.user().clone();
+    let unresolved = |fx: &[Effect]| {
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notify(Notice::LaunchUnresolved { name }) if name == "Foo")), "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Launch { .. } | Effect::Hide { .. })), "{fx:?}");
+    };
+    unresolved(&h.key(Key::Enter));
+    assert!(h.s.visible());
+    assert_eq!(h.s.user(), &user, "nothing recorded");
+    let key = h.s.view().rows[0].entry.key.clone();
+    h.ev(Event::RowMenu(0));
+    unresolved(&h.ev(Event::MenuChosen { key: key.clone(), item: MenuItem::RunAsAdmin }));
+    assert_eq!(h.s.user(), &user, "nothing recorded");
+    h.ev(Event::RowMenu(0));
+    let fx = h.ev(Event::MenuChosen { key, item: MenuItem::OpenLocation });
+    assert!(fx.iter().any(|e| matches!(e, Effect::Launch { request: LaunchRequest::OpenLocation { .. }, .. })), "{fx:?}");
 }
 
 #[test]
@@ -214,7 +255,7 @@ fn the_same_states_without_the_trigger_do_not_stop() {
     let mut h = Harness::with_rows(rows_of(&[("Run Tool", "C:\\Tools\\run.exe")]));
     h.type_text("run");
     h.menu("X00");
-    duplicates("--safe", "--safe");
+    duplicates("--safe", "--safe").launch_target();
     // A removed user item that left nothing behind comes back without a stop.
     let mut h = Harness::cat_a();
     let path = "D:\\资料\\x.txt";

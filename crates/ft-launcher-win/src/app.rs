@@ -662,6 +662,7 @@ fn notice_text(n: &Notice) -> String {
             hotkey_text(*hk)
         ),
         Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
+        Notice::LaunchUnresolved { name } => format!("暂不打开「{name}」：它的几个快捷方式参数或起始目录不同，用哪一个取决于规格中尚未确定的问题。"),
     }
 }
 

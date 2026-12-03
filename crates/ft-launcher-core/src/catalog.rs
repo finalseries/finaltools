@@ -83,11 +83,28 @@ pub struct Entry {
     pub target_class: TargetClass,
     /// A user item whose path is gone (REQ-32).
     pub broken: bool,
+    /// The shortcuts this one entry stands for (REQ-24) disagree on their arguments or start directory.
+    pub launch_settings_disagree: bool,
 }
 
 impl Entry {
     pub fn is_system(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// What a launch of this entry hands to the system (REQ-73). Every launch request is built from this.
+    pub fn launch_target(&self) -> &LaunchTarget {
+        stop_if_launch_settings_disagree(self);
+        &self.launch
+    }
+}
+
+/// Open question: two shortcuts share display name and target, so they are one entry (REQ-24), but not their
+/// arguments or start directory. Which ones a launch of that entry uses is not determined, so building its
+/// launch request stops here. Arguments are compared as written; start directories as paths.
+fn stop_if_launch_settings_disagree(e: &Entry) {
+    if e.launch_settings_disagree {
+        todo!("GAP-07");
     }
 }
 
@@ -211,8 +228,9 @@ impl CatalogBuilder {
         let mut entries: Vec<Entry> = Vec::new();
         for ((display, identity), mut group) in groups {
             group.sort_by(|a, b| (a.source, &a.file).cmp(&(b.source, &b.file)));
-            stop_if_launch_settings_differ(&group);
-            entries.push(entry_from(group[0], &display, &identity));
+            let mut entry = entry_from(group[0], &display, &identity);
+            entry.launch_settings_disagree = group.len() > 1 && launch_settings_differ(&group);
+            entries.push(entry);
         }
         // Same name, other target: show where each one points (REQ-24, SRC-11).
         let mut by_name: HashMap<Box<str>, usize> = HashMap::new();
@@ -232,15 +250,6 @@ impl CatalogBuilder {
             health.insert(s, self.health(s));
         }
         CatalogSnapshot { entries, by_key, health }
-    }
-}
-
-/// Open question: two shortcuts share display name and target but not their arguments or start directory.
-/// Which one the single entry launches with is not determined, so the build stops here. Arguments are
-/// compared as written; start directories as paths.
-fn stop_if_launch_settings_differ(group: &[&RawItem]) {
-    if group.len() > 1 && launch_settings_differ(group) {
-        todo!("GAP-07");
     }
 }
 
@@ -280,6 +289,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             location: Some(path.clone()),
             target_class: class_of(path),
             broken: false,
+            launch_settings_disagree: false,
         },
         RawTarget::Url { url, .. } => Entry {
             key: EntryKey::new(format!("url|{url}|{display}")),
@@ -291,6 +301,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             location: None,
             target_class: TargetClass::Other,
             broken: false,
+            launch_settings_disagree: false,
         },
         RawTarget::Packaged { app_id } => Entry {
             key: EntryKey::new(format!("app|{app_id}")),
@@ -302,6 +313,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             location: None,
             target_class: TargetClass::Other,
             broken: false,
+            launch_settings_disagree: false,
         },
     }
 }
@@ -337,5 +349,6 @@ pub fn user_entry(path: &str, is_dir: bool, exists: bool) -> Entry {
         location: Some(path.to_string()),
         target_class: if is_dir { TargetClass::Other } else { class_of(path) },
         broken: !exists,
+        launch_settings_disagree: false,
     }
 }
