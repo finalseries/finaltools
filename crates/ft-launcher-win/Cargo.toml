@@ -11,8 +11,9 @@ description = "Windows adapters for the launcher: window, input, rendering, sour
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
 
 [features]
-# Test-only switches: no input method on the input boxes, a state file for the desktop tests.
-desktop-tests = []
+# Test-only switches: no input method on the input boxes, a state file for the desktop tests. The OLE
+# bindings let the desktop tests read the file manager's selection; release builds compile neither.
+desktop-tests = ["windows/Win32_System_Ole"]
 
 [dependencies.windows]
 version = "0.101"

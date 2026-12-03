@@ -306,6 +306,15 @@ fn o08_open_location_through_the_menu() {
     let items = l.choose("打开所在位置");
     assert!(items.contains(&"以管理员身份运行".to_string()), "REQ-71: run as administrator for an executable");
     assert!(wait_until(Duration::from_secs(5), || !windows_of("CabinetWClass", "ChromeO8").is_empty()), "O-08: the folder opens");
+    let folder = windows_of("CabinetWClass", "ChromeO8")[0];
+    let mut selected = None;
+    let found = wait_until(Duration::from_secs(5), || {
+        selected = selected_in_folder_window(folder);
+        selected.as_ref().is_some_and(|s| !s.is_empty())
+    });
+    assert!(found, "O-08: a selection in the folder window; got {selected:?}");
+    let same = |p: &std::path::Path| p.to_string_lossy().to_lowercase() == exe.to_string_lossy().to_lowercase();
+    assert!(selected.as_ref().is_some_and(|s| s.len() == 1 && same(&s[0])), "O-08: the target file selected; got {selected:?}");
     for h in windows_of("CabinetWClass", "ChromeO8") {
         close(h);
     }

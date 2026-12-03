@@ -289,6 +289,39 @@ pub fn windows_of(class: &str, part: &str) -> Vec<HWND> {
     f.out
 }
 
+/// The items selected in the file manager window `hwnd`, as file system paths, read through the shell's
+/// own window list and that window's folder view. `None` when the window is not in the shell's list.
+pub fn selected_in_folder_window(hwnd: HWND) -> Option<Vec<PathBuf>> {
+    use ft_launcher_win::windows::Win32::System::Com::{IServiceProvider, CLSCTX_ALL};
+    use ft_launcher_win::windows::Win32::System::Variant::VARIANT;
+    use ft_launcher_win::windows::Win32::UI::Shell::{IFolderView, IFolderView2, IShellWindows, IWebBrowserApp, ShellWindows, SIGDN_FILESYSPATH};
+    com();
+    // SAFETY: COM calls on this thread's apartment; every out value is owned by the wrappers.
+    unsafe {
+        let list: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        for i in 0..list.Count().ok()? {
+            let Ok(item) = list.Item(&VARIANT::from(i)) else { continue };
+            let Ok(browser) = item.cast::<IWebBrowserApp>() else { continue };
+            if browser.HWND().ok().map(|h| h.0) != Some(hwnd.0 as isize) {
+                continue;
+            }
+            // The folder view is offered as a service under its own interface id.
+            let provider: IServiceProvider = browser.cast().ok()?;
+            let view: IFolderView2 = provider.QueryService::<IFolderView2>(&IFolderView::IID).ok()?;
+            let Ok(selection) = view.GetSelection(false) else { return Some(Vec::new()) };
+            let mut out = Vec::new();
+            for j in 0..selection.GetCount().ok()? {
+                let shell_item = selection.GetItemAt(j).ok()?;
+                let name = shell_item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                out.push(PathBuf::from(name.to_string().ok()?));
+                ft_launcher_win::windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------------------------------------------ desk
 
 /// The desk a test works on: an editor probe in front, and on drop the operator's foreground window and
