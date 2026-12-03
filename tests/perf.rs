@@ -11,6 +11,10 @@
 //! windows, the screen's pixels, and the process's times and memory. Its data folder is temporary and holds the
 //! 2,000 benchmark names as user items (files in a temporary folder) and the test hotkey; its other sources are
 //! this machine's own, read only. Input goes only to windows of processes this run started (the kit's guard).
+//!
+//! It also scans this machine's real sources once, read only, with the launcher's own scanner and indexer, and
+//! measures PERF-05 both on a lone watched folder and on the real sources with a watched folder in the user
+//! desktop's place. `FT_MEASURE_ONLY=REAL` runs only that part; `FT_MEASURE_ONLY=PERF-04` stops after PERF-04.
 
 #[path = "desktop/kit.rs"]
 #[allow(dead_code)]
@@ -22,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use ft_launcher_core::catalog::SourceId;
 use ft_launcher_core::persist::{encode_settings, encode_user_data, SETTINGS_FILE, USER_DATA_FILE};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
@@ -34,6 +39,7 @@ use ft_launcher_win::windows::Win32::System::ProcessStatus::{GetProcessMemoryInf
 use ft_launcher_win::windows::Win32::System::Threading::GetProcessTimes;
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F9, VK_MENU, VK_RETURN, VK_SHIFT};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
+use ft_launcher_win::util::Apartment;
 use kit::*;
 
 /// Samples per timing. `FT_MEASURE_QUICK` (a shakedown of this harness, never a measurement) takes 3 and a
@@ -330,6 +336,14 @@ fn main() {
     out.line(&format!("launcher: {}", exe.display()));
     out.line(&format!("catalog: {} benchmark user items, 2 test user items, plus what this machine's own sources publish", names.len()));
 
+    // This machine's real sources, read only, through the launcher's own scanner and indexer.
+    let real_scan = real_sources(&mut out);
+    if std::env::var("FT_MEASURE_ONLY").as_deref() == Ok("REAL") {
+        perf05(&mut out, &root, &target, samples, true);
+        out.line("done (real sources and PERF-05 only)");
+        return;
+    }
+
     let desk = Desk::new();
 
     // PERF-04: start to summoned and focused, warm starts. The hotkey is pressed once, as soon as the launcher's
@@ -381,19 +395,13 @@ fn main() {
         }
     }
 
-    // The launcher measured from here on.
+    // The launcher measured from here on. It scans the same sources; a successful scan is not logged, so it
+    // is given three times what the in-process scan of them took, plus 5 s.
     let m = start(&exe, &data);
-    // Every source scanned: the log says so for each of the five.
     let log = data.join("launcher.log");
-    // Every source scanned, or the indexer stopped (the log says which).
-    let scanned = wait_until(Duration::from_secs(30), || {
-        let t = std::fs::read_to_string(&log).unwrap_or_default();
-        t.contains("caught panic in indexer")
-            || ["StartMenuUser", "StartMenuCommon", "DesktopUser", "DesktopCommon", "PackagedApps"].iter().all(|s| t.contains(&format!("scan of {s}: ")))
-    });
-    assert!(scanned, "every source scanned, or the indexer stopped");
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(real_scan * 3 + Duration::from_secs(5));
     let scan_lines: Vec<String> = std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.contains("scan of") || l.contains("caught panic")).map(String::from).collect();
+    out.line(&format!("launcher log after {:.1} s: {} scan problem or panic lines", (real_scan * 3 + Duration::from_secs(5)).as_secs_f64(), scan_lines.len()));
     for l in &scan_lines {
         out.line(&format!("  log: {l}"));
     }
@@ -576,44 +584,102 @@ fn main() {
     m.quit();
     drop(desk);
 
-    // PERF-05: the release indexer on a watched temporary folder, change to published catalog.
-    {
-        let menu = root.dir("perf05-menu");
-        let dirs = ft_launcher_win::sources::SourceDirs {
-            start_menu_user: ft_launcher_win::sources::Folder::Path(menu.clone()),
-            ..ft_launcher_win::sources::SourceDirs::none()
+    perf05(&mut out, &root, &target, samples, false);
+    perf05(&mut out, &root, &target, samples, true);
+    out.line("done");
+}
+
+/// Each real source scanned once by the launcher's scanner, then the launcher's indexer on all of them until
+/// every source is scanned. Returns how long the indexer took. Nothing is written to any source.
+fn real_sources(out: &mut Out) -> Duration {
+    use ft_launcher_core::catalog::{ScanOutcome, SourceHealth, SOURCES};
+    use ft_launcher_win::indexer::{FromIndexer, Scanner, SystemScanner};
+    use ft_launcher_win::sources::SourceDirs;
+    let _com = Apartment::enter();
+    let scanner = SystemScanner(SourceDirs::system());
+    for s in SOURCES {
+        let t = Instant::now();
+        let done = scanner.scan(s, false);
+        let what = match &done.outcome {
+            ScanOutcome::Ok(items) => format!("ok, {} items", items.len()),
+            ScanOutcome::Partial { items, unreadable } => format!("partial, {} items, {} unreadable", items.len(), unreadable.len()),
+            other => format!("{other:?}"),
         };
-        let (ix, rx) = ft_launcher_win::indexer::spawn(dirs, 0, 0);
-        let has = |c: &ft_launcher_core::catalog::CatalogSnapshot, n: &str| c.entries.iter().any(|e| &*e.name.display == n);
-        loop {
-            if let Ok(ft_launcher_win::indexer::FromIndexer::Catalog(c)) = rx.recv_timeout(WAIT) {
-                if c.all_scanned() {
+        out.line(&format!("real source {s:?}: {what} ({:.1} ms)", ms(t.elapsed())));
+    }
+    let t0 = Instant::now();
+    let (ix, rx) = ft_launcher_win::indexer::spawn(SourceDirs::system(), 0, 0);
+    let catalog = loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(FromIndexer::Catalog(c)) if c.all_scanned() => break c,
+            Ok(_) => {}
+            Err(e) => panic!("the real sources were not all scanned: {e:?}"),
+        }
+    };
+    let took = t0.elapsed();
+    drop(ix);
+    out.line(&format!("real sources: every source scanned and the catalog published after {:.1} ms; {} entries", ms(took), catalog.entries.len()));
+    for s in SOURCES {
+        let n = catalog.entries.iter().filter(|e| e.source == Some(s)).count();
+        let health = catalog.health.get(&s).copied().unwrap_or(SourceHealth::NeverScanned);
+        out.line(&format!("  catalog entries from {s:?}: {n} ({health:?})"));
+    }
+    let disagree = catalog.entries.iter().filter(|e| e.launch_settings_disagree).count();
+    out.line(&format!("  entries whose shortcuts disagree on arguments or start directory: {disagree} (built, shown and searchable; only their launch stops)"));
+    let start_menu = catalog.entries.iter().filter(|e| matches!(e.source, Some(SourceId::StartMenuUser | SourceId::StartMenuCommon))).count();
+    assert!(start_menu > 0, "the Start menu entries are in the catalog");
+    took
+}
+
+/// PERF-05: the release indexer, from a shortcut created in a watched folder to a published catalog holding it.
+/// With `real`, the other sources are this machine's own (read only) and the watched folder takes the user
+/// desktop's place; otherwise the watched folder is the only source.
+fn perf05(out: &mut Out, root: &Temp, target: &Path, samples: usize, real: bool) {
+    use ft_launcher_core::catalog::CatalogSnapshot;
+    use ft_launcher_win::indexer::FromIndexer;
+    use ft_launcher_win::sources::{Folder, SourceDirs};
+    let _com = Apartment::enter();
+    let folder = root.dir(if real { "perf05-real" } else { "perf05-menu" });
+    let dirs = if real {
+        SourceDirs { desktop_user: Folder::Path(folder.clone()), ..SourceDirs::system() }
+    } else {
+        SourceDirs { start_menu_user: Folder::Path(folder.clone()), ..SourceDirs::none() }
+    };
+    let (ix, rx) = ft_launcher_win::indexer::spawn(dirs, 0, 0);
+    let has = |c: &CatalogSnapshot, n: &str| c.entries.iter().any(|e| &*e.name.display == n);
+    let first = loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(FromIndexer::Catalog(c)) if c.all_scanned() => break c,
+            Ok(_) => {}
+            Err(_) => panic!("first scan"),
+        }
+    };
+    if real {
+        let disagree = first.entries.iter().filter(|e| e.launch_settings_disagree).count();
+        out.line(&format!("PERF-05 on the real sources: {} entries at the start, {disagree} of them with disagreeing shortcuts", first.entries.len()));
+    }
+    let mut times = Vec::new();
+    for i in 0..samples {
+        let name = format!("PerfFive {i}");
+        std::thread::sleep(Duration::from_secs(2));
+        while rx.try_recv().is_ok() {}
+        let t0 = Instant::now();
+        make_lnk(&folder.join(format!("{name}.lnk")), target, "", None);
+        let mut at = None;
+        while t0.elapsed() < Duration::from_secs(15) {
+            if let Ok(FromIndexer::Catalog(c)) = rx.recv_timeout(Duration::from_millis(50)) {
+                if has(&c, &name) {
+                    at = Some(t0.elapsed());
                     break;
                 }
-            } else {
-                panic!("first scan");
             }
         }
-        let mut times = Vec::new();
-        for i in 0..samples {
-            let name = format!("PerfFive {i}");
-            std::thread::sleep(Duration::from_secs(2));
-            while rx.try_recv().is_ok() {}
-            let t0 = Instant::now();
-            make_lnk(&menu.join(format!("{name}.lnk")), &target, "", None);
-            let mut at = None;
-            while t0.elapsed() < Duration::from_secs(15) {
-                if let Ok(ft_launcher_win::indexer::FromIndexer::Catalog(c)) = rx.recv_timeout(Duration::from_millis(50)) {
-                    if has(&c, &name) {
-                        at = Some(t0.elapsed());
-                        break;
-                    }
-                }
-            }
-            times.push(at.map_or(f64::INFINITY, ms));
-        }
-        drop(ix);
+        times.push(at.map_or(f64::INFINITY, ms));
+    }
+    drop(ix);
+    if real {
+        out.series("PERF-05 on this machine's real sources (read only) plus a watched temporary folder in the user desktop's place: shortcut created to a published catalog holding it (release indexer)", "ms", &times);
+    } else {
         out.series("PERF-05 shortcut created in a watched folder to a published catalog holding it (release indexer)", "ms", &times);
     }
-    out.line("done");
 }
