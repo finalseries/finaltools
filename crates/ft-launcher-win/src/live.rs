@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleO
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::indexer::OwnedWatch;
-use crate::util::log;
+use crate::util::{guarded, log};
 
 /// Posted to the launcher window when new settings wait in its `SettingsLink`.
 pub const WM_SETTINGS: u32 = WM_APP + 5;
@@ -166,10 +166,13 @@ impl SettingsFileWatch {
                         continue;
                     }
                     seen = now;
-                    match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| decode_settings(&t).map_err(|e| format!("{e:?}"))) {
-                        Ok(s) => link.apply(s),
-                        Err(e) => log(&format!("settings file changed but could not be used ({e}); left as it is")),
-                    }
+                    // One change is one job: a panic while reading or applying it is logged and the watch goes on.
+                    let _ = guarded("settings watch", || {
+                        match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| decode_settings(&t).map_err(|e| format!("{e:?}"))) {
+                            Ok(s) => link.apply(s),
+                            Err(e) => log(&format!("settings file changed but could not be used ({e}); left as it is")),
+                        }
+                    });
                 }
             })
             .ok()?;

@@ -120,13 +120,17 @@ pub struct Scanned {
     pub watch_covers: bool,
 }
 
-/// The work done on worker threads. Every call may block; none runs on the indexer thread.
+/// The work done on worker threads. Every call but `build` may block; none of those runs on the indexer thread.
 pub trait Scanner: Send + Sync + 'static {
     fn enabled(&self, source: SourceId) -> bool;
     /// One scan, and a new change watch for the source when `want_watch`.
     fn scan(&self, source: SourceId, want_watch: bool) -> Scanned;
     /// Whether a user item's path exists (REQ-32).
     fn exists(&self, path: &str) -> bool;
+    /// Makes the catalog from the scans so far, on the indexer thread. A test replaces it to make a build fail.
+    fn build(&self, builder: &CatalogBuilder) -> CatalogSnapshot {
+        builder.build()
+    }
 }
 
 /// The sources of this machine (or the folders a test build injects).
@@ -283,7 +287,7 @@ pub fn spawn_with(scanner: Arc<dyn Scanner>, timing: Timing, hwnd: isize, msg: u
         for s in SOURCES {
             builder.apply(s, if scanner.enabled(s) { ScanOutcome::Failed } else { ScanOutcome::Ok(Vec::new()) });
         }
-        post(FromIndexer::Catalog(Arc::new(builder.build())));
+        post(FromIndexer::Catalog(Arc::new(scanner.build(&builder))));
         return (Indexer { mailbox: None, thread: None }, out_rx);
     };
     let (tx, rx) = channel::<Msg>();
@@ -291,7 +295,16 @@ pub fn spawn_with(scanner: Arc<dyn Scanner>, timing: Timing, hwnd: isize, msg: u
     let inner = mailbox.clone();
     let thread = std::thread::Builder::new().name("indexer".into()).spawn(move || {
         let mut state = State::new(scanner, timing, inner);
-        while guarded("indexer", || state.turn(&rx, &post)).is_some_and(|go_on| go_on) {}
+        // Each job inside a turn is contained where it runs. A panic anywhere else in a turn is contained here
+        // too: the thread goes on, after a pause on its wake event alone so that a panic that repeats cannot
+        // spin it.
+        loop {
+            match guarded("indexer", || state.turn(&rx, &post)) {
+                Some(true) => {}
+                Some(false) => break,
+                None => state.backoff = Some(state.backoff.map_or(Duration::from_secs(1), |b| (b * 2).min(Duration::from_secs(60)))),
+            }
+        }
     });
     match thread {
         Ok(t) => (Indexer { mailbox: Some(mailbox), thread: Some(t) }, out_rx),
@@ -352,8 +365,12 @@ impl State {
         }
     }
 
+    /// Sends the catalog. A build that panics sends nothing, so the last good catalog stays in place; the next
+    /// scan builds again.
     fn publish(&self, post: &impl Fn(FromIndexer)) {
-        post(FromIndexer::Catalog(Arc::new(self.builder.build())));
+        if let Some(catalog) = guarded("catalog build", || self.scanner.build(&self.builder)) {
+            post(FromIndexer::Catalog(Arc::new(catalog)));
+        }
     }
 
     fn start(&mut self, now: Instant, post: &impl Fn(FromIndexer)) {
@@ -533,23 +550,11 @@ impl State {
         }
         loop {
             match rx.try_recv() {
-                Ok(Msg::App(ToIndexer::Summoned { user_items })) => {
-                    self.check_user_items(user_items);
-                    let now = Instant::now();
-                    for s in self.stale_unwatched(now, self.timing.shown_rescan) {
-                        self.state(s).due = Some(now);
-                    }
-                }
-                Ok(Msg::App(ToIndexer::Shown(v))) => self.shown = v,
-                Ok(Msg::Scanned { source, started, done }) => self.finish_scan(source, started, done, post),
-                Ok(Msg::Checked(list)) => {
-                    self.checking = false;
-                    post(FromIndexer::UserItems(list));
-                    if let Some(next) = self.check_next.take() {
-                        self.check_user_items(next);
-                    }
-                }
                 Ok(Msg::Stop) => return false,
+                // One message is one job: a panic while handling it is logged and the next one is handled.
+                Ok(m) => {
+                    let _ = guarded("indexer job", || self.handle(m, post));
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
             }
@@ -586,11 +591,35 @@ impl State {
         start.sort();
         start.dedup();
         for s in start {
-            if self.scanner.enabled(s) {
-                self.launch_scan(s, now);
-            }
+            let _ = guarded("scan start", || {
+                if self.scanner.enabled(s) {
+                    self.launch_scan(s, now);
+                }
+            });
         }
         true
+    }
+
+    fn handle(&mut self, m: Msg, post: &impl Fn(FromIndexer)) {
+        match m {
+            Msg::App(ToIndexer::Summoned { user_items }) => {
+                self.check_user_items(user_items);
+                let now = Instant::now();
+                for s in self.stale_unwatched(now, self.timing.shown_rescan) {
+                    self.state(s).due = Some(now);
+                }
+            }
+            Msg::App(ToIndexer::Shown(v)) => self.shown = v,
+            Msg::Scanned { source, started, done } => self.finish_scan(source, started, done, post),
+            Msg::Checked(list) => {
+                self.checking = false;
+                post(FromIndexer::UserItems(list));
+                if let Some(next) = self.check_next.take() {
+                    self.check_user_items(next);
+                }
+            }
+            Msg::Stop => {}
+        }
     }
 }
 

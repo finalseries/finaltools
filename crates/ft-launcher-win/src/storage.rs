@@ -17,7 +17,7 @@ use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-use crate::util::{log, take_co_string};
+use crate::util::{guarded, log, take_co_string};
 
 /// `%LOCALAPPDATA%\FinalTools\launcher`.
 pub fn default_data_dir() -> PathBuf {
@@ -158,7 +158,8 @@ fn writer(dir: &Path, shared: &Shared) {
         };
         let mut failed = Vec::new();
         for (name, snapshot) in batch {
-            match write_one(dir, name, &snapshot.encode(), protect.contains(name)) {
+            // One file is one job: a panic while writing it counts as a failed write, kept to try again.
+            match guarded("write", || write_one(dir, name, &snapshot.encode(), protect.contains(name))).unwrap_or_else(|| Err(io::Error::other("the write panicked"))) {
                 Ok(()) => {
                     if let Ok(mut p) = shared.pending.lock() {
                         p.protect.remove(name);
@@ -185,7 +186,8 @@ fn writer(dir: &Path, shared: &Shared) {
                     .map(|mut p| (std::mem::take(&mut p.files), p.protect.clone()))
                     .unwrap_or_default();
                 for (name, snapshot) in last {
-                    if let Err(e) = write_one(dir, name, &snapshot.encode(), protect.contains(name)) {
+                    let written = guarded("write", || write_one(dir, name, &snapshot.encode(), protect.contains(name)));
+                    if let Err(e) = written.unwrap_or_else(|| Err(io::Error::other("the write panicked"))) {
                         log(&format!("write {name} failed at shutdown: {e}; the change is lost"));
                     }
                 }

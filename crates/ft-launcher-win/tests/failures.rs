@@ -140,6 +140,12 @@ impl Scanner for Fake {
         }
         true
     }
+    /// A catalog holding an entry named "Poison" cannot be built: the build panics.
+    fn build(&self, builder: &CatalogBuilder) -> CatalogSnapshot {
+        let c = builder.build();
+        assert!(!names(&c).contains(&"Poison".to_string()), "a build that fails");
+        c
+    }
 }
 
 fn fast_timing() -> Timing {
@@ -235,6 +241,29 @@ fn a_hung_scan_is_not_started_again_until_it_returns() {
     *fake.items.lock().unwrap() = vec![item("Kept"), item("After")];
     release.send(()).unwrap();
     wait_catalog(&rx, Duration::from_secs(3), "scans resume", |c| names(c).contains(&"After".to_string()));
+}
+
+/// A panic while building the catalog is contained at that build: nothing is sent, so the last good catalog
+/// stays in place, and the indexer thread goes on: the next scan still publishes.
+#[test]
+fn a_build_that_panics_keeps_the_last_good_catalog_and_the_next_scan_publishes() {
+    let fake = Arc::new(Fake::new());
+    *fake.items.lock().unwrap() = vec![item("Kept")];
+    let (ix, rx) = indexer::spawn_with(fake.clone(), fast_timing(), 0, 0);
+    wait_catalog(&rx, Duration::from_secs(3), "first scan", |c| names(c) == ["Kept"]);
+    // While shown, the source is rescanned every 500 ms; each of these builds panics.
+    *fake.items.lock().unwrap() = vec![item("Kept"), item("Poison")];
+    let before = fake.scans.load(Ordering::SeqCst);
+    ix.send(ToIndexer::Shown(true));
+    let end = Instant::now() + Duration::from_millis(1600);
+    while Instant::now() < end {
+        if let Ok(FromIndexer::Catalog(c)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            assert_eq!(names(&c), ["Kept"], "while every build panics, only the last good catalog is ever sent");
+        }
+    }
+    assert!(fake.scans.load(Ordering::SeqCst) >= before + 2, "the source was scanned again after a build panicked");
+    *fake.items.lock().unwrap() = vec![item("Kept"), item("After")];
+    wait_catalog(&rx, Duration::from_secs(3), "the next scan publishes", |c| names(c) == ["After", "Kept"]);
 }
 
 /// Finding 3: an existence check that never returns does not hold up refreshes.
