@@ -1134,6 +1134,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let h = handles();
     match msg {
+        #[cfg(feature = "desktop-tests")]
+        crate::memprobe::WM_MEMPROBE => {
+            if let Some(dir) = with(|a| a.store.dir().to_path_buf()) {
+                crate::memprobe::write(&dir.join("memprobe.txt"));
+            }
+            Some(LRESULT(1))
+        }
         WM_HOTKEY => {
             on_hotkey();
             Some(LRESULT(0))

@@ -20,6 +20,7 @@
 #[allow(dead_code)]
 mod kit;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -343,6 +344,18 @@ fn main() {
         out.line("done (real sources and PERF-05 only)");
         return;
     }
+    if std::env::var("FT_MEASURE_ONLY").as_deref() == Ok("MEMSTEPS") {
+        let desk = Desk::new();
+        if std::env::var_os("FT_MEASURE_PROBE_ONLY").is_none() {
+            memory_steps(&mut out, &root, &settings, &user, real_scan, &exe, None);
+        }
+        if let Ok(probe) = std::env::var("FT_MEASURE_PROBE_LAUNCHER") {
+            memory_steps(&mut out, &root, &settings, &user, real_scan, &exe, Some(PathBuf::from(probe)));
+        }
+        drop(desk);
+        out.line("done (memory steps only)");
+        return;
+    }
 
     let desk = Desk::new();
 
@@ -554,6 +567,9 @@ fn main() {
     std::thread::sleep(Duration::from_secs(5));
     let (p, w) = m.private_mb();
     out.line(&format!("PERF-07 hidden after use: private {p:.1} MB, working set {w:.1} MB"));
+    if std::env::var_os("FT_MEASURE_PROBE").is_some() {
+        print_breakdown(&mut out, &probe_now(m.hwnd, &data));
+    }
     hidden_mem.push(p);
     out.series("PERF-07 shown, private MB, sampled after each PERF-01 and PERF-02 sample", "MB", &shown_mem);
 
@@ -682,4 +698,233 @@ fn perf05(out: &mut Out, root: &Temp, target: &Path, samples: usize, real: bool)
     } else {
         out.series("PERF-05 shortcut created in a watched folder to a published catalog holding it (release indexer)", "ms", &times);
     }
+}
+
+/// One fresh launcher, its private bytes sampled after each single step. With `probe` (a release build with the
+/// test feature, which answers `WM_MEMPROBE`), the probe build is the one run, and after each step it also
+/// reports its heaps, regions, threads and modules from inside.
+fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData, real_scan: Duration, plain: &Path, probe: Option<PathBuf>) {
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_SPACE};
+    let exe = probe.clone().unwrap_or_else(|| plain.to_path_buf());
+    let which = if probe.is_some() { "probe build" } else { "release build" };
+    let data = root.dir(if probe.is_some() { "mem-probe" } else { "mem-plain" });
+    std::fs::write(data.join(SETTINGS_FILE), encode_settings(settings)).unwrap();
+    std::fs::write(data.join(USER_DATA_FILE), encode_user_data(user)).unwrap();
+    let m = start(&exe, &data);
+    let mut steps: Vec<(String, f64, Option<Probe>)> = Vec::new();
+    let mut sample = |name: &str, m: &Measured| {
+        let private = m.private_mb().0;
+        let report = probe.as_ref().map(|_| probe_now(m.hwnd, &data));
+        steps.push((name.to_string(), private, report));
+    };
+    std::thread::sleep(real_scan * 3 + Duration::from_secs(5));
+    sample("started and scanned", &m);
+    m.summon();
+    std::thread::sleep(Duration::from_millis(500));
+    sample("first summon", &m);
+    send_text("!");
+    std::thread::sleep(Duration::from_millis(800));
+    let ascii = m.text();
+    sample(&format!("one ASCII character typed (input now {ascii:?})"), &m);
+    press(VIRTUAL_KEY(0x57));
+    press(VK_SPACE);
+    std::thread::sleep(Duration::from_millis(800));
+    let ime = m.text();
+    sample(&format!("one character through the input method: W then Space (input now {ime:?})"), &m);
+    press(VK_ESCAPE);
+    assert!(wait_until(WAIT, || m.text().is_empty()), "input cleared");
+    send_text("微");
+    std::thread::sleep(Duration::from_millis(2500));
+    sample("a result list with icons drawn (input 微)", &m);
+    press(VK_APPS);
+    std::thread::sleep(Duration::from_millis(600));
+    let menus = windows_of_process("#32768", m.child.0.id()).len();
+    press(VK_ESCAPE);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(is_shown(m.hwnd), "the launcher still shown after the menu closed");
+    sample(&format!("the item menu opened and closed ({menus} menu window seen)"), &m);
+    press(VK_ESCAPE);
+    assert!(wait_until(WAIT, || m.text().is_empty()), "input cleared");
+    send_text("性能探针");
+    std::thread::sleep(Duration::from_millis(800));
+    press(VK_RETURN);
+    assert!(wait_until(WAIT, || !is_shown(m.hwnd)), "hidden by the launch");
+    let opened = wait_until(Duration::from_secs(5), || !windows_of("FtProbe", "ft-probe target").is_empty());
+    std::thread::sleep(Duration::from_millis(1500));
+    for h in windows_of("FtProbe", "ft-probe target") {
+        if driven(h) {
+            close(h);
+        }
+    }
+    sample(&format!("one launch (the probe program opened: {opened}; the launch hid the window)"), &m);
+    m.summon();
+    m.hide();
+    std::thread::sleep(Duration::from_millis(1500));
+    sample("hidden again (summoned and hidden with Esc)", &m);
+    m.quit();
+
+    out.line(&format!("MEMSTEPS {which}: {}", exe.display()));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut prev = 0.0;
+    for (i, (name, private, report)) in steps.iter().enumerate() {
+        out.line(&format!("  step {} {name}: private {private:.2} MB ({:+.2})", i + 1, private - prev));
+        prev = *private;
+        if let Some(r) = report {
+            out.line(&format!(
+                "    inside: private {:.2} MB; heaps committed {:.2} MB (default heap {:.2} MB committed, {:.2} MB busy; {} heaps); stacks {:.2} MB in {} threads; other private {:.2} MB; images {:.2} MB; total {:.2} MB",
+                mb(r.private),
+                mb(r.heaps.iter().map(|h| h.committed).sum()),
+                mb(r.heaps.iter().filter(|h| h.default).map(|h| h.committed).sum()),
+                mb(r.heaps.iter().filter(|h| h.default).map(|h| h.busy).sum()),
+                r.heaps.len(),
+                mb(r.stacks.iter().sum()),
+                r.threads,
+                mb(r.other.iter().map(|o| o.1).sum()),
+                mb(r.images.iter().map(|i| i.0).sum()),
+                mb(r.total())
+            ));
+            let new: Vec<&String> = r.modules.iter().filter(|m| !seen.contains(*m)).collect();
+            if i > 0 {
+                let charged: BTreeMap<&str, usize> = r.images.iter().map(|(b, n)| (n.as_str(), *b)).collect();
+                for n in &new {
+                    out.line(&format!("    loaded: {} ({:.1} KB charged)", base_name(n), charged.get(n.as_str()).copied().unwrap_or(0) as f64 / 1024.0));
+                }
+            } else {
+                out.line(&format!("    {} modules loaded", new.len()));
+            }
+            seen.extend(r.modules.iter().cloned());
+        }
+    }
+    if let Some((_, _, Some(r))) = steps.last() {
+        out.line("  held when hidden after use:");
+        print_breakdown(out, r);
+    }
+}
+
+fn mb(b: usize) -> f64 {
+    b as f64 / 1_048_576.0
+}
+
+fn base_name(p: &str) -> &str {
+    p.rsplit(['\\', '/']).next().unwrap_or(p)
+}
+
+struct ProbeHeap {
+    handle: String,
+    default: bool,
+    committed: usize,
+    summary_committed: usize,
+    busy: usize,
+    blocks: usize,
+}
+
+/// The memory probe's report (see `ft_launcher_win::memprobe`).
+struct Probe {
+    private: usize,
+    threads: usize,
+    heaps: Vec<ProbeHeap>,
+    stacks: Vec<usize>,
+    other: Vec<(String, usize)>,
+    images: Vec<(usize, String)>,
+    mapped: usize,
+    modules: Vec<String>,
+}
+
+impl Probe {
+    fn parse(text: &str) -> Probe {
+        let mut p = Probe { private: 0, threads: 0, heaps: Vec::new(), stacks: Vec::new(), other: Vec::new(), images: Vec::new(), mapped: 0, modules: Vec::new() };
+        for line in text.lines() {
+            let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let num = |s: &str| s.parse::<usize>().unwrap_or(0);
+            match key {
+                "private" => p.private = num(rest.split(' ').next().unwrap_or("0")),
+                "threads" => p.threads = num(rest),
+                "heap" => {
+                    let mut h = ProbeHeap { handle: String::new(), default: false, committed: 0, summary_committed: 0, busy: 0, blocks: 0 };
+                    for (i, part) in rest.split(' ').enumerate() {
+                        if i == 0 {
+                            h.handle = part.to_string();
+                        }
+                        if let Some((k, v)) = part.split_once('=') {
+                            match k {
+                                "default" => h.default = v == "1",
+                                "committed_regions" => h.committed = num(v),
+                                "summary_committed" => h.summary_committed = num(v),
+                                "busy" => h.busy = num(v),
+                                "blocks" => h.blocks = num(v),
+                                _ => {}
+                            }
+                        }
+                    }
+                    p.heaps.push(h);
+                }
+                "stack" => p.stacks.push(num(rest.split(' ').nth(1).unwrap_or("0"))),
+                "other" => {
+                    let mut it = rest.split(' ');
+                    let base = it.next().unwrap_or("").to_string();
+                    let size = num(it.next().unwrap_or("0"));
+                    let protect = it.next().unwrap_or("");
+                    p.other.push((format!("{base} protect {protect}"), size));
+                }
+                "image" => {
+                    let (size, name) = rest.split_once(' ').unwrap_or((rest, ""));
+                    p.images.push((num(size), name.to_string()));
+                }
+                "mapped" => p.mapped = num(rest),
+                "module" => p.modules.push(rest.to_string()),
+                _ => {}
+            }
+        }
+        p
+    }
+
+    /// What the categories add up to: it should be close to `private`.
+    fn total(&self) -> usize {
+        self.heaps.iter().map(|h| h.committed).sum::<usize>() + self.stacks.iter().sum::<usize>() + self.other.iter().map(|o| o.1).sum::<usize>() + self.images.iter().map(|i| i.0).sum::<usize>()
+    }
+}
+
+/// Asks a probe build for its memory report (`WM_MEMPROBE`) and reads it.
+fn probe_now(hwnd: HWND, data: &Path) -> Probe {
+    use ft_launcher_win::memprobe::WM_MEMPROBE;
+    use ft_launcher_win::windows::Win32::Foundation::{LPARAM, WPARAM};
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    let file = data.join("memprobe.txt");
+    let _ = std::fs::remove_file(&file);
+    let mut result = 0usize;
+    // SAFETY: a message to the launcher's window; no pointers are passed.
+    unsafe {
+        let _ = SendMessageTimeoutW(hwnd, WM_MEMPROBE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 60_000, Some(&mut result));
+    }
+    Probe::parse(&std::fs::read_to_string(&file).expect("the probe's report"))
+}
+
+/// What a probe report says is held: per heap, stacks and threads, other private regions by size, images.
+fn print_breakdown(out: &mut Out, r: &Probe) {
+    out.line(&format!("    inside: private {:.2} MB; the categories below add up to {:.2} MB", mb(r.private), mb(r.total())));
+    for h in &r.heaps {
+        out.line(&format!(
+            "    heap {}{}: committed {:.2} MB, busy {:.2} MB in {} blocks, summary committed {:.2} MB",
+            h.handle,
+            if h.default { " (default)" } else { "" },
+            mb(h.committed),
+            mb(h.busy),
+            h.blocks,
+            mb(h.summary_committed)
+        ));
+    }
+    out.line(&format!("    threads {}; stack commit {:.2} MB in {} stacks", r.threads, mb(r.stacks.iter().sum()), r.stacks.len()));
+    let mut other = r.other.clone();
+    other.sort_by(|a, b| b.1.cmp(&a.1));
+    out.line(&format!("    other private regions: {} allocations, {:.2} MB; the largest:", other.len(), mb(other.iter().map(|o| o.1).sum())));
+    for (base, size) in other.iter().take(15) {
+        out.line(&format!("      {base} {:.1} KB", *size as f64 / 1024.0));
+    }
+    let mut images = r.images.clone();
+    images.sort_by(|a, b| b.0.cmp(&a.0));
+    out.line(&format!("    images: {} modules, {:.2} MB charged; the largest:", images.len(), mb(images.iter().map(|i| i.0).sum())));
+    for (size, name) in images.iter().take(25) {
+        out.line(&format!("      {} {:.1} KB", base_name(name), *size as f64 / 1024.0));
+    }
+    out.line(&format!("    mapped (not charged) {:.2} MB", mb(r.mapped)));
 }
