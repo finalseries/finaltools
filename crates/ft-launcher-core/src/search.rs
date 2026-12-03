@@ -108,7 +108,6 @@ pub fn search(
         found.extend(names(item).map(|(_, n)| matcher.match_name(q, n, DETERMINED)));
         stop_if_umlaut_spelling_matters(q, item, &found, matcher);
         stop_if_case_word_starts_matter(q, item, &found, matcher);
-        stop_if_later_starts_matter(q, item, &found, matcher);
         if let Some(hit) = best_hit(q, item, &found, history) {
             hits.push(hit);
         }
@@ -181,17 +180,6 @@ fn stop_if_case_word_starts_matter(q: &Query, item: &SearchItem, found: &[Option
     }
     if differs(q, item, found, matcher, Rules { case_word_starts: true, ..DETERMINED }) {
         todo!("GAP-03");
-    }
-}
-
-/// Open question: whether a match through initials or readings may start after the first word.
-fn stop_if_later_starts_matter(q: &Query, item: &SearchItem, found: &[Option<Match>], matcher: &mut Matcher) {
-    // A match at the first unit is tried first and does not change, and it outranks any later start.
-    if found.iter().flatten().any(|m| m.tier != Tier::Inner) {
-        return;
-    }
-    if differs(q, item, found, matcher, Rules { later_starts: true, ..DETERMINED }) {
-        todo!("GAP-04");
     }
 }
 

@@ -74,10 +74,9 @@ its own character. A Han unit consumes the character itself, a whole reading, or
 reading. A partial syllable is accepted at the last unit the query consumes, wherever that unit is in the
 name, so typing a reading one letter at a time never loses an entry the full reading matches. Initials of
 English words take a jump from one word start to the next. A match through word initials or readings starts
-at the first unit; a purely literal match may start anywhere (REQ-42). Later starts are an open question: the
-search stops on it when an entry has no match from its first unit and a later start through initials or
-readings would change its match. No
-step goes backwards or skips a unit outside the jump rule, so reordered input does not match (REQ-50). There is
+at the first unit of the name and nowhere else; leading text of another script is not skipped (so `y` does not
+find 网易云音乐 and `yy` does not find QQ音乐). The code owner gave this answer on 2026-12-03; it waits for the
+spec amendment. A purely literal match may start anywhere (REQ-42). No step goes backwards or skips a unit outside the jump rule, so reordered input does not match (REQ-50). There is
 no length limit on names or queries; the work is sized from the actual lengths.
 
 **Highlights (REQ-51).** Every consuming step records its displayed character. Jumps and skipped separators
@@ -85,7 +84,7 @@ record nothing. An alias hit shows the alias on the second line with its own hig
 gives one row however many of its names match (REQ-33).
 
 **Tiers (REQ-55).** `Exact`: the name equals the query after folding. `Prefix`: a match from the first unit
-without a jump. `InitialsFromStart`: from the first unit with jumps. `Inner`: a later start. A whole-name match
+without a jump. `InitialsFromStart`: from the first unit with jumps. `Inner`: a literal match starting later. A whole-name match
 that needs removed spaces or readings is its own class and sorts with `Prefix`; when that choice would decide an
 order against an `Exact` or `Prefix` candidate, the code stops at an open question.
 
@@ -114,6 +113,19 @@ open question in the specification. The next input searches normally. Any other 
 contained stop costs about 2 to 5 microseconds in a release build (measured by
 `crates/ft-launcher-core/examples/unresolved.rs`); the search that reaches it ends early, so an unresolved input
 is never slower than a resolved one.
+
+How often input ends unresolved, measured with the same example after the start rule was answered (release
+build). On CAT-A, the only prefix of a vector query that does is `bj`, on the way to L-02 and L-06 (the alias
+编辑器 against 报告 2026.txt, whose 告 has several readings): the question of the common reading inside an unlisted
+word. On the 2,000-entry benchmark catalog, over every one-, two- and three-letter query from `a` to `z`:
+
+| Query length | Unresolved | Share | Search p50 / p95 |
+| --- | --- | --- | --- |
+| 1 letter | 18 of 26 | 69.2 % | 0.54 / 0.87 ms |
+| 2 letters | 283 of 676 | 41.9 % | 0.69 / 1.20 ms |
+| 3 letters | 462 of 17,576 | 2.6 % | 0.92 / 1.82 ms |
+
+All of them come from the common-reading question.
 
 ## 4. Session
 

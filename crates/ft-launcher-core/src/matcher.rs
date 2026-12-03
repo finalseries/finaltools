@@ -7,7 +7,8 @@
 //!   last unit the query reaches, it may consume any proper prefix of a reading;
 //! - right after the first letter of an English word, the path may jump to the next word start.
 //!
-//! A path that uses a reading or a jump starts at the first unit; a purely literal path may start anywhere.
+//! A path that uses a reading or a jump starts at the first unit of the name, never at a later word or Han
+//! character, and leading text of another script is not skipped; a purely literal path may start anywhere.
 //! Nothing goes backwards, so reordered input does not match (REQ-50). There is no length limit.
 
 use crate::name::{IndexedName, Kind, Unit};
@@ -22,11 +23,9 @@ pub struct Rules {
     pub umlaut_ascii: bool,
     /// A lower-to-upper or letter-digit change inside a run of letters also starts an English word.
     pub case_word_starts: bool,
-    /// A path through readings or word initials may also start at a later English word or Han character.
-    pub later_starts: bool,
 }
 
-pub const DETERMINED: Rules = Rules { umlaut_ascii: false, case_word_starts: false, later_starts: false };
+pub const DETERMINED: Rules = Rules { umlaut_ascii: false, case_word_starts: false };
 
 /// REQ-55 levels, best first. `InitialsFromStart` sits between the spec's prefix and inner levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -115,13 +114,12 @@ impl Matcher {
         if let Some(m) = self.run(q, name, rules, name.first, true) {
             return Some(m);
         }
+        // Later starts are literal only (REQ-42).
         for s in name.first + 1..name.units.len() {
-            let u = &name.units[s];
-            if u.kind == Kind::Sep {
+            if name.units[s].kind == Kind::Sep {
                 continue;
             }
-            let nonliteral = rules.later_starts && is_target(u, rules);
-            if let Some(m) = self.run(q, name, rules, s, nonliteral) {
+            if let Some(m) = self.run(q, name, rules, s, false) {
                 return Some(m);
             }
         }
