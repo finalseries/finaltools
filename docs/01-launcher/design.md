@@ -3,6 +3,8 @@
 This is how the launcher module is built from `specs/01-launcher.md`. It names requirements (REQ, PERF, WIN)
 and vectors (M-01, R-04 and so on) by the ids the spec gives them. Questions the spec does not answer are in
 `specs/GAPS.md`; this document describes where the code stops on each of them but does not repeat their ids.
+Five of them (the first, fourth, eighth, ninth and twelfth in that file) were answered by the code owner on
+2026-12-03; the code follows those answers, and the entries stay open in the file until the spec is amended.
 
 Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation for the Windows API
 and for those crates.
@@ -15,7 +17,7 @@ One Cargo workspace, three packages, four direct dependencies.
 | --- | --- | --- |
 | `finaltools` (root, the executable) | single-instance check, wiring, thread start-up, the message loop | the two crates below |
 | `crates/ft-launcher-core` | every decision that needs no operating-system call: text folding, readings, name analysis, the matcher, ranking and learning, catalog building and dedupe, source filters, user items and aliases, settings, pinned and recent lists, placement geometry, layout, the session state machine, file formats. `#![forbid(unsafe_code)]`. Builds and tests on any OS | `pinyin`, `serde`, `serde_json` |
-| `crates/ft-launcher-win` | everything that calls Windows: window, input box, drawing, hotkey, monitors, shortcut and packaged-app sources, change watching, icons, launching, context menu, storage, single instance. Test helpers and the spikes are its `examples/` | `ft-launcher-core`, `windows` |
+| `crates/ft-launcher-win` | everything that calls Windows: window, input box, drawing, hotkey, monitors, shortcut and packaged-app sources, change watching, icons, launching, menus and prompt, storage, single instance | `ft-launcher-core`, `windows` |
 
 Internal path dependencies carry `version = "0.0.0"`, because `deny.toml` denies wildcard versions. The
 workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate runs.
@@ -69,12 +71,12 @@ digit or symbol. An English word starts at a letter or digit whose previous char
 outside Han text. A lower-to-upper or letter-digit change inside a run is not a word start; that is an open
 question.
 
-**Readings.** Each Han character holds its readings without tones and records where the common one came from:
-the character has a single reading; a word table names it; or the character has several readings and no word
-entry. The word table holds exactly the two words the vectors fix: 银行 (yin, hang) and 音乐 (yin, yue). The
-per-character data lists 行 as xing first and 乐 as le first, which is why the word table exists (checked in
-`crates/ft-launcher-core/tests/reading_data.rs`). Every listed reading stays matchable (REQ-47); the table only
-says which one is common.
+**Readings.** Each Han character holds its readings without tones and which one is common. As the code owner
+answered on 2026-12-03, the common reading is the first one the reading data lists, except inside a word of
+the word table. The word table holds exactly the two words the vectors fix: 银行 (yin, hang) and 音乐 (yin,
+yue). The per-character data lists 行 as xing first and 乐 as le first, which is why the word table exists
+(checked in `crates/ft-launcher-core/tests/reading_data.rs`). Every listed reading stays matchable (REQ-47);
+the rule only says which one is common. `tests/common_reading.rs` pins it.
 
 **The forms (REQ-40 to REQ-50).** An entry matches only through a form a requirement states. Each form is tried
 on its own; a combination of forms no requirement states is not a match.
@@ -134,10 +136,8 @@ comparison. For the questions about the forms (ü spelling, case word starts, di
 text) and the level of a whole-name match, each entry's matches are computed under every answer that could
 change them, each entry's shown name is picked under each combination of answers, and the final results are
 compared; when two combinations differ, the search stops at the first question, in the order of the gap list,
-whose answer alone changes the result. For the common-reading question, a character whose common reading is
-unknown widens a hit's reading count to a range; two hits equal on everything before the reading count stop
-the search only when some choice of common readings would swap them, and two hits shown under identical names
-never do (whatever the answer, it is the same for both). The same check runs between the names of one entry.
+whose answer alone changes the result. The reading count is exact for every hit, so two hits equal on
+everything before it are ordered by it and then by name and key, the same way on every run, with no stop.
 
 **Stops always run.** There is no switch that turns the checks for open questions off, in any build. The
 shipped configuration and the tested one are the same.
@@ -155,20 +155,20 @@ in the specification. The event that asked for the view still completes (a summo
 next input builds the view again. Any other panic is passed on. A contained stop costs about 2 to 5
 microseconds in a release build (measured by `crates/ft-launcher-core/examples/unresolved.rs`).
 
-How often input ends unresolved, measured with the same example after the forms and the order above (release
-build). On CAT-A, no prefix of any M, H, R or L query reaches a stop. Prefixes of vector queries that are not
-a stated form and so find nothing: `qqy` (M-20, H-05) and `qqy`, `qqyi`, `qqyin`, `qqyiny`, `qqyinyu` (M-21) on
-QQ音乐. On the 2,000-entry benchmark catalog, over every one-, two- and three-letter query from `a` to `z`:
+How often input ends unresolved, measured with the same example after the forms, the order and the
+common-reading rule above (release build). On CAT-A, no prefix of any M, H, R or L query reaches a stop.
+Prefixes of vector queries that are not a stated form and so find nothing: `qqy` (M-20, H-05) and `qqy`,
+`qqyi`, `qqyin`, `qqyiny`, `qqyinyu` (M-21) on QQ音乐. On the 2,000-entry benchmark catalog, over every one-,
+two- and three-letter query from `a` to `z`:
 
 | Query length | Unresolved | Share | Search p50 / p95 |
 | --- | --- | --- | --- |
-| 1 letter | 18 of 26 | 69.2 % | 0.94 / 1.14 ms |
-| 2 letters | 161 of 676 | 23.8 % | 0.72 / 0.85 ms |
-| 3 letters | 75 of 17,576 | 0.4 % | 0.68 / 0.81 ms |
+| 1 letter | 0 of 26 | 0.0 % | 0.84 / 0.99 ms |
+| 2 letters | 0 of 676 | 0.0 % | 0.72 / 0.88 ms |
+| 3 letters | 0 of 17,576 | 0.0 % | 1.33 / 1.62 ms |
 
-All of them come from the common-reading question: hits of the same level and name length (the benchmark
-names are two to six Han characters), one of which reads its initial through a character with several
-readings and no word entry.
+Before the common-reading rule, 18, 161 and 75 of these ended unresolved, all on that question. The remaining
+open questions about the forms are still reachable through other text, for example `cb` on CAT-A.
 
 ## 4. Session
 
@@ -183,8 +183,9 @@ view scrolls so the highlighted row, and the section header right above it, stay
 
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
-monitor it is on, in every mode; the remember-position mode uses the last drop. Before any drop, that mode
-stops at an open question.
+monitor it is on, in every mode; the remember-position mode uses the last drop. Before any drop, as the code
+owner answered on 2026-12-03, that mode centres the window in the primary monitor's work area (the WIN-07
+fallback position, computed by the same function) and that position becomes the remembered one.
 
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
 never to a row number: the menu shown is remembered with its entry, a choice counts only when it was offered
@@ -203,9 +204,9 @@ view applies the display limits first and stops only when the two answers about 
 off would list different entries.
 
 **Start directories.** A shortcut is handed to the shell as the shortcut file, so its own arguments and start
-directory apply (REQ-73). A user-added `.exe` starts in its own folder (O-11). Any other user-added file or
-folder gets no start directory from the launcher; the system decides. A user-added `.com`, `.bat` or `.cmd`
-stops at an open question where its launch request is built.
+directory apply (REQ-73). A user-added executable starts in its own folder (O-11); as the code owner answered
+on 2026-12-03, `.com`, `.bat` and `.cmd` count as executables, like `.exe` (extension compared without case).
+Any other user-added file or folder gets no start directory from the launcher; the system decides.
 
 **Entry points for user items, aliases and history (implementer-chosen means).** The spec states what the user
 can do (REQ-30 to REQ-34, REQ-58) but not where; drag and drop is not used, because the window hides when the
@@ -234,8 +235,9 @@ recent area records the open but teaches no query. A launch that fails emits a n
 holding any borrow of the session or the app state across a call that can re-enter the window procedure:
 `ShowWindow`, `SetForegroundWindow`, `SetFocus`, `UpdateWindow`, `SetWindowPos`, `DestroyWindow`,
 `TrackPopupMenu`, `SendMessage` and anything else that sends messages synchronously. It copies what it needs out
-of the state, releases the borrow, then calls. Holding a borrow across such a call panics; the first spike run
-hit exactly this.
+of the state, releases the borrow, then calls. The app state is reached only through `try_borrow_mut`; an
+event that arrives while it is borrowed is logged and dropped (a window message gets default processing)
+instead of panicking.
 
 ## 5. Windows side
 
@@ -244,11 +246,11 @@ hit exactly this.
 | Thread | Owns | Talks by |
 | --- | --- | --- |
 | UI (STA) | window, input box, hotkey, render target, `Session` | window messages; search runs here |
-| Indexer (STA, message-only window) | `CatalogBuilder`, directory watches, package listeners, retry backoff | posts a new snapshot to the UI thread |
+| Indexer (STA) | `CatalogBuilder`, directory change watches, retry times | waits on the watches and a wake event; posts a new snapshot to the UI thread |
 | Scan workers (STA, short-lived) | one source scan | return the outcome over a channel; abandoned on a deadline |
-| Launch (STA) | nothing lasting | posts the launch outcome |
+| Launch (STA, one per launch) | nothing lasting | posts the launch outcome |
 | Icon (STA) | icon pixel cache | posts pixels to the UI thread |
-| Writer | nothing lasting | writes a temp file, then an atomic replace |
+| Writer | nothing lasting | writes a temp file, then renames it over the old one |
 
 Stops inside the search are contained by the session (section 3). For everything else, the window procedure
 and every thread entry catch a panic, log it, and keep the process alive; a stop at any other open question
@@ -262,19 +264,26 @@ process key, so they reach the input method, not the launcher (REQ-54).
 
 **Summon.** On the hotkey message: remember the foreground window, read the pointer and its monitor, place,
 show, take the foreground, focus the input, paint synchronously. Toggle and Esc on empty input give the
-foreground back to the remembered window and hide (REQ-02, REQ-04). Deactivation hides (REQ-03).
+foreground back to the remembered window and hide (REQ-02, REQ-04). Deactivation hides (REQ-03), except while
+the launcher's own menu, dialog or prompt is open. When the hotkey cannot be registered (it is taken by another
+program), a small notice window says so for 8 seconds without taking the focus, and the program keeps running.
 
 **Launch.** On Enter the window hides first, after allowing any process to take the foreground, and the launch
 thread then calls the shell. Shortcuts are handed to the shell as the shortcut file, so its own arguments and
 start directory apply (REQ-73); an executable path gets its own folder as start directory. Packaged apps start
 through the application activation manager. "Open location" opens the parent folder with the target
 selected. Spike 1 compared this order with keeping the window cloaked until the shell call returns; both bring
-the launched window to the front every time, and hide-first is kept (section 8).
+the launched window to the front every time, and hide-first is kept (section 8). A missing file, or a shortcut
+whose target is missing, is reported before the shell is called; the shell runs without its own error UI, and
+its failure becomes the launcher's notice (REQ-74); a declined elevation prompt is a cancel (REQ-75).
 
 **Drawing.** Direct2D with a software render target and DirectWrite, colour fonts on. Layout and hit testing
 come from one core function, so what is drawn and what is clickable agree. Single column. Width 640 DIP or
 the work-area width when smaller (WIN-06); height follows content up to the rows that fit. The render target
-is kept while hidden: releasing it gave back no measurable private memory (section 8).
+is kept while hidden: releasing it gave back no measurable private memory (section 8). Font "Microsoft YaHei
+UI"; highlighted characters in bold and the mark colour. Colours follow the system: high contrast colours when
+high contrast is on, otherwise the app light or dark mode. Icons come from an icon thread through the shell
+item image factory; a row shows a placeholder until its icon arrives, and a missing icon stays a placeholder.
 
 **Sources.** Start-menu folders of the current user and all users, recursively; the user and public desktop,
 top level only. Shortcut target, arguments and start directory through the shell link object; display name
@@ -283,20 +292,23 @@ are dropped, app-protocol links are kept when the scheme has a registered handle
 the shell applications folder, an item counting as packaged when its `System.AppUserModel.PackageFamilyName`
 property is present (resolved by name at run time, since the `windows` crate has no constant for it).
 
-**Refresh (REQ-26, PERF-05).** No periodic timer while hidden. Directory change notifications per shortcut
-folder; for packaged apps, both the package catalog events and a shell change notification on the
-applications folder are registered (both register without error; neither has been seen to fire on a real
-change on this machine). Any signal starts a 750 ms quiet period, then a rescan of that source only. On every
-summon, a source last scanned longer ago than the declared bound is rescanned; for packaged apps that rescan
-is what carries the bound until a signal is proven. A failed source retries at 5, 10 and 20 seconds and then
-every 60 seconds, only while it is failed. No catalog cache on disk: the first snapshot is published as soon as
-the first source finishes, and the empty view says entries are still loading until every source has been
-scanned once (REQ-28).
+**Refresh (REQ-26, PERF-05).** No periodic timer while hidden. A directory change notification per shortcut
+folder (recursive for the Start menu folders, top level for the desktops). Packaged apps have no proven
+signal, so they count as unwatched; a change notification on the per-user packages folder
+(`%LOCALAPPDATA%\Packages`, a folder appears there when a packaged app is registered) is only a hint that
+rescans sooner. Any signal starts a 750 ms quiet period, then a rescan of that source only. An unwatched source
+whose last scan is older than the declared bound is rescanned on every summon and, while the window is shown,
+whenever it reaches the bound; that is what carries the bound for packaged apps. A watch whose folder goes away
+is dropped and its source rescanned, and watched again once it reads. A scan runs on a worker thread and is
+given up after 5 seconds (REQ-27). A failed source retries at 5, 10 and 20 seconds and then every 60 seconds,
+only while it is failed. No catalog cache on disk: a snapshot is published as each source finishes, and the
+empty view says entries are still loading until every source has been scanned once (REQ-28). On each summon
+the indexer also checks that user items still exist; a missing one is shown as broken.
 
-**Elevation.** "Run as administrator" is offered for an entry whose launch target is an `.exe` file: a
-shortcut to one, or a user-added one. Not for packaged apps, protocol entries, documents or folders. Other
-script and command extensions stop at an open question in the menu builder, which the packaged-app menu
-(O-09) never reaches.
+**Elevation.** "Run as administrator" is offered for an entry whose launch target is an executable file: a
+shortcut to one, or a user-added one. Executable means `.exe`, `.com`, `.bat` or `.cmd`, extension compared
+without case (the code owner's answer of 2026-12-03 for the last three). Not for packaged apps, protocol
+entries, documents or folders.
 
 **Do-not-disturb (WIN-10).** The module asks a `SummonGate` before summoning; it allows by default, and
 04-preferences supplies the setting.
@@ -315,19 +327,26 @@ script and command extensions stop at an open question in the menu builder, whic
   text proves it is that stop, checks that stops while building the view end in the unresolved state, that
   other stops leave the session unchanged, and that the same states without the trigger do not stop.
   `tests/forms.rs` holds the forms table; `tests/session_rules.rs` the rules of section 4.
-- **Headless Windows.** Real folder scans over temporary trees, shortcut files created at test time, launches of
-  a probe example, storage.
-- **Desktop.** Real window with injected input. Always a temporary data folder, injected source folders, an
-  unusual hotkey, and the foreground window and pointer put back. The probe that stands in for a text editor
+- **Headless Windows** (`crates/ft-launcher-win/tests/headless.rs`). Real folder scans over temporary trees with
+  shortcut and internet-shortcut files created at test time (SRC-01 to SRC-14), the packaged Calculator's name
+  and icon (SRC-13), a missing icon, an unreadable folder, shortcut arguments and start directory, launch
+  failures, setting aside an unparsable stored file, and the indexer: a new and a removed shortcut seen within
+  the bound (U-01, U-02), a folder that cannot be read (U-04), and a failed rescan keeping the old items.
+- **Desktop** (`tests/desktop.rs`, feature `desktop-tests`, run one at a time). The real binary with injected
+  input. Always a temporary data folder, injected source folders (`--start-menu-user` and the like, packaged
+  apps off unless the test needs them), the hotkey Ctrl+Alt+Shift+F9, and the foreground window and pointer put
+  back. The launcher under test writes its visible state (window rectangle, text, rows, highlight, menu,
+  notice) to a file the test names, and the test waits on that file; `src/bin/ft-probe.rs` stands in for the
+  text editor and for launched programs, recording its start directory and arguments. The probe that stands in for a text editor
   has no input method attached; the launcher under test takes a test-only switch that detaches the input method
   from its input box for the tests that type letters, and S-11 runs without it. The input method active on the
   development machine turns injected letters into composition otherwise. The switch exists only under a cargo
   feature that the release binary does not enable, and the phase 4 measurements are taken on a build without
   it. Typing tests assert the final query; intermediate keys may show the unresolved state.
 - **Needs a person.** The consent prompt (O-06, O-07), unplugging a monitor (D-07), changing scale (D-09),
-  moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). Each is scripted
-  up to the human step and asserts afterwards; its decision logic is covered by core tests. D-11 needs two
-  monitors with different scale; this machine has one, so it is reported as not run.
+  moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). They are not
+  automated; the phase report gives the steps for each, and their decision logic is covered by core tests.
+  D-02 to D-05 and D-11 need more than one monitor; this machine has one, so they are reported as not run.
 
 ## 7. Declared values
 
@@ -347,13 +366,25 @@ Declared before any measurement. A change needs a measurement that forces it.
 | Pinned and recent display limits | 10 and 10 |
 | Layout | single column, so K-07 to K-10 do not apply |
 | P-10 | A08 reappears in the recent area after it is unpinned |
+| Window menu | right-click outside the input box and the rows, or Ctrl+M |
+| Item menu | right-click on a row, or the Apps key or Shift+F10 on the highlighted row |
+| Empty result text | 没有匹配的条目 |
+| Empty input text, nothing pinned or recent | 输入名称、拼音或首字母来搜索 |
+| Still loading (REQ-28) | （部分条目仍在加载） |
+| Unresolved state | 这个输入的结果取决于规格中尚未确定的规则，暂不显示结果 |
+| Alias row second line | 别名：followed by the alias |
+| Broken user item mark (REQ-32) | （已失效） |
+| Alias prompt title | 添加别名 |
+| Notice display time | 8 seconds |
 
 ## 8. Spike results
 
+The spikes were throw-away programs; what they proved became the desktop tests and their helpers
+(`tests/desktop/kit.rs`, `src/bin/ft-probe.rs`), and the spike files are deleted.
+
 Machine: Intel Core i7-12700K (20 logical processors), 31.8 GB, NVIDIA GeForce RTX 5070 Ti and Intel UHD 770,
 Windows 11 Pro 10.0.26200, one monitor 2560 x 1440 at 150 % (work area 2560 x 1368), en-US display language,
-Chinese (Simplified) input method active. Release builds. The spikes are
-`crates/ft-launcher-win/examples/spike.rs` (driver) and `spike_gui.rs` (probe and launcher windows); hotkey
+Chinese (Simplified) input method active. Release builds; hotkey
 Ctrl+Alt+Shift+F9.
 
 **Spike 1: summon, focus, launch hand-off.** 20 runs per launch order. A probe window stands in for the text
