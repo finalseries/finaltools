@@ -51,3 +51,7 @@ Question: Under REQ-24 and REQ-73, when two shortcuts have the same display name
 ## GAP-08
 Status: open
 Question: Under REQ-71, does an entry whose target is a .com, .bat or .cmd file count as an executable entry that offers run as administrator?
+
+## GAP-09
+Status: open
+Question: Under REQ-10 option ④ and WIN-07, where does the window appear when no position has been remembered yet because the user has never dragged it?
