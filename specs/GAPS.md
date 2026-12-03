@@ -19,3 +19,35 @@ from the first entry heading on that is not an entry, so `main` never holds an o
 as this belongs above the first entry and names no gap id.
 
 Entries start below.
+
+## GAP-01
+Status: open
+Question: Under REQ-47, which reading of a multi-reading Han character is the common reading inside a word that no vector in section 4 fixes?
+
+## GAP-02
+Status: open
+Question: Under REQ-44 and REQ-45, which ASCII spelling in Q, if any, stands for ü in a reading?
+
+## GAP-03
+Status: open
+Question: Under REQ-43, does a change from a lower-case to an upper-case letter, or between a letter and a digit, inside one run of letters start a new English word?
+
+## GAP-04
+Status: open
+Question: Under REQ-43 to REQ-46, may a match through word initials or readings start at an English word or Han character other than the first one in N?
+
+## GAP-05
+Status: open
+Question: Under REQ-29 and REQ-61, are pinned and recent entries that come from REQ-20 sources shown in the pinned and recent areas while "search local apps" is off?
+
+## GAP-06
+Status: open
+Question: Under REQ-55, which tier applies when Q equals the whole of N only after removing the spaces inside N, or only through readings?
+
+## GAP-07
+Status: open
+Question: Under REQ-24 and REQ-73, when two shortcuts have the same display name and the same target but different arguments or start directories, whose arguments and start directory does the single entry use?
+
+## GAP-08
+Status: open
+Question: Under REQ-71, does an entry whose target is a .com, .bat or .cmd file count as an executable entry that offers run as administrator?
