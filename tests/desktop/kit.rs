@@ -1,18 +1,30 @@
 //! Desktop test helpers. Every launcher runs on a temporary data folder with injected source folders and the
 //! hotkey Ctrl+Alt+Shift+F9; the foreground window and the pointer are put back when a test ends.
+//!
+//! Input is injected system-wide, so before every key it checks that the foreground window belongs to a process
+//! this test drives (its launchers, the editor probe, or a probe copy in a test folder), and before every click
+//! or drag that the window under the point does. When a check fails the test fails and nothing more is
+//! injected. Every process a test starts is killed by a guard on every way out. File manager windows are
+//! closed only when they were opened by the test and show one of its own folders, matched by full path.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::persist::{encode_settings, encode_user_data, SETTINGS_FILE, USER_DATA_FILE};
 use ft_launcher_core::settings::{Hotkey, Settings};
 use ft_launcher_core::user::UserData;
-use ft_launcher_win::windows::core::{w, Interface, HSTRING, PCWSTR};
-use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use ft_launcher_win::windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
-use ft_launcher_win::windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use ft_launcher_win::windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use ft_launcher_win::windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use ft_launcher_win::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -34,7 +46,9 @@ pub fn serial() -> MutexGuard<'static, ()> {
         }
     });
     com();
-    ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner())
+    let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    REFUSED.store(false, Ordering::SeqCst);
+    guard
 }
 
 pub struct Temp(pub PathBuf);
@@ -64,10 +78,58 @@ impl Drop for Temp {
     }
 }
 
+/// COM for the current thread, left when the thread ends: one initialisation, one matching uninitialisation.
+struct ComThread(bool);
+
+impl Drop for ComThread {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful initialisation of this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+thread_local! {
+    // SAFETY: initialising COM once on this thread; balanced when the thread ends.
+    static COM: ComThread = ComThread(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+}
+
 pub fn com() {
-    // SAFETY: initialising COM on the test thread; repeated calls are harmless.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    COM.with(|_| {});
+}
+
+/// A process started by a test, killed when this goes out of scope unless it has ended.
+pub struct ChildGuard(pub Child);
+
+impl ChildGuard {
+    pub fn spawn(cmd: &mut Command) -> ChildGuard {
+        let g = ChildGuard(cmd.spawn().unwrap());
+        allow_process(g.0.id());
+        g
+    }
+
+    /// Waits up to `within` for the process to end; its exit code, or `None` while it runs.
+    pub fn wait_for(&mut self, within: Duration) -> Option<i32> {
+        let end = Instant::now() + within;
+        loop {
+            if let Ok(Some(status)) = self.0.try_wait() {
+                return status.code();
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 }
 
@@ -91,6 +153,92 @@ pub fn probe_copy(path: &Path) {
     std::fs::copy(env!("CARGO_BIN_EXE_ft-probe"), path).unwrap();
 }
 
+// ------------------------------------------------------------------------------------------ input guard
+
+static ALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Set when a check failed: no more input is injected in this test.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+/// The editor probe of the current desk, which a test may click to the front.
+static DESK_EDITOR: AtomicIsize = AtomicIsize::new(0);
+
+/// A process this test drives.
+pub fn allow_process(pid: u32) {
+    ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).push(pid);
+}
+
+fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: plain query.
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    pid
+}
+
+fn image_of(pid: u32) -> Option<PathBuf> {
+    // SAFETY: a limited query handle, closed below; the buffer outlives the call.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+}
+
+/// Whether a window belongs to a process this test drives: one it registered, or a probe copy in one of the
+/// test folders (an app the launcher opened).
+pub fn driven(h: HWND) -> bool {
+    if h.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain query.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    let root = if root.is_invalid() { h } else { root };
+    let pid = pid_of(root);
+    if ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).contains(&pid) {
+        return true;
+    }
+    let temp = std::env::temp_dir().to_string_lossy().to_lowercase();
+    image_of(pid).is_some_and(|p| {
+        let p = p.to_string_lossy().to_lowercase();
+        p.starts_with(&temp) && p.contains("ft-desktop-")
+    })
+}
+
+fn refuse(what: &str, h: HWND) -> ! {
+    REFUSED.store(true, Ordering::SeqCst);
+    panic!(
+        "{what}: the window is {:?} ({}), not one this test drives; no input was injected, and none will be",
+        title_of(h),
+        class_of(h)
+    );
+}
+
+/// Before a key: the foreground window is one this test drives.
+fn check_keys() {
+    assert!(!REFUSED.load(Ordering::SeqCst), "an earlier check refused input; nothing more is injected");
+    let fg = foreground();
+    if !driven(fg) {
+        refuse("before a key", fg);
+    }
+}
+
+fn window_at(x: i32, y: i32) -> HWND {
+    // SAFETY: plain query.
+    unsafe { WindowFromPoint(POINT { x, y }) }
+}
+
+/// Before a click or drag: the window under the point is one this test drives.
+fn check_point(x: i32, y: i32) {
+    assert!(!REFUSED.load(Ordering::SeqCst), "an earlier check refused input; nothing more is injected");
+    let h = window_at(x, y);
+    if !driven(h) {
+        refuse("before a click", h);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ input
 
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -100,30 +248,83 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-fn send(inputs: &[INPUT]) {
+fn unicode_input(u: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: u,
+                dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_raw(inputs: &[INPUT]) {
     // SAFETY: injecting input structures built here.
     unsafe {
         SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }
 
+/// Keys, after checking the foreground window.
+fn send_keys(inputs: &[INPUT]) {
+    check_keys();
+    send_raw(inputs);
+}
+
+const MODIFIERS: [VIRTUAL_KEY; 3] = [VK_CONTROL, VK_MENU, VK_SHIFT];
+
+/// Ctrl+Alt+Shift with `vk`, paced like a person presses it; returns right after the last key is released.
+fn chord_keys(vk: VIRTUAL_KEY) {
+    let mut down: Vec<INPUT> = MODIFIERS.iter().map(|m| key_input(*m, false)).collect();
+    down.push(key_input(vk, false));
+    send_keys(&down);
+    std::thread::sleep(Duration::from_millis(30));
+    send_keys(&[key_input(vk, true)]);
+    std::thread::sleep(Duration::from_millis(10));
+    let up: Vec<INPUT> = MODIFIERS.iter().map(|m| key_input(*m, true)).collect();
+    send_keys(&up);
+}
+
 /// The test hotkey, paced like a person presses it.
 pub fn hotkey() {
-    send(&[key_input(VK_CONTROL, false), key_input(VK_MENU, false), key_input(VK_SHIFT, false), key_input(VK_F9, false)]);
+    chord_keys(VK_F9);
     std::thread::sleep(Duration::from_millis(30));
-    send(&[key_input(VK_F9, true)]);
-    std::thread::sleep(Duration::from_millis(10));
-    send(&[key_input(VK_SHIFT, true), key_input(VK_MENU, true), key_input(VK_CONTROL, true)]);
+}
+
+/// Another Ctrl+Alt+Shift chord (a changed hotkey).
+pub fn hotkey_with(vk: VIRTUAL_KEY) {
+    chord_keys(vk);
     std::thread::sleep(Duration::from_millis(30));
+}
+
+/// The test hotkey with text `gap` after the chord's release, the characters themselves sent back to back.
+pub fn hotkey_then_text(gap: Duration, s: &str) {
+    chord_keys(VK_F9);
+    if !gap.is_zero() {
+        std::thread::sleep(gap);
+    }
+    for u in s.encode_utf16() {
+        send_keys(&[unicode_input(u, false), unicode_input(u, true)]);
+    }
 }
 
 pub fn press(vk: VIRTUAL_KEY) {
-    send(&[key_input(vk, false), key_input(vk, true)]);
+    tap(vk);
     std::thread::sleep(Duration::from_millis(30));
 }
 
+/// One key, returning as soon as it is injected.
+pub fn tap(vk: VIRTUAL_KEY) {
+    send_keys(&[key_input(vk, false), key_input(vk, true)]);
+}
+
 pub fn chord(modifier: VIRTUAL_KEY, vk: VIRTUAL_KEY) {
-    send(&[key_input(modifier, false), key_input(vk, false), key_input(vk, true), key_input(modifier, true)]);
+    send_keys(&[key_input(modifier, false), key_input(vk, false), key_input(vk, true), key_input(modifier, true)]);
     std::thread::sleep(Duration::from_millis(30));
 }
 
@@ -131,29 +332,23 @@ pub fn chord(modifier: VIRTUAL_KEY, vk: VIRTUAL_KEY) {
 pub fn type_keys(s: &str) {
     for c in s.chars() {
         let vk = VIRTUAL_KEY(c.to_ascii_uppercase() as u16);
-        send(&[key_input(vk, false), key_input(vk, true)]);
+        send_keys(&[key_input(vk, false), key_input(vk, true)]);
         std::thread::sleep(Duration::from_millis(15));
     }
 }
 
-/// Text as Unicode characters.
+/// Text as Unicode characters, paced.
 pub fn type_text(s: &str) {
     for u in s.encode_utf16() {
-        let mk = |up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: u,
-                    dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send(&[mk(false), mk(true)]);
+        send_keys(&[unicode_input(u, false), unicode_input(u, true)]);
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Text as Unicode characters, all in one burst with nothing between them.
+pub fn type_burst(s: &str) {
+    let inputs: Vec<INPUT> = s.encode_utf16().flat_map(|u| [unicode_input(u, false), unicode_input(u, true)]).collect();
+    send_keys(&inputs);
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -161,15 +356,17 @@ fn mouse(flags: MOUSE_EVENT_FLAGS) -> INPUT {
 }
 
 pub fn click_at(x: i32, y: i32, right: bool) {
-    // SAFETY: moving the pointer and injecting a click.
+    check_point(x, y);
+    // SAFETY: moving the pointer.
     unsafe {
         let _ = SetCursorPos(x, y);
     }
     std::thread::sleep(Duration::from_millis(30));
+    check_point(x, y);
     if right {
-        send(&[mouse(MOUSEEVENTF_RIGHTDOWN), mouse(MOUSEEVENTF_RIGHTUP)]);
+        send_raw(&[mouse(MOUSEEVENTF_RIGHTDOWN), mouse(MOUSEEVENTF_RIGHTUP)]);
     } else {
-        send(&[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)]);
+        send_raw(&[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)]);
     }
     std::thread::sleep(Duration::from_millis(50));
 }
@@ -185,18 +382,20 @@ pub fn click_client(hwnd: HWND, x: i32, y: i32, right: bool) {
 
 /// Presses at a screen point, moves by (dx, dy) in steps, and releases.
 pub fn drag(x: i32, y: i32, dx: i32, dy: i32) {
+    check_point(x, y);
     // SAFETY: moving the pointer and injecting button events.
     unsafe {
         let _ = SetCursorPos(x, y);
         std::thread::sleep(Duration::from_millis(50));
-        send(&[mouse(MOUSEEVENTF_LEFTDOWN)]);
+        check_point(x, y);
+        send_raw(&[mouse(MOUSEEVENTF_LEFTDOWN)]);
         for i in 1..=10 {
             std::thread::sleep(Duration::from_millis(20));
             let _ = SetCursorPos(x + dx * i / 10, y + dy * i / 10);
-            send(&[mouse(MOUSEEVENTF_MOVE)]);
+            send_raw(&[mouse(MOUSEEVENTF_MOVE)]);
         }
         std::thread::sleep(Duration::from_millis(50));
-        send(&[mouse(MOUSEEVENTF_LEFTUP)]);
+        send_raw(&[mouse(MOUSEEVENTF_LEFTUP)]);
     }
     std::thread::sleep(Duration::from_millis(100));
 }
@@ -246,6 +445,11 @@ pub fn close(h: HWND) {
     }
 }
 
+pub fn is_shown(h: HWND) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsWindowVisible(h).as_bool() }
+}
+
 pub fn rect_of(h: HWND) -> RECT {
     let mut rc = RECT::default();
     // SAFETY: plain query.
@@ -289,37 +493,89 @@ pub fn windows_of(class: &str, part: &str) -> Vec<HWND> {
     f.out
 }
 
-/// The items selected in the file manager window `hwnd`, as file system paths, read through the shell's
-/// own window list and that window's folder view. `None` when the window is not in the shell's list.
-pub fn selected_in_folder_window(hwnd: HWND) -> Option<Vec<PathBuf>> {
+/// Top-level windows of a class that belong to a process.
+pub fn windows_of_process(class: &str, pid: u32) -> Vec<HWND> {
+    windows_of(class, "").into_iter().filter(|h| pid_of(*h) == pid).collect()
+}
+
+// ---------------------------------------------------------------------------------------- file manager
+
+/// A file manager window as the shell lists it: its folder and what is selected in it.
+#[derive(Debug)]
+pub struct FolderWindow {
+    pub hwnd: HWND,
+    pub folder: Option<PathBuf>,
+    pub selected: Vec<PathBuf>,
+}
+
+/// The file manager windows open now, read through the shell's window list and each window's folder view.
+pub fn folder_windows() -> Vec<FolderWindow> {
     use ft_launcher_win::windows::Win32::System::Com::{IServiceProvider, CLSCTX_ALL};
     use ft_launcher_win::windows::Win32::System::Variant::VARIANT;
-    use ft_launcher_win::windows::Win32::UI::Shell::{IFolderView, IFolderView2, IShellWindows, IWebBrowserApp, ShellWindows, SIGDN_FILESYSPATH};
+    use ft_launcher_win::windows::Win32::UI::Shell::{
+        IFolderView, IFolderView2, IPersistFolder2, IShellItem, IShellWindows, IWebBrowserApp, SHCreateItemFromIDList, ShellWindows,
+        SIGDN_FILESYSPATH,
+    };
     com();
-    // SAFETY: COM calls on this thread's apartment; every out value is owned by the wrappers.
+    let path_of = |item: &IShellItem| -> Option<PathBuf> {
+        // SAFETY: a COM call; the string is freed right after it is read.
+        unsafe {
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = name.to_string().ok();
+            CoTaskMemFree(Some(name.0 as *const _));
+            s.map(PathBuf::from)
+        }
+    };
+    let mut out = Vec::new();
+    // SAFETY: COM calls on this thread's apartment; every out value is owned by the wrappers or freed here.
     unsafe {
-        let list: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
-        for i in 0..list.Count().ok()? {
+        let Ok(list) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) else { return out };
+        for i in 0..list.Count().unwrap_or(0) {
             let Ok(item) = list.Item(&VARIANT::from(i)) else { continue };
             let Ok(browser) = item.cast::<IWebBrowserApp>() else { continue };
-            if browser.HWND().ok().map(|h| h.0) != Some(hwnd.0 as isize) {
-                continue;
-            }
+            let Ok(h) = browser.HWND() else { continue };
+            let hwnd = HWND(h.0 as *mut _);
             // The folder view is offered as a service under its own interface id.
-            let provider: IServiceProvider = browser.cast().ok()?;
-            let view: IFolderView2 = provider.QueryService::<IFolderView2>(&IFolderView::IID).ok()?;
-            let Ok(selection) = view.GetSelection(false) else { return Some(Vec::new()) };
-            let mut out = Vec::new();
-            for j in 0..selection.GetCount().ok()? {
-                let shell_item = selection.GetItemAt(j).ok()?;
-                let name = shell_item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-                out.push(PathBuf::from(name.to_string().ok()?));
-                ft_launcher_win::windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
+            let view = browser.cast::<IServiceProvider>().ok().and_then(|p| p.QueryService::<IFolderView2>(&IFolderView::IID).ok());
+            let Some(view) = view else {
+                out.push(FolderWindow { hwnd, folder: None, selected: Vec::new() });
+                continue;
+            };
+            let folder = view.GetFolder::<IPersistFolder2>().ok().and_then(|f| f.GetCurFolder().ok()).and_then(|pidl| {
+                let item = SHCreateItemFromIDList::<IShellItem>(pidl).ok();
+                CoTaskMemFree(Some(pidl as *const _));
+                item.and_then(|i| path_of(&i))
+            });
+            let mut selected = Vec::new();
+            if let Ok(sel) = view.GetSelection(false) {
+                for j in 0..sel.GetCount().unwrap_or(0) {
+                    if let Some(p) = sel.GetItemAt(j).ok().and_then(|i| path_of(&i)) {
+                        selected.push(p);
+                    }
+                }
             }
-            return Some(out);
+            out.push(FolderWindow { hwnd, folder, selected });
         }
     }
-    None
+    out
+}
+
+/// Whether two paths name the same file or folder, whatever their spelling.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let c = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
+    c(a) == c(b)
+}
+
+/// The file manager windows that were not open in `before` and show `folder`.
+pub fn new_folder_windows(before: &[HWND], folder: &Path) -> Vec<FolderWindow> {
+    folder_windows().into_iter().filter(|w| !before.contains(&w.hwnd) && w.folder.as_deref().is_some_and(|f| same_path(f, folder))).collect()
+}
+
+/// Closes only the file manager windows this test opened on its own folder.
+pub fn close_new_folder_windows(before: &[HWND], folder: &Path) {
+    for w in new_folder_windows(before, folder) {
+        close(w.hwnd);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ desk
@@ -329,7 +585,7 @@ pub fn selected_in_folder_window(hwnd: HWND) -> Option<Vec<PathBuf>> {
 pub struct Desk {
     saved_window: HWND,
     saved_pointer: POINT,
-    editor_child: Child,
+    _editor_child: ChildGuard,
     pub editor: HWND,
 }
 
@@ -342,7 +598,8 @@ impl Desk {
         }
         let saved_window = foreground();
         let title = format!("ft-probe editor {}", std::process::id());
-        let editor_child = Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["editor", &title, "120", "120"]).spawn().unwrap();
+        // Guarded from the start: a failed wait below still ends the editor.
+        let editor_child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["editor", &title, "120", "120"]));
         let mut editor = HWND::default();
         assert!(
             wait_until(WAIT, || {
@@ -351,7 +608,8 @@ impl Desk {
             }),
             "the editor probe window"
         );
-        let desk = Desk { saved_window, saved_pointer, editor_child, editor };
+        DESK_EDITOR.store(editor.0 as isize, Ordering::SeqCst);
+        let desk = Desk { saved_window, saved_pointer, _editor_child: editor_child, editor };
         desk.focus_editor();
         desk
     }
@@ -367,27 +625,48 @@ impl Desk {
     }
 }
 
+/// Brings the current desk's editor to the front when the foreground is not a window the test drives.
+pub fn front_editor_if_needed() {
+    if driven(foreground()) {
+        return;
+    }
+    let editor = HWND(DESK_EDITOR.load(Ordering::SeqCst) as *mut _);
+    if !editor.is_invalid() {
+        click_client(editor, 200, 100, false);
+        wait_until(WAIT, || foreground() == editor);
+    }
+}
+
 impl Drop for Desk {
     fn drop(&mut self) {
-        self.focus_editor_quietly();
+        // Only when the editor is really under the point: a drop must never click the operator's windows.
+        let mut p = POINT { x: 200, y: 100 };
+        // SAFETY: plain conversion.
+        unsafe {
+            let _ = ClientToScreen(self.editor, &mut p);
+        }
+        if !REFUSED.load(Ordering::SeqCst) && driven(window_at(p.x, p.y)) {
+            // SAFETY: moving the pointer and clicking the editor.
+            unsafe {
+                let _ = SetCursorPos(p.x, p.y);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            if driven(window_at(p.x, p.y)) {
+                send_raw(&[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)]);
+                wait_until(Duration::from_secs(2), || foreground() == self.editor);
+            }
+        }
         // SAFETY: asking the editor (now in front) to hand the foreground back, then putting the pointer back.
         unsafe {
             let _ = SendMessageW(self.editor, WM_APP + 1, Some(WPARAM(self.saved_window.0 as usize)), Some(LPARAM(0)));
         }
         wait_until(Duration::from_secs(2), || foreground() == self.saved_window);
+        DESK_EDITOR.store(0, Ordering::SeqCst);
         close(self.editor);
-        let _ = self.editor_child.wait();
         // SAFETY: putting the pointer back.
         unsafe {
             let _ = SetCursorPos(self.saved_pointer.x, self.saved_pointer.y);
         }
-    }
-}
-
-impl Desk {
-    fn focus_editor_quietly(&self) {
-        click_client(self.editor, 200, 100, false);
-        wait_until(Duration::from_secs(2), || foreground() == self.editor);
     }
 }
 
@@ -420,13 +699,19 @@ impl Setup {
         std::fs::write(self.data.join(USER_DATA_FILE), encode_user_data(u)).unwrap();
     }
 
-    pub fn start(&self) -> Launcher {
+    pub fn write_settings(&self) {
         std::fs::write(self.data.join(SETTINGS_FILE), encode_settings(&self.settings)).unwrap();
-        let state = self.data.join("test-state.txt");
-        let _ = std::fs::remove_file(&state);
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.data.join("test-state.txt")
+    }
+
+    /// The launcher command for this setup.
+    pub fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_finaltools"));
         cmd.arg("--data-dir").arg(&self.data);
-        cmd.arg("--state-file").arg(&state);
+        cmd.arg("--state-file").arg(self.state_file());
         cmd.arg("--start-menu-user").arg(&self.start_menu);
         cmd.args(["--start-menu-common", "none"]);
         cmd.arg("--desktop-user").arg(&self.desktop);
@@ -438,7 +723,15 @@ impl Setup {
             cmd.arg("--no-ime");
         }
         cmd.env("FT_PROBE_RECORD", &self.record);
-        let child = cmd.spawn().unwrap();
+        cmd
+    }
+
+    /// Starts a launcher and waits until its window exists, without waiting for its sources.
+    pub fn launch(&self) -> Launcher {
+        self.write_settings();
+        let _ = std::fs::remove_file(self.state_file());
+        let child = ChildGuard::spawn(&mut self.command());
+        let mut l = Launcher { child: Some(child), state: self.state_file(), hwnd: HWND::default(), log: self.data.join("launcher.log") };
         let title = ft_launcher_win::instance::window_title(&self.data);
         let mut hwnd = HWND::default();
         assert!(
@@ -448,7 +741,12 @@ impl Setup {
             }),
             "the launcher window"
         );
-        let l = Launcher { child: Some(child), state, hwnd, log: self.data.join("launcher.log") };
+        l.hwnd = hwnd;
+        l
+    }
+
+    pub fn start(&self) -> Launcher {
+        let l = self.launch();
         l.wait("the catalog scanned", |s| s.all_scanned);
         l
     }
@@ -462,9 +760,10 @@ pub struct Row {
     pub broken: bool,
 }
 
+/// What the launcher reports about its view. Whether the window is shown is read from the real window, never
+/// from here.
 #[derive(Clone, Debug, Default)]
 pub struct State {
-    pub visible: bool,
     pub text: String,
     pub rect: (i32, i32, i32, i32),
     pub selected: Option<usize>,
@@ -486,12 +785,12 @@ impl State {
     }
 }
 
-fn parse(text: &str) -> State {
+fn parse(text: &str) -> Option<State> {
     let mut s = State::default();
+    let mut complete = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f[0] {
-            "visible" => s.visible = f.get(1) == Some(&"1"),
             "text" => s.text = f.get(1).unwrap_or(&"").to_string(),
             "rect" => {
                 let n: Vec<i32> = f[1..].iter().map(|x| x.parse().unwrap()).collect();
@@ -511,41 +810,78 @@ fn parse(text: &str) -> State {
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
+                // The last line the launcher writes.
+                complete = true;
             }
             _ => {}
         }
     }
-    s
+    complete.then_some(s)
 }
 
 pub struct Launcher {
-    child: Option<Child>,
+    child: Option<ChildGuard>,
     state: PathBuf,
     log: PathBuf,
     pub hwnd: HWND,
 }
 
 impl Launcher {
-    pub fn state(&self) -> State {
-        std::fs::read_to_string(&self.state).map(|t| parse(&t)).unwrap_or_default()
+    /// The reported view; `None` when it cannot be read (yet).
+    pub fn try_state(&self) -> Option<State> {
+        std::fs::read_to_string(&self.state).ok().and_then(|t| parse(&t))
     }
 
-    /// Waits for a state; panics with the last state seen.
+    /// The reported view; a state that cannot be read fails the test.
+    pub fn state(&self) -> State {
+        let mut s = None;
+        wait_until(WAIT, || {
+            s = self.try_state();
+            s.is_some()
+        });
+        s.expect("the launcher's state could not be read")
+    }
+
+    /// Whether the launcher window is shown, from the window itself.
+    pub fn shown(&self) -> bool {
+        is_shown(self.hwnd)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, |c| c.0.id())
+    }
+
+    /// Whether the launcher's notice window is on screen.
+    pub fn notice_shown(&self) -> bool {
+        windows_of_process("FinalTools.Notice", self.pid()).into_iter().any(is_shown)
+    }
+
+    /// Waits for a reported state; panics with the last state seen. A state that cannot be read never passes.
     pub fn wait(&self, what: &str, pred: impl Fn(&State) -> bool) -> State {
         self.wait_for(WAIT, what, pred)
     }
 
     pub fn wait_for(&self, within: Duration, what: &str, pred: impl Fn(&State) -> bool) -> State {
-        let mut last = State::default();
+        let mut last = None;
         let ok = wait_until(within, || {
-            last = self.state();
-            pred(&last)
+            last = self.try_state();
+            last.as_ref().is_some_and(&pred)
         });
         let log = std::fs::read_to_string(&self.log).unwrap_or_default();
         assert!(ok, "{what}: not reached within {within:?}; last state {last:#?}
 launcher log:
 {log}");
-        last
+        last.unwrap()
+    }
+
+    /// Waits until the window is shown and the reported state passes `pred`.
+    pub fn wait_shown(&self, what: &str, pred: impl Fn(&State) -> bool) -> State {
+        self.wait(what, |s| self.shown() && pred(s))
+    }
+
+    /// Waits until the window is hidden, from the window itself.
+    pub fn wait_hidden(&self, what: &str) {
+        assert!(wait_until(WAIT, || !self.shown()), "{what}: the window is still shown");
     }
 
     pub fn edit(&self) -> HWND {
@@ -553,8 +889,9 @@ launcher log:
     }
 
     pub fn summon(&self) -> State {
+        front_editor_if_needed();
         hotkey();
-        let s = self.wait("summoned", |s| s.visible);
+        let s = self.wait_shown("summoned", |_| true);
         assert!(wait_until(WAIT, || foreground() == self.hwnd), "the launcher in front");
         s
     }
@@ -573,7 +910,7 @@ launcher log:
     }
 
     pub fn alive(&mut self) -> bool {
-        self.child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none())
+        self.child.as_mut().is_some_and(|c| c.0.try_wait().ok().flatten().is_none())
     }
 
     /// Opens the item menu of the selected row from the keyboard, chooses the item with this label and
@@ -596,16 +933,11 @@ launcher log:
 
     fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            close(self.hwnd);
-            let end = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < end {
-                if c.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
+            if !self.hwnd.is_invalid() {
+                close(self.hwnd);
             }
-            let _ = c.kill();
-            let _ = c.wait();
+            // The guard kills it when it has not ended by then.
+            c.wait_for(Duration::from_secs(5));
         }
     }
 }

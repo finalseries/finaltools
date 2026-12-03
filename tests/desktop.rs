@@ -1,7 +1,7 @@
 //! Desktop tests: the real launcher window driven with injected input. Run with
 //! `cargo test --features desktop-tests --test desktop -- --test-threads=1`. Each test uses a temporary data
 //! folder, injected source folders, the hotkey Ctrl+Alt+Shift+F9 and an editor probe, and puts the foreground
-//! window and the pointer back.
+//! window and the pointer back. Input goes only to windows of processes the test started; see the kit.
 
 #[path = "desktop/kit.rs"]
 mod kit;
@@ -9,13 +9,23 @@ mod kit;
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::catalog::EntryKey;
-use ft_launcher_core::settings::{InputRetention, SummonPosition};
+use ft_launcher_core::settings::{Hotkey, InputRetention, SummonPosition};
 use ft_launcher_core::user::UserData;
+use ft_launcher_win::windows::core::HSTRING;
+use ft_launcher_win::windows::Win32::Foundation::CloseHandle;
+use ft_launcher_win::windows::Win32::System::Threading::CreateMutexW;
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F8, VK_RETURN,
 };
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
 use kit::*;
+
+/// PERF-02 and PERF-03: 0.1 s.
+const TENTH: Duration = Duration::from_millis(100);
+
+/// S-01: how long after the chord's release the first character is sent. The smallest gap a spike of 50
+/// tries per value found taken by the launcher every time on the test machine.
+const FIRST_KEY_GAP: Duration = Duration::from_millis(0);
 
 fn user_with(items: &[(&std::path::Path, bool)]) -> UserData {
     let mut u = UserData::default();
@@ -31,8 +41,27 @@ fn record(setup: &Setup) -> Option<String> {
 
 fn close_targets() {
     for h in windows_of("FtProbe", "ft-probe target") {
-        close(h);
+        if driven(h) {
+            close(h);
+        }
     }
+}
+
+fn file_manager_windows() -> Vec<ft_launcher_win::windows::Win32::Foundation::HWND> {
+    folder_windows().into_iter().map(|w| w.hwnd).collect()
+}
+
+/// How long the window stays shown after `act`, sampled every millisecond; `None` past two seconds.
+fn time_to_hide(l: &Launcher, act: impl FnOnce()) -> Option<Duration> {
+    let t = Instant::now();
+    act();
+    while l.shown() {
+        if t.elapsed() > Duration::from_secs(2) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Some(t.elapsed())
 }
 
 /// S-01 and S-02.
@@ -43,12 +72,12 @@ fn s01_s02_summon_takes_the_first_keys_and_toggles_back() {
     let setup = Setup::new("s01");
     let l = setup.start();
     desk.focus_editor();
-    l.summon();
-    type_text("abc");
-    l.wait("S-01 text", |s| s.text == "abc");
+    hotkey_then_text(FIRST_KEY_GAP, "abc");
+    l.wait_shown("S-01 text", |s| s.text == "abc");
+    assert_eq!(text_of(l.edit()), "abc", "S-01: the input box");
     assert_eq!(desk.editor_text(), "", "S-01: the editor got none of the characters");
     hotkey();
-    l.wait("S-02 hidden", |s| !s.visible);
+    l.wait_hidden("S-02 hidden");
     assert!(wait_until(WAIT, || foreground() == desk.editor), "S-02: the editor has the focus back");
 }
 
@@ -63,12 +92,13 @@ fn s03_s04_escape_clears_then_hides() {
     type_text("abc");
     l.wait("typed", |s| s.text == "abc");
     press(VK_ESCAPE);
-    l.wait("S-03 cleared, still shown", |s| s.text.is_empty() && s.visible);
+    l.wait_shown("S-03 cleared, still shown", |s| s.text.is_empty());
     press(VK_ESCAPE);
-    l.wait("S-04 hidden", |s| !s.visible);
+    l.wait_hidden("S-04 hidden");
 }
 
-/// S-05: a click in another application hides the window.
+/// S-05: a click in another application hides the window. A click on another application's window stands in
+/// for the desktop: the tests click only windows of processes they started.
 #[test]
 fn s05_a_click_elsewhere_hides() {
     let _one = serial();
@@ -77,7 +107,7 @@ fn s05_a_click_elsewhere_hides() {
     let l = setup.start();
     l.summon();
     click_client(desk.editor, 200, 100, false);
-    l.wait("S-05 hidden", |s| !s.visible);
+    l.wait_hidden("S-05 hidden");
 }
 
 /// S-06 and S-07.
@@ -93,9 +123,9 @@ fn s06_s07_input_retention_never_and_immediately() {
         type_text("abc");
         l.wait("typed", |s| s.text == "abc");
         hotkey();
-        l.wait("hidden", |s| !s.visible);
+        l.wait_hidden("hidden");
         l.summon();
-        let s = l.wait(id, |s| s.visible);
+        let s = l.wait_shown(id, |s| s.text == expected);
         assert_eq!(s.text, expected, "{id}");
         assert_eq!(text_of(l.edit()), expected, "{id}: the input box");
         l.quit();
@@ -109,12 +139,41 @@ fn s08_second_start_summons_the_first() {
     let _desk = Desk::new();
     let setup = Setup::new("s08");
     let l = setup.start();
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged").status().unwrap();
-    assert!(status.success());
-    l.wait("S-08 shown", |s| s.visible);
+    let mut second = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
+    assert_eq!(second.wait_for(Duration::from_secs(15)), Some(0), "S-08: the second start hands over and exits");
+    l.wait_shown("S-08 shown", |_| true);
     assert!(wait_until(WAIT, || foreground() == l.hwnd), "S-08: the window has the focus");
     let title = ft_launcher_win::instance::window_title(&setup.data);
     assert_eq!(windows_of(ft_launcher_win::instance::CLASS, &title).len(), 1, "S-08: one window");
+}
+
+/// A second start that cannot hand over says why and exits with a failure code.
+#[test]
+fn a_second_start_that_cannot_hand_over_fails_visibly() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("handover");
+    // The single-instance mutex held with no launcher window behind it.
+    let name = HSTRING::from(ft_launcher_win::instance::mutex_name(&setup.data));
+    // SAFETY: a named mutex of this test, closed below.
+    let held = unsafe { CreateMutexW(None, false, &name) }.unwrap();
+    let mut second = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
+    let pid = second.0.id();
+    let mut boxes = Vec::new();
+    let shown = wait_until(Duration::from_secs(20), || {
+        boxes = windows_of_process("#32770", pid).into_iter().filter(|h| is_shown(*h)).collect();
+        !boxes.is_empty()
+    });
+    assert!(shown, "a visible reason");
+    assert_eq!(title_of(boxes[0]), "FinalTools");
+    assert_eq!(second.wait_for(Duration::from_millis(300)), None, "it waits for the reason to be read");
+    close(boxes[0]);
+    let code = second.wait_for(Duration::from_secs(5));
+    // SAFETY: closing the mutex opened above.
+    unsafe {
+        let _ = CloseHandle(held);
+    }
+    assert_eq!(code, Some(4), "a failure exit code");
 }
 
 /// S-09: the hotkey is taken; the launcher starts and says so.
@@ -129,6 +188,7 @@ fn s09_a_taken_hotkey_is_reported() {
     let mut l = setup.start();
     let s = l.wait("S-09 notice", |s| s.notice.is_some());
     assert!(s.notice.unwrap().contains("Ctrl+Alt+Shift+F9"));
+    assert!(wait_until(WAIT, || l.notice_shown()), "S-09: the notice is on screen");
     assert!(l.alive(), "S-09: the launcher keeps running");
     // SAFETY: releasing the hotkey taken above.
     unsafe {
@@ -136,7 +196,8 @@ fn s09_a_taken_hotkey_is_reported() {
     }
 }
 
-/// S-10: a tool window, so no taskbar button and no Alt+Tab entry.
+/// S-10: checks the window styles that decide it: a tool window without the app-window style gets neither a
+/// taskbar button nor an Alt+Tab entry.
 #[test]
 fn s10_no_taskbar_button_and_no_alt_tab_entry() {
     let _one = serial();
@@ -173,11 +234,35 @@ fn s11_enter_while_composing_commits_and_opens_nothing() {
         "S-11 needs the Chinese input method in Chinese mode for new windows: the letters were not composed"
     );
     press(VK_RETURN);
-    let s = l.wait("S-11 committed", |s| !s.text.is_empty());
-    assert!(s.visible, "S-11: the window stays");
+    l.wait("S-11 committed", |s| !s.text.is_empty());
+    assert!(l.shown(), "S-11: the window stays");
     std::thread::sleep(Duration::from_millis(700));
     assert!(record(&setup).is_none(), "S-11: nothing was opened");
     press(VK_ESCAPE);
+}
+
+/// REQ-60: a hotkey changed in the settings file while the launcher runs takes effect without a restart.
+#[test]
+fn a_hotkey_changed_in_the_settings_file_applies_while_running() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let mut setup = Setup::new("live");
+    let l = setup.start();
+    setup.settings.hotkey = Hotkey { virtual_key: 0x77, ..HOTKEY };
+    setup.write_settings();
+    let summoned = wait_until(Duration::from_secs(5), || {
+        front_editor_if_needed();
+        hotkey_with(VK_F8);
+        wait_until(Duration::from_millis(400), || l.shown())
+    });
+    assert!(summoned, "the new hotkey summons");
+    hotkey_with(VK_F8);
+    l.wait_hidden("the new hotkey hides");
+    assert!(wait_until(WAIT, || foreground() != l.hwnd));
+    front_editor_if_needed();
+    hotkey();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!l.shown(), "the old hotkey no longer summons");
 }
 
 /// D-01 on the monitor under the pointer: inside the work area, centred, W x scale wide.
@@ -190,7 +275,7 @@ fn d01_pointer_monitor_placement() {
     let s = l.summon();
     let rc = rect_of(l.hwnd);
     let mons = ft_launcher_win::monitors::enumerate();
-    let at = mons.place_input();
+    let at = mons.place_input(ft_launcher_win::monitors::Monitors::pointer_now());
     let m = &mons.infos[at.pointer_monitor];
     let w = &m.work;
     assert!(rc.left >= w.left && rc.top >= w.top && rc.right <= w.right && rc.bottom <= w.bottom, "D-01 inside the work area: {rc:?} {w:?}");
@@ -220,13 +305,13 @@ fn d06_remembered_position_after_a_drag() {
     let after = l.wait("dragged", |s| s.rect.0 != before.left).rect;
     assert_eq!((after.0, after.1), (before.left - 300, before.top + 150));
     press(VK_ESCAPE);
-    l.wait("hidden", |s| !s.visible);
+    l.wait_hidden("hidden");
     l.summon();
     let again = rect_of(l.hwnd);
     assert_eq!((again.left, again.top), (after.0, after.1), "D-06 the same place");
 }
 
-/// O-01 (and K-06 on a real window): Enter hides at once and the app comes to the front.
+/// O-01 (and K-06 on a real window): Enter hides within the PERF-03 limit and the app comes to the front.
 #[test]
 fn o01_enter_opens_an_app_that_comes_to_the_front() {
     let _one = serial();
@@ -240,9 +325,8 @@ fn o01_enter_opens_an_app_that_comes_to_the_front() {
     let s = l.search("chrome");
     assert_eq!(s.names(), vec!["Google Chrome"]);
     let t = Instant::now();
-    press(VK_RETURN);
-    l.wait("O-01 hidden", |s| !s.visible);
-    let hidden = t.elapsed();
+    let hidden = time_to_hide(&l, || tap(VK_RETURN));
+    assert!(hidden.is_some_and(|d| d <= TENTH), "O-01: hidden within the PERF-03 limit; took {hidden:?}");
     assert!(wait_until(Duration::from_secs(3), || title_of(foreground()) == "ft-probe target"), "O-01: the app in front");
     println!("O-01: hidden after {hidden:?}, app in front after {:?}", t.elapsed());
     close_targets();
@@ -256,15 +340,15 @@ fn o03_a_user_folder_opens_in_the_file_manager() {
     let setup = Setup::new("o03");
     let folder = setup.root.dir("资料夹O3");
     setup.write_user_data(&user_with(&[(&folder, true)]));
+    let before = file_manager_windows();
     let l = setup.start();
     l.summon();
     l.search("资料夹O3");
     press(VK_RETURN);
-    l.wait("hidden", |s| !s.visible);
-    assert!(wait_until(Duration::from_secs(5), || !windows_of("CabinetWClass", "资料夹O3").is_empty()), "O-03: a file manager window");
-    for h in windows_of("CabinetWClass", "资料夹O3") {
-        close(h);
-    }
+    l.wait_hidden("hidden");
+    let opened = wait_until(Duration::from_secs(5), || !new_folder_windows(&before, &folder).is_empty());
+    close_new_folder_windows(&before, &folder);
+    assert!(opened, "O-03: a file manager window on the folder");
 }
 
 /// O-05: the target file is gone: a failure notice, the program goes on, and the recent area gains nothing.
@@ -283,6 +367,7 @@ fn o05_a_missing_target_fails_visibly_and_records_nothing() {
     press(VK_RETURN);
     let s = l.wait("O-05 notice", |s| s.notice.is_some());
     assert!(s.notice.unwrap().contains("Google Chrome"));
+    assert!(wait_until(WAIT, || l.notice_shown()), "O-05: the notice is on screen");
     assert!(l.alive());
     l.summon();
     l.clear();
@@ -291,33 +376,29 @@ fn o05_a_missing_target_fails_visibly_and_records_nothing() {
     assert!(record(&setup).is_none());
 }
 
-/// O-08 through the real item menu: the file manager opens the target's folder.
+/// O-08 through the real item menu: the file manager opens the target's folder with the target selected.
 #[test]
 fn o08_open_location_through_the_menu() {
     let _one = serial();
     let _desk = Desk::new();
     let setup = Setup::new("o08");
     let exe = setup.root.0.join("Apps").join("ChromeO8").join("chrome.exe");
+    let folder = exe.parent().unwrap().to_path_buf();
     probe_copy(&exe);
     make_lnk(&setup.start_menu.join("Google Chrome.lnk"), &exe, "", None);
+    let before = file_manager_windows();
     let l = setup.start();
     l.summon();
     l.search("chrome");
     let items = l.choose("打开所在位置");
     assert!(items.contains(&"以管理员身份运行".to_string()), "REQ-71: run as administrator for an executable");
-    assert!(wait_until(Duration::from_secs(5), || !windows_of("CabinetWClass", "ChromeO8").is_empty()), "O-08: the folder opens");
-    let folder = windows_of("CabinetWClass", "ChromeO8")[0];
-    let mut selected = None;
+    let mut seen = Vec::new();
     let found = wait_until(Duration::from_secs(5), || {
-        selected = selected_in_folder_window(folder);
-        selected.as_ref().is_some_and(|s| !s.is_empty())
+        seen = new_folder_windows(&before, &folder);
+        seen.iter().any(|w| w.selected.len() == 1 && same_path(&w.selected[0], &exe))
     });
-    assert!(found, "O-08: a selection in the folder window; got {selected:?}");
-    let same = |p: &std::path::Path| p.to_string_lossy().to_lowercase() == exe.to_string_lossy().to_lowercase();
-    assert!(selected.as_ref().is_some_and(|s| s.len() == 1 && same(&s[0])), "O-08: the target file selected; got {selected:?}");
-    for h in windows_of("CabinetWClass", "ChromeO8") {
-        close(h);
-    }
+    close_new_folder_windows(&before, &folder);
+    assert!(found, "O-08: the folder opens with the target file selected; got {seen:?}");
     assert!(record(&setup).is_none(), "open location does not start the app");
 }
 
@@ -340,7 +421,7 @@ fn o09_packaged_app_menu_has_no_open_location() {
     assert!(!menu.contains(&"打开所在位置".to_string()), "O-09: {menu:?}");
     assert!(!menu.contains(&"以管理员身份运行".to_string()));
     press(VK_ESCAPE);
-    l.wait("menu closed", |s| s.menu.is_none() && s.visible);
+    l.wait_shown("menu closed", |s| s.menu.is_none());
 }
 
 /// O-10: a shortcut's own arguments and start directory apply.
@@ -359,9 +440,9 @@ fn o10_shortcut_arguments_and_start_directory() {
     press(VK_RETURN);
     assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "O-10: the app started");
     let r = record(&setup).unwrap();
+    close_targets();
     assert!(r.contains(&format!("cwd\t{}\n", work.display())), "O-10 start directory: {r}");
     assert!(r.contains("args\t--safe\n"), "O-10 arguments: {r}");
-    close_targets();
 }
 
 /// O-11: a user-added executable starts in its own folder.
@@ -380,8 +461,8 @@ fn o11_user_executable_starts_in_its_folder() {
     press(VK_RETURN);
     assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "O-11: the app started");
     let r = record(&setup).unwrap();
-    assert!(r.contains(&format!("cwd\t{}\n", tools.display())), "O-11: {r}");
     close_targets();
+    assert!(r.contains(&format!("cwd\t{}\n", tools.display())), "O-11: {r}");
 }
 
 /// L-04 and L-05 through the real item menu: a user item whose file is gone is marked, and "remove item"
@@ -405,7 +486,7 @@ fn l04_l05_broken_user_item_is_marked_and_removed_through_the_menu() {
     assert_eq!(s.names(), vec!["报告 2026.txt"]);
     let items = l.choose("移除条目");
     assert!(items.contains(&"移除条目".to_string()));
-    l.wait("L-05 gone", |s| s.visible && s.rows.is_empty());
+    l.wait_shown("L-05 gone", |s| s.rows.is_empty());
     press(VK_ESCAPE);
     l.wait("cleared", |s| s.text.is_empty());
     let s = l.search("chrome");
@@ -436,7 +517,7 @@ fn l02_alias_through_the_menu_survives_a_restart_with_pins() {
     type_text("编辑器");
     assert!(wait_until(WAIT, || text_of(edit_of(prompt)) == "编辑器"));
     press(VK_RETURN);
-    l.wait("prompt closed", |s| s.visible && s.menu.is_none());
+    l.wait_shown("prompt closed", |s| s.menu.is_none());
     assert!(wait_until(WAIT, || foreground() == l.hwnd), "back to the launcher");
     l.clear();
     let s = l.search("bjq");
@@ -446,7 +527,7 @@ fn l02_alias_through_the_menu_survives_a_restart_with_pins() {
     let s = l.search("vsc");
     assert_eq!(s.names(), vec!["Visual Studio Code"], "L-03");
     l.choose("固定");
-    l.wait("pinned", |s| s.visible && s.menu.is_none());
+    l.wait_shown("pinned", |s| s.menu.is_none());
     l.quit();
 
     let l = setup.start();
@@ -484,7 +565,7 @@ fn clear_history_through_the_window_menu() {
         press(VK_DOWN);
     }
     press(VK_RETURN);
-    l.wait("REQ-58 recent empty", |s| s.visible && s.menu.is_none() && s.section("Recent").is_empty());
+    l.wait_shown("REQ-58 recent empty", |s| s.menu.is_none() && s.section("Recent").is_empty());
 }
 
 /// REQ-71: a click on a row opens it, as Enter does.
@@ -497,12 +578,11 @@ fn a_click_on_a_row_opens_it() {
     probe_copy(&exe);
     make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
     let l = setup.start();
-    let s = l.summon();
-    let _ = s;
+    l.summon();
     l.search("tool");
     let dpi = ft_launcher_win::monitors::enumerate().infos[0].dpi;
     click_client(l.hwnd, dpi.px(200), dpi.px(56 + 22), false);
-    l.wait("hidden", |s| !s.visible);
+    l.wait_hidden("hidden");
     assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "the row opened");
     close_targets();
 }
@@ -518,47 +598,26 @@ fn u05_summon_and_type_right_after_start() {
     let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
     probe_copy(&exe);
     make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
-    std::fs::write(setup.data.join(ft_launcher_core::persist::SETTINGS_FILE), ft_launcher_core::persist::encode_settings(&setup.settings)).unwrap();
-    let state = setup.data.join("test-state.txt");
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_finaltools"))
-        .arg("--data-dir")
-        .arg(&setup.data)
-        .arg("--state-file")
-        .arg(&state)
-        .arg("--start-menu-user")
-        .arg(&setup.start_menu)
-        .args(["--start-menu-common", "none", "--desktop-common", "none", "--no-ime"])
-        .arg("--desktop-user")
-        .arg(&setup.desktop)
-        .spawn()
-        .unwrap();
-    let title = ft_launcher_win::instance::window_title(&setup.data);
     let t = Instant::now();
-    assert!(wait_until(WAIT, || find(ft_launcher_win::instance::CLASS, &title).is_some()));
+    let l = setup.launch();
     hotkey();
-    assert!(wait_until(WAIT, || std::fs::read_to_string(&state).is_ok_and(|s| s.contains("visible\t1"))), "U-05 summoned");
+    l.wait_shown("U-05 summoned", |_| true);
     println!("U-05: shown {:?} after start", t.elapsed());
     type_text("tool");
-    assert!(wait_until(WAIT, || std::fs::read_to_string(&state).is_ok_and(|s| s.contains("text\ttool") && s.contains("\tTool\t"))), "U-05: found");
+    l.wait("U-05: found", |s| s.text == "tool" && s.names().contains(&"Tool"));
     com();
     let calc = ft_launcher_win::sources::display_name(&ft_launcher_win::sources::app_parsing_name("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")).unwrap();
     press(VK_ESCAPE);
     type_text(&calc.to_lowercase());
-    assert!(
-        wait_until(Duration::from_secs(10), || std::fs::read_to_string(&state).is_ok_and(|s| s.contains(&format!("\t{calc}\t")))),
-        "U-05: the packaged app is found once ready"
-    );
-    let hwnd = find(ft_launcher_win::instance::CLASS, &title).unwrap();
-    close(hwnd);
-    let mut child = child;
-    let _ = child.wait();
+    l.wait_for(Duration::from_secs(10), "U-05: the packaged app is found once ready", |s| s.names().contains(&calc.as_str()));
 }
 
-/// PERF-08: 20 characters typed fast are all taken, and the final view is for the whole input.
+/// PERF-08: 20 characters typed in one burst are all taken, the final view is for the whole input, and it
+/// arrives within the PERF-02 limit of the last character.
 #[test]
 fn perf08_twenty_fast_characters() {
     let _one = serial();
-    let _desk = Desk::new();
+    let desk = Desk::new();
     let setup = Setup::new("perf08");
     let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
     probe_copy(&exe);
@@ -567,8 +626,20 @@ fn perf08_twenty_fast_characters() {
     l.summon();
     let q = "abcdefghij klmnopqrs";
     assert_eq!(q.chars().count(), 20);
-    type_text(q);
-    let s = l.wait("PERF-08", |s| s.text == q);
-    assert_eq!(s.names(), vec!["abcdefghij klmnopqrst"]);
+    type_burst(q);
+    let t = Instant::now();
+    let mut s = None;
+    while t.elapsed() < WAIT {
+        s = l.try_state().filter(|s| s.text == q && s.names() == vec!["abcdefghij klmnopqrst"]);
+        if s.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let took = t.elapsed();
+    let last = l.try_state();
+    assert!(s.is_some(), "PERF-08: every character taken and the view for the whole input; last state {last:#?}");
+    assert!(took <= TENTH, "PERF-08: the update after the last character took {took:?}");
     assert_eq!(text_of(l.edit()), q);
+    assert_eq!(desk.editor_text(), "", "PERF-08: nothing went to the editor");
 }
