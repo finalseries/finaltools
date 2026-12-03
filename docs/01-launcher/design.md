@@ -25,7 +25,8 @@ workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate ru
 - **Entry identity.** An `EntryKey` is a string that survives rescans and restarts: the resolved target path
   plus folded display name for a shortcut, the URL plus folded name for an app-protocol shortcut, the
   application id for a packaged app, the path for a user-added item. Pins, recents, history and aliases refer to
-  entries by this key. An `EntryId` is an index into one catalog snapshot and is never stored.
+  entries by this key. A result row holds the entry itself (shared with the snapshot), never an index that a
+  newer snapshot could invalidate.
 - **Path identity.** `PathKey` is a pure string form of a Windows path: separators unified, `.` and `..`
   resolved, repeated and trailing separators dropped, a verbatim prefix removed, letters upper-cased one by one.
   It decides REQ-24 "same target" (SRC-12) without touching the disk.
@@ -58,7 +59,8 @@ then lower case. The query also drops all white space. Nothing else is folded, s
 literal characters, Han characters with their readings, and separators (white space, skippable for REQ-48).
 An English word starts at the first unit, after white space or punctuation, and at a change between Han and
 non-Han text. A lower-to-upper change or a letter-digit change does not start a word; that is an open
-question and the code stops there only when no determined rule matched.
+question, and the search stops on it only when counting such a change as a word start would change that
+entry's match.
 
 **Readings.** Each Han unit holds its readings without tones and records where the common one came from: the
 character has a single reading; a word table names it; or the character has several readings and no word
@@ -72,7 +74,9 @@ its own character. A Han unit consumes the character itself, a whole reading, or
 reading. A partial syllable is accepted at the last unit the query consumes, wherever that unit is in the
 name, so typing a reading one letter at a time never loses an entry the full reading matches. Initials of
 English words take a jump from one word start to the next. A match through word initials or readings starts
-at the first unit; a purely literal match may start anywhere (REQ-42). Later starts are an open question. No
+at the first unit; a purely literal match may start anywhere (REQ-42). Later starts are an open question: the
+search stops on it when an entry has no match from its first unit and a later start through initials or
+readings would change its match. No
 step goes backwards or skips a unit outside the jump rule, so reordered input does not match (REQ-50). There is
 no length limit on names or queries; the work is sized from the actual lengths.
 
@@ -90,7 +94,12 @@ exact folded query, more first, then more recent); then tier; then fewer non-com
 then fewer jumps and earlier start; then more successful opens in total; then shorter name, folded name, key.
 The key is total, so the same input, catalog and history give the same order (R-03). When two candidates are
 told apart only by a non-common reading count and a deciding unit has several readings and no word entry, the
-code stops at an open question.
+code stops at an open question. The check is exact: a character whose common reading is unknown widens a
+candidate's reading count to a range, and the stop fires only when some choice of common readings would put
+the two candidates in a different order than another choice would.
+
+**Stops always run.** There is no switch that turns the checks for open questions off, in any build. The
+shipped configuration and the tested one are the same.
 
 **Learning.** Only a successful open is recorded (REQ-57). Clearing history empties recents and all counts
 (REQ-58).
@@ -98,23 +107,41 @@ code stops at an open question.
 **Search runs synchronously on the UI thread** over the current snapshot. Each text change computes and
 replaces the results before the next message is read, so stale results are never shown (REQ-53, PERF-08).
 
+**The unresolved state.** The session makes exactly one search call per input, inside `catch_unwind` (safe
+code). When the search reaches the marker of an open question, that input ends in an explicit unresolved
+state: no result rows, the previous input's rows are not kept, and the view says that this input depends on an
+open question in the specification. The next input searches normally. Any other panic is passed on. A
+contained stop costs about 2 to 5 microseconds in a release build (measured by
+`crates/ft-launcher-core/examples/unresolved.rs`); the search that reaches it ends early, so an unresolved input
+is never slower than a resolved one.
+
 ## 4. Session
 
 `Session` in core takes events (hotkey, second instance, text changed, keys, clicks, menu choice, deactivated,
 dragged, catalog ready, launch finished, settings changed, monitors changed, commands) and returns effects
-(show, hide, set text, launch, show menu, redraw, save, register hotkey, request icons). Time enters as
+(show, hide, set text, move, launch, show menu, notify, redraw, save, register hotkey). Time enters as
 milliseconds inside events; nothing in core reads a clock or a file.
 
 The highlighted row is an index into the visible rows, kept valid by the session on every change: on any
-result change it becomes the first row (REQ-67, K-05), and arrow keys wrap in the single column (REQ-68).
+result change it becomes the first row (REQ-67, K-05), and arrow keys wrap in the single column (REQ-68). The
+view scrolls so the highlighted row, and the section header right above it, stay visible (REQ-69).
 
-The Windows side applies effects **without holding any borrow of the session or the app state**. Calls such
-as `ShowWindow`, `SetForegroundWindow` and `UpdateWindow` send messages back into the window procedure
-synchronously; holding a borrow across them panics. The first spike run hit exactly this.
+Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
+text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
+monitor it is on, in every mode; the remember-position mode uses the last drop. Before any drop, that mode
+stops at an open question.
 
-Launch outcomes carry the query that was typed, so learning records the right pair. A launch that fails shows
-the window again with a notice line and records nothing (REQ-74). A declined elevation prompt records nothing
-and shows nothing (REQ-75).
+Launch outcomes carry the query that was typed, so learning records the right pair. Opening from the pinned or
+recent area records the open but teaches no query. A launch that fails emits a notice and records nothing
+(REQ-74); the Windows side shows it. A declined elevation prompt records nothing and shows nothing (REQ-75).
+"Open location" is not an open of the entry and records nothing.
+
+**Rule of the Windows crate: no borrow across a re-entrant call.** The Windows side applies effects without
+holding any borrow of the session or the app state across a call that can re-enter the window procedure:
+`ShowWindow`, `SetForegroundWindow`, `SetFocus`, `UpdateWindow`, `SetWindowPos`, `DestroyWindow`,
+`TrackPopupMenu`, `SendMessage` and anything else that sends messages synchronously. It copies what it needs out
+of the state, releases the borrow, then calls. Holding a borrow across such a call panics; the first spike run
+hit exactly this.
 
 ## 5. Windows side
 
@@ -129,8 +156,9 @@ and shows nothing (REQ-75).
 | Icon (STA) | icon pixel cache | posts pixels to the UI thread |
 | Writer | nothing lasting | writes a temp file, then an atomic replace |
 
-The window procedure and every thread entry catch a panic, log it, and keep the process alive. A stop at an open
-question therefore costs one search, not the process.
+Stops inside the search are contained by the session (section 3). For everything else, the window procedure
+and every thread entry catch a panic, log it, and keep the process alive; a stop at any other open question
+therefore costs that one action, not the process. Every profile keeps the default unwinding panic strategy.
 
 **Window and input.** One top-level popup with the tool-window and topmost styles, created hidden at start and
 reused, so it has no taskbar button and no Alt+Tab entry (REQ-09). The input box is the system edit control,
@@ -181,18 +209,24 @@ script and command extensions stop at an open question in the menu builder, whic
 
 ## 6. Tests
 
-- **Core.** One test per vector id whose expectation the core can decide, named by the id. `tests/vectors.rs`
-  reads `specs/01-launcher.md` with `include_str!` and parses the CAT-A block and the M and H tables, failing if
-  it finds fewer rows than the spec has. Every prefix of every M query runs through the same entry point the UI
-  uses. One test per open question proves its stop is reachable, and one test runs every vector with the
-  undetermined rules switched on to prove no vector reaches a stop.
+- **Core.** One test per vector id whose expectation the core can decide, named by the id, in
+  `tests/vectors.rs`. It reads `specs/01-launcher.md` with `include_str!` and parses the CAT-A block, the M and H
+  tables and LAYOUT-1, failing if it finds fewer rows than the spec has. Every query is typed into the session
+  one character at a time, and after every character the view must be results for exactly that text or the
+  unresolved state. One test runs every vector in a row. `tests/prefixes.rs` takes every prefix of every M, H, R
+  and L query at two levels: the search over a set holding only the must-contain entry finds it and reaches no
+  stop; and the session, typed key by key, is never left with rows of an earlier text and meets the vector at the
+  full query. `tests/markers.rs` reaches each stop in the function that holds it with a should-panic test, and
+  checks that search stops end in the unresolved state.
 - **Headless Windows.** Real folder scans over temporary trees, shortcut files created at test time, launches of
   a probe example, storage.
 - **Desktop.** Real window with injected input. Always a temporary data folder, injected source folders, an
   unusual hotkey, and the foreground window and pointer put back. The probe that stands in for a text editor
   has no input method attached; the launcher under test takes a test-only switch that detaches the input method
   from its input box for the tests that type letters, and S-11 runs without it. The input method active on the
-  development machine turns injected letters into composition otherwise.
+  development machine turns injected letters into composition otherwise. The switch exists only under a cargo
+  feature that the release binary does not enable, and the phase 4 measurements are taken on a build without
+  it. Typing tests assert the final query; intermediate keys may show the unresolved state.
 - **Needs a person.** The consent prompt (O-06, O-07), unplugging a monitor (D-07), changing scale (D-09),
   moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). Each is scripted
   up to the human step and asserts afterwards; its decision logic is covered by core tests. D-11 needs two
