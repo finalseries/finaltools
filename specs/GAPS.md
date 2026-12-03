@@ -55,3 +55,23 @@ Question: Under REQ-71, does an entry whose target is a .com, .bat or .cmd file 
 ## GAP-09
 Status: open
 Question: Under REQ-10 option ④ and WIN-07, where does the window appear when no position has been remembered yet because the user has never dragged it?
+
+## GAP-10
+Status: open
+Question: Under REQ-76, what does "open location" open for an entry whose target is a protocol address and not a file?
+
+## GAP-11
+Status: open
+Question: Under REQ-31, do the aliases and usage history of a removed user item apply again when the same path is added back?
+
+## GAP-12
+Status: open
+Question: Under REQ-73, is a .com, .bat or .cmd user item an executable file whose start directory is its own folder?
+
+## GAP-13
+Status: open
+Question: Under REQ-43 and REQ-46, does a run of digits in N count as English text, that is, a word whose initial is its first digit and text that Q gives as written?
+
+## GAP-14
+Status: open
+Question: Under REQ-43 to REQ-45, may a match through word initials or readings pass over other text between the words or Han characters it uses (Han text between English words, or text other than white space between Han characters)?
