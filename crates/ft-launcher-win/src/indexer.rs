@@ -285,7 +285,7 @@ pub fn spawn_with(scanner: Arc<dyn Scanner>, timing: Timing, hwnd: isize, msg: u
         log("indexer: the wake event could not be created; every source is failed");
         let mut builder = CatalogBuilder::new();
         for s in SOURCES {
-            builder.apply(s, if scanner.enabled(s) { ScanOutcome::Failed } else { ScanOutcome::Ok(Vec::new()) });
+            let _ = builder.apply(s, if scanner.enabled(s) { ScanOutcome::Failed } else { ScanOutcome::Ok(Vec::new()) });
         }
         post(FromIndexer::Catalog(Arc::new(scanner.build(&builder))));
         return (Indexer { mailbox: None, thread: None }, out_rx);
@@ -347,6 +347,8 @@ struct State {
     check_next: Option<Vec<(EntryKey, String)>>,
     /// After a failed wait: wait on the wake event alone this long, doubling up to a minute.
     backoff: Option<Duration>,
+    /// The last build panicked, so the catalog sent last is older than what the builder holds.
+    unpublished: bool,
 }
 
 impl State {
@@ -362,14 +364,27 @@ impl State {
             checking: false,
             check_next: None,
             backoff: None,
+            unpublished: false,
         }
     }
 
     /// Sends the catalog. A build that panics sends nothing, so the last good catalog stays in place; the next
     /// scan builds again.
-    fn publish(&self, post: &impl Fn(FromIndexer)) {
-        if let Some(catalog) = guarded("catalog build", || self.scanner.build(&self.builder)) {
-            post(FromIndexer::Catalog(Arc::new(catalog)));
+    fn publish(&mut self, post: &impl Fn(FromIndexer)) {
+        match guarded("catalog build", || self.scanner.build(&self.builder)) {
+            Some(catalog) => {
+                self.unpublished = false;
+                post(FromIndexer::Catalog(Arc::new(catalog)));
+            }
+            None => self.unpublished = true,
+        }
+    }
+
+    /// Sends the catalog when a scan changed what it holds, or when the last build failed. A rescan that
+    /// finds everything as it was sends nothing, so the window does no work for it.
+    fn publish_if(&mut self, changed: bool, post: &impl Fn(FromIndexer)) {
+        if changed || self.unpublished {
+            self.publish(post);
         }
     }
 
@@ -380,7 +395,7 @@ impl State {
                 self.state(s).due = Some(now);
             } else {
                 // A source that is turned off counts as scanned and empty.
-                self.builder.apply(s, ScanOutcome::Ok(Vec::new()));
+                let _ = self.builder.apply(s, ScanOutcome::Ok(Vec::new()));
             }
         }
         self.publish(post);
@@ -439,8 +454,8 @@ impl State {
         // A late result is still the newest look at the source, so it is used; a late failure was already
         // counted when the scan timed out.
         if !(failed && was_timed_out) {
-            self.builder.apply(s, done.outcome);
-            self.publish(post);
+            let changed = self.builder.apply(s, done.outcome);
+            self.publish_if(changed, post);
         }
     }
 
@@ -572,12 +587,13 @@ impl State {
                 }
             }
         }
+        let mut changed = false;
         for s in &timed_out {
             log(&format!("scan of {s:?}: timed out; its worker is left to finish"));
-            self.builder.apply(*s, ScanOutcome::TimedOut);
+            changed |= self.builder.apply(*s, ScanOutcome::TimedOut);
         }
         if !timed_out.is_empty() {
-            self.publish(post);
+            self.publish_if(changed, post);
         }
         let mut start = Vec::new();
         for (s, st) in &self.sources {

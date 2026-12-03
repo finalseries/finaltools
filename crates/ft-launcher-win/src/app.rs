@@ -11,13 +11,14 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ft_launcher_core::catalog::EntryKey;
+use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PointPx, INPUT_HEIGHT_DIP};
 use ft_launcher_core::session::{
     AllowAll, Command, Effect, Event, Key, LaunchOutcome, Line, MenuItem, Notice, Section, Session, Status,
     SummonGate, WindowItem,
 };
 use ft_launcher_core::settings::Hotkey;
+use ft_launcher_core::user::UserItem;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -1058,7 +1059,7 @@ fn drain_indexer() {
     .unwrap_or_default();
     if let Some(c) = catalog {
         with(|a| {
-            let keep = |k: &EntryKey| c.get(k).is_some() || a.session.user().user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == *k);
+            let keep = icon_keep(&c, &a.session.user().user_items);
             prune_icons(&mut a.icons, &mut a.icons_asked, keep);
         });
         dispatch(Event::CatalogReady(c));
@@ -1066,6 +1067,13 @@ fn drain_indexer() {
     for list in checked {
         dispatch(Event::UserItemsChecked(list));
     }
+}
+
+/// Which entries keep their icons after a catalog replacement: the catalog's entries and the user items. The
+/// user items' keys are made once here, so each cached icon is one lookup; this runs on the UI thread.
+pub fn icon_keep<'a>(catalog: &'a CatalogSnapshot, user_items: &[UserItem]) -> impl Fn(&EntryKey) -> bool + 'a {
+    let users: HashSet<EntryKey> = user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
+    move |k: &EntryKey| catalog.get(k).is_some() || users.contains(k)
 }
 
 /// After a catalog replacement: icons of entries that are gone are dropped, and icons that failed are asked

@@ -15,7 +15,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, EntryKey, RawIt
 use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
 use ft_launcher_core::session::LaunchOutcome;
 use ft_launcher_core::user::UserData;
-use ft_launcher_win::app::prune_icons;
+use ft_launcher_win::app::{icon_keep, prune_icons};
 use ft_launcher_win::indexer::{self, FromIndexer, Scanned, Scanner, SystemScanner, Timing, ToIndexer};
 use ft_launcher_win::instance::window_title;
 use ft_launcher_win::live::LaunchMailbox;
@@ -266,6 +266,31 @@ fn a_build_that_panics_keeps_the_last_good_catalog_and_the_next_scan_publishes()
     wait_catalog(&rx, Duration::from_secs(3), "the next scan publishes", |c| names(c) == ["After", "Kept"]);
 }
 
+/// A rescan that finds the source as it was sends no catalog: every catalog sent makes the window rebuild its
+/// search set and prune its icons on the UI thread, and while shown an unwatched source is rescanned every few
+/// seconds. A change is still sent.
+#[test]
+fn a_rescan_that_finds_nothing_changed_sends_no_catalog() {
+    let fake = Arc::new(Fake::new());
+    *fake.items.lock().unwrap() = vec![item("Same")];
+    let (ix, rx) = indexer::spawn_with(fake.clone(), fast_timing(), 0, 0);
+    wait_catalog(&rx, Duration::from_secs(3), "first scan", |c| c.all_scanned() && names(c) == ["Same"]);
+    while rx.try_recv().is_ok() {}
+    let before = fake.scans.load(Ordering::SeqCst);
+    ix.send(ToIndexer::Shown(true));
+    let end = Instant::now() + Duration::from_millis(1600);
+    let mut sent = 0;
+    while Instant::now() < end {
+        if let Ok(FromIndexer::Catalog(_)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            sent += 1;
+        }
+    }
+    assert!(fake.scans.load(Ordering::SeqCst) >= before + 2, "the source was rescanned while shown");
+    assert_eq!(sent, 0, "rescans that found nothing changed sent catalogs");
+    *fake.items.lock().unwrap() = vec![item("Same"), item("New")];
+    wait_catalog(&rx, Duration::from_secs(3), "a change is sent", |c| names(c) == ["New", "Same"]);
+}
+
 /// Finding 3: an existence check that never returns does not hold up refreshes.
 #[test]
 fn a_slow_existence_check_does_not_hold_up_refresh() {
@@ -454,6 +479,31 @@ fn the_icon_cache_follows_the_catalog() {
     let mut left: Vec<String> = asked.iter().map(|(key, _)| key.as_str().to_string()).collect();
     left.sort();
     assert_eq!(left, ["in-flight", "kept"], "the failed icon will be asked for again");
+}
+
+/// After a catalog replacement the icon cache is pruned on the UI thread. With 2,000 user items, each holding
+/// an icon, deciding which icons stay makes each user item's key once, not once per cached icon (that took
+/// hundreds of milliseconds in the release build and held up typing).
+#[test]
+fn pruning_the_icons_of_many_user_items_makes_each_key_once() {
+    let mut user = UserData::default();
+    for n in ft_launcher_core::bench::bench_names(2000) {
+        user.add_user_item(&format!("C:/Users/someone/AppData/Local/Temp/bench/{n}"), false);
+    }
+    let mut icons: HashMap<(EntryKey, u32), Option<u8>> = HashMap::new();
+    let mut asked: HashSet<(EntryKey, u32)> = HashSet::new();
+    for u in &user.user_items {
+        icons.insert((EntryKey::for_user_item(&u.path), 48), Some(1));
+        asked.insert((EntryKey::for_user_item(&u.path), 48));
+    }
+    let gone = user.user_items.pop().unwrap();
+    let catalog = CatalogBuilder::new().build();
+    let t = Instant::now();
+    prune_icons(&mut icons, &mut asked, icon_keep(&catalog, &user.user_items));
+    let took = t.elapsed();
+    assert_eq!(icons.len(), 1999, "every remaining user item keeps its icon");
+    assert!(!icons.contains_key(&(EntryKey::for_user_item(&gone.path), 48)), "the removed item's icon is dropped");
+    assert!(took < Duration::from_millis(250), "pruning 2,000 icons took {took:?}");
 }
 
 /// Finding 12: every spelling of one data folder gives one single-instance name.

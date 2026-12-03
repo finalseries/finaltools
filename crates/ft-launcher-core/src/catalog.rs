@@ -184,25 +184,28 @@ impl CatalogBuilder {
 
     /// `Ok` replaces that source's items; `Partial` replaces them too but keeps the earlier items of the files
     /// that could not be read; `Failed` and `TimedOut` keep the previous ones (REQ-27). A source never loses an
-    /// item because one of its files could not be read.
-    pub fn apply(&mut self, source: SourceId, outcome: ScanOutcome) {
-        match outcome {
-            ScanOutcome::Ok(items) => {
-                self.items.insert(source, items);
-                self.health.insert(source, SourceHealth::Fresh);
-            }
+    /// item because one of its files could not be read. Returns whether the source's items or health changed,
+    /// that is, whether a build now can differ from the one before.
+    pub fn apply(&mut self, source: SourceId, outcome: ScanOutcome) -> bool {
+        let (items, health) = match outcome {
+            ScanOutcome::Ok(items) => (Some(items), SourceHealth::Fresh),
             ScanOutcome::Partial { mut items, unreadable } => {
                 let unreadable: std::collections::HashSet<&str> = unreadable.iter().map(String::as_str).collect();
                 if let Some(old) = self.items.get(&source) {
                     items.extend(old.iter().filter(|it| it.file.as_deref().is_some_and(|f| unreadable.contains(f))).cloned());
                 }
-                self.items.insert(source, items);
-                self.health.insert(source, SourceHealth::Stale);
+                (Some(items), SourceHealth::Stale)
             }
-            ScanOutcome::Failed | ScanOutcome::TimedOut => {
-                self.health.insert(source, SourceHealth::Stale);
+            ScanOutcome::Failed | ScanOutcome::TimedOut => (None, SourceHealth::Stale),
+        };
+        let mut changed = self.health.insert(source, health) != Some(health);
+        if let Some(items) = items {
+            if self.items.get(&source) != Some(&items) {
+                self.items.insert(source, items);
+                changed = true;
             }
         }
+        changed
     }
 
     /// The items the source holds now.
