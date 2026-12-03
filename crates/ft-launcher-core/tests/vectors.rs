@@ -49,7 +49,7 @@ fn check_h(id: &str) {
         .view()
         .rows
         .iter()
-        .find(|r| &*r.entry.name.display == row.name)
+        .find(|r| *r.entry.name.display == *row.name)
         .unwrap_or_else(|| panic!("{id}: {} not found", row.name));
     assert_eq!(r.alias, None, "{id}");
     assert_eq!(r.highlights, marked_indices(&row.name, &row.marked), "{id}");

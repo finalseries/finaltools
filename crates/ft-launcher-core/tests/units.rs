@@ -70,9 +70,9 @@ fn highlight_ranges_merge() {
 
 #[test]
 fn no_length_limit() {
-    let long: String = std::iter::repeat("网易云音乐").take(50).collect();
+    let long: String = "网易云音乐".repeat(50);
     let name = IndexedName::new(&long);
-    let q: String = std::iter::repeat("wangyiyunyinyue").take(50).collect();
+    let q: String = "wangyiyunyinyue".repeat(50);
     let m = Matcher::new().match_name(&Query::parse(&q).unwrap(), &name, DETERMINED).expect("matches");
     assert_eq!(m.highlights.len(), 250);
 }
