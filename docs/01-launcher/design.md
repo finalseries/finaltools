@@ -33,7 +33,11 @@ workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate ru
   resolved, repeated and trailing separators dropped, a verbatim prefix removed, letters upper-cased one by one.
   It decides REQ-24 "same target" (SRC-12) without touching the disk.
 - **Catalog.** Each source scan returns raw items. A `CatalogBuilder`, owned by one indexer thread, keeps the
-  last good items per source; a failed or timed-out scan keeps the previous ones (REQ-27). Each build filters
+  last good items per source; a failed or timed-out scan keeps the previous ones (REQ-27). A scan that meets
+  any error partway is a failed scan, never a shorter list published as a success. The one exception is a
+  single shortcut file that cannot be read: the scan is then partial, that file keeps the item it gave before
+  (a file never read before adds nothing), the other files are taken as read, and the source counts as stale
+  and is tried again on the retry schedule. Each build filters
   (REQ-21, REQ-22), dedupes (REQ-24), analyses names and publishes an immutable `Arc<CatalogSnapshot>`. The UI
   thread only ever reads a snapshot.
 - **Dedupe.** Items group by (display name, target identity). Two display names are the same only when they
@@ -56,7 +60,11 @@ workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate ru
 
 Files are JSON with a version field, in a data folder that defaults to the per-user local application data
 folder and can be overridden on the command line (tests always override it). A file that does not parse is
-set aside and replaced by defaults; start-up never fails on it.
+set aside and replaced by defaults; start-up never fails on it. A file that exists but cannot be read is never
+replaced: the program starts from defaults, and the first successful save sets the old file aside under
+another name before writing. Saves go to a writer thread that holds at most the newest snapshot of each file;
+a failed write keeps that snapshot pending and is tried again after 1 second, doubling up to 60 seconds, and
+once more at shutdown.
 
 ## 3. Matching and ranking
 
@@ -246,11 +254,19 @@ instead of panicking.
 | Thread | Owns | Talks by |
 | --- | --- | --- |
 | UI (STA) | window, input box, hotkey, render target, `Session` | window messages; search runs here |
-| Indexer (STA) | `CatalogBuilder`, directory change watches, retry times | waits on the watches and a wake event; posts a new snapshot to the UI thread |
-| Scan workers (STA, short-lived) | one source scan | return the outcome over a channel; abandoned on a deadline |
-| Launch (STA, one per launch) | nothing lasting | posts the launch outcome |
+| Indexer | `CatalogBuilder`, directory change watches, scan and retry times | waits on the watches and a wake event; makes no file-system call of its own; posts a new snapshot to the UI thread |
+| Scan workers (STA, one per running scan) | one source scan, including its known-folder lookup and the watch it creates | send the outcome to the indexer's mailbox; at most one per source; one that misses its deadline is left to finish and its source is not scanned again until it returns |
+| Check worker (one at a time) | the existence checks of user items | sends the results to the indexer's mailbox |
+| Launch (STA, one per launch) | nothing lasting | queues the launch outcome in a mailbox and posts a message; the UI thread drains the mailbox on every message, so an outcome whose message could not be posted still arrives |
 | Icon (STA) | icon pixel cache | posts pixels to the UI thread |
-| Writer | nothing lasting | writes a temp file, then renames it over the old one |
+| Writer | the newest unsaved snapshot of each file | writes a temp file, then renames it over the old one; retries |
+| Log | a bounded queue of lines (1,000; past that the oldest are dropped and the log says how many) | the UI thread only appends; the log file starts afresh past 1 MB while running, keeping the full one as `.1` |
+| Settings watch | a change watch on the data folder | hands a changed, parsable settings file to the settings link |
+
+If the indexer cannot create its wake event, it logs it and publishes every enabled source as failed. When
+waiting on its handles fails, it drops its watches and waits on the wake event alone for 1 second, doubling
+up to 60 seconds, rescanning the sources it can no longer watch; no loop spins on a failed wait. Dropping the
+indexer stops its thread and waits for it.
 
 Stops inside the search are contained by the session (section 3). For everything else, the window procedure
 and every thread entry catch a panic, log it, and keep the process alive; a stop at any other open question
@@ -262,8 +278,18 @@ so caret, selection, clipboard and every input method behave as in any edit box.
 from the message loop before translation; during input-method composition the system delivers them as the
 process key, so they reach the input method, not the launcher (REQ-54).
 
-**Summon.** On the hotkey message: remember the foreground window, read the pointer and its monitor, place,
-show, take the foreground, focus the input, paint synchronously. Toggle and Esc on empty input give the
+**Start.** Open the data folder, then the single-instance check, then the window, then settings, user data,
+monitors and the hotkey; the known-folder lookups run later on the scan workers, so nothing slow sits before
+the hotkey is registered (PERF-04). The single-instance name is derived from the canonical data folder (links,
+`.` and `..` resolved, spelling as stored, compared without case), so every spelling of one folder gives one
+instance. A second start finds the first window and asks it to summon (REQ-07), waiting up to 10 seconds for
+it to appear. A second start that cannot hand over shows the reason in a message box and exits with code 4,
+never 0. A setup step that fails releases what the earlier steps created.
+
+**Summon.** On the hotkey message: remember the foreground window, read the pointer position that belongs to
+the hotkey message and its monitor, place, show, take the foreground, focus the input, paint synchronously.
+When the monitors cannot be listed, the system's primary work area is used; when that cannot be read either,
+it is logged and the window is not shown. Toggle and Esc on empty input give the
 foreground back to the remembered window and hide (REQ-02, REQ-04). Deactivation hides (REQ-03), except while
 the launcher's own menu, dialog or prompt is open. When the hotkey cannot be registered (it is taken by another
 program), a small notice window says so for 8 seconds without taking the focus, and the program keeps running.
@@ -284,34 +310,62 @@ is kept while hidden: releasing it gave back no measurable private memory (secti
 UI"; highlighted characters in bold and the mark colour. Colours follow the system: high contrast colours when
 high contrast is on, otherwise the app light or dark mode. Icons come from an icon thread through the shell
 item image factory; a row shows a placeholder until its icon arrives, and a missing icon stays a placeholder.
+The icon cache holds only keys of the current catalog and user items and is pruned when the catalog is
+replaced; an icon that failed is asked for again after a replacement. When resizing the render target fails,
+the target is dropped and made again.
 
 **Sources.** Start-menu folders of the current user and all users, recursively; the user and public desktop,
-top level only. Shortcut target, arguments and start directory through the shell link object; display name
-through the shell item, which applies localized names (REQ-23). Internet shortcuts: `http` and `https` links
+top level only. Shortcut target, arguments and start directory through the shell link object, every getter's
+result checked and the buffers sized from the documented limits (32,767 characters plus the terminator); a
+value that fills its buffer with no terminator is not taken. Display name through the shell item, which
+applies localized names (REQ-23). A shortcut whose data could not be read is an unreadable file (section 2).
+A failed known-folder lookup is a failed source, tried again on the retry schedule, never a source turned off.
+An error while listing the packaged apps, or reading one's name, fails that scan. Internet shortcuts: `http` and `https` links
 are dropped, app-protocol links are kept when the scheme has a registered handler (REQ-21). Packaged apps:
 the shell applications folder, an item counting as packaged when its `System.AppUserModel.PackageFamilyName`
 property is present (resolved by name at run time, since the `windows` crate has no constant for it).
 
-**Refresh (REQ-26, PERF-05).** No periodic timer while hidden. A directory change notification per shortcut
-folder (recursive for the Start menu folders, top level for the desktops). Packaged apps have no proven
-signal, so they count as unwatched; a change notification on the per-user packages folder
-(`%LOCALAPPDATA%\Packages`, a folder appears there when a packaged app is registered) is only a hint that
-rescans sooner. Any signal starts a 750 ms quiet period, then a rescan of that source only. An unwatched source
-whose last scan is older than the declared bound is rescanned on every summon and, while the window is shown,
-whenever it reaches the bound; that is what carries the bound for packaged apps. A watch whose folder goes away
-is dropped and its source rescanned, and watched again once it reads. A scan runs on a worker thread and is
-given up after 5 seconds (REQ-27). A failed source retries at 5, 10 and 20 seconds and then every 60 seconds,
-only while it is failed. No catalog cache on disk: a snapshot is published as each source finishes, and the
-empty view says entries are still loading until every source has been scanned once (REQ-28). On each summon
-the indexer also checks that user items still exist; a missing one is shown as broken.
+**Refresh (REQ-26, PERF-05).** The guarantee: while the window is shown, an entry added, changed or removed in
+a source is searchable as such within 10 seconds of the later of the change and the summon. Measured from the
+change (or the summon) to the entry being searchable in the shown window.
+
+How it is met. A directory change notification per shortcut folder (recursive for the Start menu folders, top
+level for the desktops), created by the scan worker before it reads the folder, so a change during the scan is
+not missed. Packaged apps have no proven signal, so they count as unwatched; a change notification on the
+per-user packages folder (`%LOCALAPPDATA%\Packages`, a folder appears there when a packaged app is registered)
+is only a hint that rescans sooner. A signal makes the source due 750 ms after the last change of a burst, but
+never later than 2 seconds after its first change, so a stream of changes cannot postpone the scan. Scans are
+given up after 5 seconds (REQ-27); the slowest scan measured on the test machine took 4.24 seconds (section 8),
+and the 5 seconds are taken as the worst scan time. An unwatched source is rescanned at summon when its last
+scan started more than 5 seconds ago (the bound minus the worst scan time), and while the window is shown
+whenever its last scan start reaches 5 seconds. Each source's result is published as soon as its scan
+finishes. So a watched source is scanned at most 2 seconds after a change, or right after a scan running at
+the time of the change returns (at most 5 seconds), and that scan finishes within 5 more; an unwatched source's
+next scan starts within 5 seconds of the change or the summon and finishes within 5 more. A scan that misses
+its deadline leaves the source failed, and the guarantee is not met for that source until a later scan
+succeeds. No periodic timer while hidden.
+
+A watch whose folder goes away is dropped and its source rescanned, and watched again once it reads. At most
+one scan worker runs per source; one that times out is left to finish, its last good items stay, and the
+source is not scanned again until the worker returns. A failed source retries at 5, 10 and 20 seconds and then
+every 60 seconds, only while it is failed. No catalog cache on disk: the empty view says entries are still
+loading until every source has been scanned once (REQ-28). On each summon the indexer also has the check
+worker test that user items still exist; a missing one is shown as broken. A check that hangs on a slow or
+disconnected drive holds up neither the indexer nor the scans.
 
 **Elevation.** "Run as administrator" is offered for an entry whose launch target is an executable file: a
 shortcut to one, or a user-added one. Executable means `.exe`, `.com`, `.bat` or `.cmd`, extension compared
 without case (the code owner's answer of 2026-12-03 for the last three). Not for packaged apps, protocol
 entries, documents or folders.
 
-**Do-not-disturb (WIN-10).** The module asks a `SummonGate` before summoning; it allows by default, and
-04-preferences supplies the setting.
+**Do-not-disturb (WIN-10).** The module asks a `SummonGate` before summoning. The gate is a field of the app's
+`Options`, "allow" by default, and 04-preferences supplies the setting.
+
+**Settings without a restart (REQ-60).** `SettingsLink::apply` is a thread-safe entry point that a later
+settings module calls in process; it keeps the newest settings and posts a message, and the UI thread applies
+them (a new hotkey is registered, the old one released). The module also watches its own settings file in the
+data folder: a change that parses is applied the same way; one that does not parse is logged and the file left
+as it is.
 
 ## 6. Tests
 
@@ -332,6 +386,9 @@ entries, documents or folders.
   and icon (SRC-13), a missing icon, an unreadable folder, shortcut arguments and start directory, launch
   failures, setting aside an unparsable stored file, and the indexer: a new and a removed shortcut seen within
   the bound (U-01, U-02), a folder that cannot be read (U-04), and a failed rescan keeping the old items.
+  `crates/ft-launcher-win/tests/failures.rs` drives the indexer through a fake scanner (hung scans, slow
+  existence checks, bursts of changes, an unwatched source while shown) and the storage, log, icon cache,
+  single-instance name, monitor fallback and launch mailbox through their failure paths.
 - **Desktop** (`tests/desktop.rs`, feature `desktop-tests`, run one at a time). The real binary with injected
   input. Always a temporary data folder, injected source folders (`--start-menu-user` and the like, packaged
   apps off unless the test needs them), the hotkey Ctrl+Alt+Shift+F9, and the foreground window and pointer put
@@ -343,6 +400,13 @@ entries, documents or folders.
   development machine turns injected letters into composition otherwise. The switch exists only under a cargo
   feature that the release binary does not enable, and the phase 4 measurements are taken on a build without
   it. Typing tests assert the final query; intermediate keys may show the unresolved state.
+  Desktop tests touch only what they created. Before every injected key the foreground window, and before
+  every click or drag the window under the point, must belong to a process the test started (its launchers,
+  the editor probe, or a probe copy in one of its temporary folders); otherwise the test fails and injects
+  nothing more. Every process a test starts is killed by a guard on every way out. File manager windows are
+  listed through the shell before a test, and only new ones whose folder is the test's own folder, matched by
+  full path, are closed. Shown and hidden are read from the real window; the state file is used only for what
+  the window holds, and a state that cannot be read fails the test.
 - **Needs a person.** The consent prompt (O-06, O-07), unplugging a monitor (D-07), changing scale (D-09),
   moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). They are not
   automated; the phase report gives the steps for each, and their decision logic is covered by core tests.
@@ -356,7 +420,8 @@ Declared before any measurement. A change needs a measurement that forces it.
 | --- | --- |
 | Default hotkey | `Alt+Space` |
 | Learning count for R-04 | 2 successful opens of the same entry with the same folded query |
-| PERF-05 refresh bound | 10 seconds for every source |
+| PERF-05 refresh bound | 10 seconds for every source, from the later of the change and the summon to the entry searchable in the shown window |
+| Refresh timing | quiet period 750 ms, burst cap 2 s, scan deadline and worst scan time 5 s, rescan of unwatched sources at summon and while shown after 5 s |
 | PERF-06 ceiling | average at most 0.1 % of one logical processor |
 | PERF-06 window | 600 seconds with the window hidden and no input, starting 60 seconds after the last hide |
 | PERF-06 metric | process kernel plus user time from `GetProcessTimes`, divided by wall time |
@@ -438,3 +503,22 @@ user and all four of its events register; the shell change notification on the a
 registers. Neither was tested against a real package change: developer mode is off, and installing or
 re-registering a package would change the operator's installed apps. The summon-time rescan of a stale source
 (about 0.2 s, off the UI thread) carries PERF-05 for packaged apps until a signal is proven.
+
+**Spike 4: scan times.** Each real source scanned 31 times by a release build on the test machine, one source
+at a time, to set the worst scan time that the refresh guarantee rests on.
+
+| Source | Items | p50 | p95 | Max |
+| --- | --- | --- | --- | --- |
+| Start menu, current user | 56 | 205 ms | 299 ms | 435 ms |
+| Start menu, all users | 80 | 139 ms | 351 ms | 1,474 ms |
+| Desktop, current user | 29 | 59 ms | 82 ms | 240 ms |
+| Desktop, public | 14 | 21 ms | 41 ms | 298 ms |
+| Packaged apps | 49 | 230 ms | 441 ms | 4,237 ms |
+
+The slowest scan took 4.24 seconds, so the 5-second scan deadline is taken as the worst scan time, and
+unwatched sources are rescanned once their last scan is 10 - 5 = 5 seconds old.
+
+**Spike 5: the first key after the hotkey (S-01).** The chord sent as a person presses it, then `abc` as
+Unicode characters 0, 5, 10 and 20 ms after the last key of the chord is released, 50 tries each, the editor
+probe in front before each try, on the debug build the desktop tests run: all 200 tries put `abc` in the launcher and nothing in the editor. S-01 sends
+the first character 0 ms after the release.
