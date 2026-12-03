@@ -300,6 +300,36 @@ fn a_hotkey_changed_in_the_settings_file_applies_while_running() {
     assert!(!l.shown(), "the old hotkey no longer summons");
 }
 
+/// L-07: a user file named chrome.txt, then "search local apps" turned off through the settings file while
+/// the launcher runs: `chrome` finds the user file and no longer the Start menu app (A08).
+#[test]
+fn l07_search_local_apps_off_through_the_settings_file() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let mut setup = Setup::new("l07");
+    let exe = setup.root.0.join("Apps").join("Chrome").join("chrome.exe");
+    probe_copy(&exe);
+    make_lnk(&setup.start_menu.join("Google Chrome.lnk"), &exe, "", None);
+    let file = setup.root.dir("资料").join("chrome.txt");
+    std::fs::write(&file, b"L-07").unwrap();
+    setup.write_user_data(&user_with(&[(&file, false)]));
+    let l = setup.start();
+    l.summon();
+    let before = l.search("chrome");
+    assert!(before.names().contains(&"Google Chrome") && before.names().contains(&"chrome.txt"), "L-07 before: {:?}", before.names());
+    setup.settings.search_local_apps = false;
+    setup.write_settings();
+    let mut last = Vec::new();
+    let applied = wait_until(Duration::from_secs(5), || {
+        l.clear();
+        let s = l.search("chrome");
+        last = s.names().iter().map(|n| n.to_string()).collect();
+        !last.iter().any(|n| n == "Google Chrome")
+    });
+    assert!(applied, "L-07: the Start menu app still found after the settings file turned local apps off: {last:?}");
+    assert_eq!(last, ["chrome.txt"], "L-07: the user file is still found");
+}
+
 /// D-01 on the monitor under the pointer: inside the work area, centred, W x scale wide.
 #[test]
 fn d01_pointer_monitor_placement() {
