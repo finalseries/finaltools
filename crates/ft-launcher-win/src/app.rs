@@ -1,0 +1,1291 @@
+//! The launcher window and its message loop. Window messages become session events; session effects become
+//! calls. The app state lives in a thread-local cell that is borrowed only for short, non-reentrant work: no
+//! borrow is held across a call that can send a message to one of our windows (showing, hiding, focusing,
+//! moving, menus, dialogs). A stop at an open question outside the search is caught here, logged, and costs
+//! that one action, not the process.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::Instant;
+
+use ft_launcher_core::catalog::EntryKey;
+use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PointPx, INPUT_HEIGHT_DIP};
+use ft_launcher_core::session::{
+    AllowAll, Command, Effect, Event, Key, LaunchOutcome, Line, MenuItem, Notice, Section, Session, Status,
+    SummonGate, WindowItem,
+};
+use ft_launcher_core::settings::Hotkey;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, ScreenToClient, UpdateWindow, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::dialogs::{ask_alias, modal_open, ours, pick_path, text_of, track_menu};
+use crate::icons::{self, IconReady, IconRequest};
+use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
+use crate::instance::{self, WM_SECOND_INSTANCE};
+use crate::launch::launch;
+use crate::monitors::{self, Monitors};
+use crate::render::{Marked, Renderer, Scene, SceneLine, FONT, ICON_DIP};
+use crate::sources::SourceDirs;
+use crate::storage::Store;
+use crate::theme::{self, Palette};
+use crate::util::{guarded, log, open_log, Apartment};
+
+const WM_INDEXER: u32 = WM_APP + 2;
+const WM_ICON: u32 = WM_APP + 3;
+const WM_LAUNCHED: u32 = WM_APP + 4;
+const HOTKEY_ID: i32 = 1;
+const NOTICE_CLASS: &str = "FinalTools.Notice";
+const NOTICE_TIMER: usize = 1;
+const NOTICE_MS: u32 = 8000;
+/// Where the input box sits inside the input row, in DIP.
+const EDIT_LEFT: u32 = 16;
+const EDIT_TOP: u32 = 12;
+const EDIT_HEIGHT: u32 = 32;
+const EDIT_FONT_DIP: u32 = 20;
+
+pub struct Options {
+    pub data_dir: PathBuf,
+    pub sources: SourceDirs,
+    /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
+    #[cfg(feature = "desktop-tests")]
+    pub detach_input_method: bool,
+    /// Test builds only: after every event, write what the window shows to this file.
+    #[cfg(feature = "desktop-tests")]
+    pub state_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Handles {
+    hwnd: HWND,
+    edit: HWND,
+    notice: HWND,
+}
+
+struct App {
+    session: Session,
+    store: Store,
+    monitors: Monitors,
+    gate: Box<dyn SummonGate>,
+    indexer: Indexer,
+    from_indexer: Receiver<FromIndexer>,
+    icon_tx: Sender<IconRequest>,
+    icon_rx: Receiver<IconReady>,
+    icons: HashMap<(EntryKey, u32), Option<Arc<Vec<u8>>>>,
+    icons_asked: HashSet<(EntryKey, u32)>,
+    renderer: Option<Renderer>,
+    palette: Palette,
+    edit_brush: HBRUSH,
+    font: HFONT,
+    font_dpi: u32,
+    previous: HWND,
+    start: Instant,
+    /// Where the next item menu opens: at the pointer after a right-click, else under the selected row.
+    menu_at_pointer: bool,
+    notice: String,
+    detach_input_method: bool,
+    #[cfg(feature = "desktop-tests")]
+    state_file: Option<PathBuf>,
+    #[cfg(feature = "desktop-tests")]
+    menu_open: Option<Vec<String>>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static H: Cell<Handles> = Cell::new(Handles::default());
+    /// Set while the launcher itself changes the input text, so the change is not reported back.
+    static SUPPRESS: Cell<bool> = const { Cell::new(false) };
+    /// Set while the launcher itself places the window, so the system's suggested DPI rectangle is ignored.
+    static POSITIONING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` on the app state. The borrow ends when `f` returns; `f` must not call anything that can send a
+/// message to one of our windows.
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(f),
+        Err(_) => {
+            log("app state was already borrowed; event dropped");
+            None
+        }
+    })
+}
+
+fn handles() -> Handles {
+    H.with(|h| h.get())
+}
+
+fn px(dpi: u32, dip: u32) -> i32 {
+    ft_launcher_core::placement::Dpi(dpi).px(dip)
+}
+
+/// Runs the launcher until its window is closed. Returns the process exit code.
+pub fn run(opts: Options) -> i32 {
+    // SAFETY: set once, before any window exists (WIN-01).
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let _apartment = Apartment::enter();
+    let Ok(store) = Store::open(&opts.data_dir) else { return 2 };
+    open_log(&opts.data_dir);
+    let Some(_instance) = instance::acquire(&opts.data_dir) else {
+        log("another launcher runs on this data folder; handed over");
+        return 0;
+    };
+    let settings = store.load_settings();
+    let user = store.load_user_data();
+    let monitors = monitors::enumerate();
+    let session = Session::new(settings.clone(), user, monitors.infos.clone());
+
+    let Some(h) = guarded("window creation", || create_windows(&opts)).flatten() else {
+        log("the launcher window could not be created");
+        return 3;
+    };
+    H.with(|c| c.set(h));
+    #[cfg(feature = "desktop-tests")]
+    let detach = opts.detach_input_method;
+    #[cfg(not(feature = "desktop-tests"))]
+    let detach = false;
+    if detach {
+        // SAFETY: detaching the input method from our own edit control.
+        unsafe {
+            windows::Win32::UI::Input::Ime::ImmAssociateContext(h.edit, windows::Win32::UI::Input::Ime::HIMC::default());
+        }
+    }
+    let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
+    let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
+    let palette = theme::current();
+    let app = App {
+        session,
+        store,
+        monitors,
+        gate: Box::new(AllowAll),
+        indexer,
+        from_indexer,
+        icon_tx,
+        icon_rx,
+        icons: HashMap::new(),
+        icons_asked: HashSet::new(),
+        renderer: Renderer::new().map_err(|e| log(&format!("renderer: {e}"))).ok(),
+        palette,
+        // SAFETY: a brush owned by the app and deleted when replaced.
+        edit_brush: unsafe { CreateSolidBrush(palette.background.colorref()) },
+        font: HFONT::default(),
+        font_dpi: 0,
+        previous: HWND::default(),
+        start: Instant::now(),
+        menu_at_pointer: false,
+        notice: String::new(),
+        detach_input_method: detach,
+        #[cfg(feature = "desktop-tests")]
+        state_file: opts.state_file.clone(),
+        #[cfg(feature = "desktop-tests")]
+        menu_open: None,
+    };
+    APP.with(|c| *c.borrow_mut() = Some(app));
+    // SAFETY: plain query on our window.
+    set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
+    let user_items = user_item_paths();
+    with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
+    apply(Effect::RegisterHotkey(settings.hotkey));
+
+    let mut msg = MSG::default();
+    // SAFETY: the standard message loop of this thread.
+    unsafe {
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0).0;
+            if r <= 0 {
+                break;
+            }
+            if guarded("key handling", || pre_translate(&msg)).unwrap_or(false) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // Dropping the app finishes every pending write.
+    let app = APP.with(|c| c.borrow_mut().take());
+    drop(app);
+    0
+}
+
+fn create_windows(opts: &Options) -> Option<Handles> {
+    // SAFETY: class registration and window creation for this thread; strings outlive the calls.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let class = HSTRING::from(instance::CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hCursor: cursor,
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return None;
+        }
+        let notice_class = HSTRING::from(NOTICE_CLASS);
+        let nc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(notice_proc),
+            hInstance: instance,
+            hCursor: cursor,
+            lpszClassName: PCWSTR(notice_class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&nc);
+        let title = HSTRING::from(instance::window_title(&opts.data_dir));
+        // A tool window has no taskbar button and no Alt+Tab entry (REQ-09).
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            &class,
+            &title,
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            640,
+            56,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            16,
+            12,
+            608,
+            32,
+            Some(hwnd),
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+        let notice = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            &notice_class,
+            w!("FinalTools"),
+            WS_POPUP | WS_BORDER,
+            0,
+            0,
+            100,
+            40,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+        Some(Handles { hwnd, edit, notice })
+    }
+}
+
+/// Paths of the user items, for the existence check the indexer makes (REQ-32).
+fn user_item_paths() -> Vec<(EntryKey, String)> {
+    with(|a| a.session.user().user_items.iter().map(|u| (EntryKey::for_user_item(&u.path), u.path.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// One event through the session, then its effects, in order. A stop at an open question while the session
+/// handles the event is caught and logged; the session was left as it was.
+fn dispatch(event: Event) {
+    let effects = with(|a| {
+        let now = a.start.elapsed().as_millis() as u64;
+        guarded("session event", || a.session.handle(now, event))
+    })
+    .flatten()
+    .unwrap_or_default();
+    for e in effects {
+        if guarded("effect", || apply(e)).is_none() {
+            break;
+        }
+    }
+    write_test_state();
+}
+
+fn apply(effect: Effect) {
+    let h = handles();
+    match effect {
+        Effect::Show { placement, text } => {
+            // SAFETY: plain query.
+            let fg = unsafe { GetForegroundWindow() };
+            with(|a| {
+                if !ours(fg) {
+                    a.previous = fg;
+                }
+            });
+            set_text(&text);
+            place(placement);
+            // SAFETY: showing, activating and focusing our own window; no borrow is held.
+            unsafe {
+                let _ = ShowWindow(h.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(h.hwnd);
+                let _ = SetFocus(Some(h.edit));
+                let n = text.encode_utf16().count();
+                SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+            }
+            ask_icons();
+            let user_items = user_item_paths();
+            with(|a| {
+                a.indexer.send(ToIndexer::Shown(true));
+                a.indexer.send(ToIndexer::Summoned { user_items });
+            });
+            // SAFETY: painting our own window now, so the first frame is complete when it appears.
+            unsafe {
+                let _ = InvalidateRect(Some(h.hwnd), None, false);
+                let _ = UpdateWindow(h.hwnd);
+            }
+        }
+        Effect::Hide { restore_previous } => {
+            let previous = with(|a| {
+                a.indexer.send(ToIndexer::Shown(false));
+                a.previous
+            })
+            .unwrap_or_default();
+            // SAFETY: handing the foreground on and hiding our own window; no borrow is held.
+            unsafe {
+                if restore_previous {
+                    if IsWindow(Some(previous)).as_bool() {
+                        let _ = SetForegroundWindow(previous);
+                    }
+                } else {
+                    // The entry about to be opened may take the foreground (REQ-77).
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                let _ = ShowWindow(h.hwnd, SW_HIDE);
+            }
+        }
+        Effect::SetText(text) => set_text(&text),
+        Effect::Redraw => {
+            if let Some(p) = with(|a| a.session.placement().copied()).flatten() {
+                resize(p);
+            }
+            ask_icons();
+            // SAFETY: invalidating our own window.
+            unsafe {
+                let _ = InvalidateRect(Some(h.hwnd), None, false);
+            }
+        }
+        Effect::Move(p) => {
+            place(p);
+            // SAFETY: as above.
+            unsafe {
+                let _ = InvalidateRect(Some(h.hwnd), None, false);
+            }
+        }
+        Effect::Launch { ticket, request } => {
+            let hwnd = h.hwnd.0 as isize;
+            let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || {
+                let _apartment = Apartment::enter();
+                let outcome = guarded("launch", || launch(&request)).unwrap_or(LaunchOutcome::Failed);
+                let code = match outcome {
+                    LaunchOutcome::Started => 0,
+                    LaunchOutcome::Failed => 1,
+                    LaunchOutcome::Cancelled => 2,
+                };
+                // SAFETY: posting to our window.
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_LAUNCHED, WPARAM(ticket as usize), LPARAM(code));
+                }
+            });
+            if spawned.is_err() {
+                dispatch(Event::LaunchFinished { ticket, outcome: LaunchOutcome::Failed });
+            }
+        }
+        Effect::ShowMenu { key, items } => {
+            let labels: Vec<String> = items.iter().map(item_label).collect();
+            let at = menu_point();
+            let chosen = show_menu(&labels, at);
+            if let Some(i) = chosen {
+                dispatch(Event::MenuChosen { key, item: items[i].clone() });
+            }
+            after_modal();
+        }
+        Effect::ShowWindowMenu(items) => {
+            let labels: Vec<String> = items.iter().map(|i| window_label(*i).to_string()).collect();
+            let at = pointer();
+            if let Some(i) = show_menu(&labels, at) {
+                dispatch(Event::WindowMenuChosen(items[i]));
+            }
+            after_modal();
+        }
+        Effect::AskAlias { key, name } => {
+            let (dpi, font, detach) = with(|a| (a.font_dpi, a.font, a.detach_input_method)).unwrap_or((96, HFONT::default(), false));
+            if let Some(alias) = ask_alias(h.hwnd, &name, dpi, font, detach) {
+                dispatch(Event::Command(Command::AddAlias { key, alias }));
+            }
+            after_modal();
+        }
+        Effect::PickPath { folder } => {
+            if let Some(path) = pick_path(h.hwnd, folder) {
+                dispatch(Event::Command(Command::AddUserItem { path, is_dir: folder }));
+            }
+            after_modal();
+        }
+        Effect::Notify(n) => show_notice(&notice_text(&n)),
+        Effect::RegisterHotkey(hk) => {
+            // SAFETY: (re)registering our own hotkey on our window.
+            let ok = unsafe {
+                let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
+                RegisterHotKey(Some(h.hwnd), HOTKEY_ID, modifiers(hk), u32::from(hk.virtual_key)).is_ok()
+            };
+            log(&format!("hotkey {} registered: {ok}", hotkey_text(hk)));
+            dispatch(Event::HotkeyRegistered { ok });
+        }
+        Effect::SaveSettings => {
+            with(|a| a.store.save_settings(a.session.settings()));
+        }
+        Effect::SaveUserData => {
+            with(|a| a.store.save_user_data(a.session.user()));
+        }
+    }
+}
+
+fn show_menu(labels: &[String], at: POINT) -> Option<usize> {
+    #[cfg(feature = "desktop-tests")]
+    {
+        with(|a| a.menu_open = Some(labels.to_vec()));
+        write_test_state();
+    }
+    let chosen = track_menu(handles().hwnd, labels, at);
+    #[cfg(feature = "desktop-tests")]
+    with(|a| a.menu_open = None);
+    chosen
+}
+
+/// After a menu, prompt or dialog: back to the input box, or hidden when the user went to another application
+/// meanwhile (REQ-03).
+fn after_modal() {
+    let h = handles();
+    // SAFETY: plain queries and focusing our own control.
+    unsafe {
+        if !IsWindowVisible(h.hwnd).as_bool() {
+            return;
+        }
+        if ours(GetForegroundWindow()) {
+            let _ = SetFocus(Some(h.edit));
+        } else {
+            dispatch(Event::Deactivated);
+        }
+    }
+}
+
+fn modifiers(hk: Hotkey) -> HOT_KEY_MODIFIERS {
+    let mut m = MOD_NOREPEAT;
+    if hk.ctrl {
+        m |= MOD_CONTROL;
+    }
+    if hk.alt {
+        m |= MOD_ALT;
+    }
+    if hk.shift {
+        m |= MOD_SHIFT;
+    }
+    if hk.win {
+        m |= MOD_WIN;
+    }
+    m
+}
+
+pub fn hotkey_text(hk: Hotkey) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (on, name) in [(hk.ctrl, "Ctrl"), (hk.alt, "Alt"), (hk.shift, "Shift"), (hk.win, "Win")] {
+        if on {
+            parts.push(name.into());
+        }
+    }
+    let vk = hk.virtual_key;
+    parts.push(match vk {
+        0x20 => "Space".into(),
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => format!("0x{vk:02X}"),
+    });
+    parts.join("+")
+}
+
+fn notice_text(n: &Notice) -> String {
+    match n {
+        Notice::HotkeyUnavailable(hk) => format!(
+            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出输入窗。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
+            hotkey_text(*hk)
+        ),
+        Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
+    }
+}
+
+fn item_label(item: &MenuItem) -> String {
+    match item {
+        MenuItem::OpenLocation => "打开所在位置".into(),
+        MenuItem::RunAsAdmin => "以管理员身份运行".into(),
+        MenuItem::Pin => "固定".into(),
+        MenuItem::Unpin => "取消固定".into(),
+        MenuItem::RemoveFromRecents => "从最近区移除".into(),
+        MenuItem::RemoveUserItem => "移除条目".into(),
+        MenuItem::AddAlias => "添加别名…".into(),
+        MenuItem::RemoveAlias(a) => format!("移除别名「{a}」"),
+    }
+}
+
+fn window_label(item: WindowItem) -> &'static str {
+    match item {
+        WindowItem::AddFile => "添加文件…",
+        WindowItem::AddFolder => "添加文件夹…",
+        WindowItem::ClearHistory => "清空使用历史",
+    }
+}
+
+fn pointer() -> POINT {
+    let mut pt = POINT::default();
+    // SAFETY: plain query.
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+/// At the pointer after a right-click; under the selected row after the keyboard.
+fn menu_point() -> POINT {
+    let h = handles();
+    let (at_pointer, slot, placement) = with(|a| {
+        let v = a.session.view();
+        let slot = v.selected.and_then(|r| v.lines.iter().position(|l| *l == Line::Row(r))).map(|l| l.saturating_sub(v.top));
+        (a.menu_at_pointer, slot, a.session.placement().copied())
+    })
+    .unwrap_or((true, None, None));
+    match (at_pointer, slot, placement) {
+        (false, Some(s), Some(p)) => {
+            let (_, bottom) = slot_rect(&p, s);
+            let mut pt = POINT { x: px(p.dpi.0, 60), y: bottom };
+            // SAFETY: converting a point of our own window.
+            unsafe {
+                let _ = ClientToScreen(h.hwnd, &mut pt);
+            }
+            pt
+        }
+        _ => pointer(),
+    }
+}
+
+fn set_text(text: &str) {
+    let h = handles();
+    if text_of(h.edit) == text {
+        return;
+    }
+    SUPPRESS.with(|s| s.set(true));
+    // SAFETY: setting the text of our own control; the change notification is suppressed.
+    unsafe {
+        let _ = SetWindowTextW(h.edit, &HSTRING::from(text));
+        let n = text.encode_utf16().count();
+        SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+    }
+    SUPPRESS.with(|s| s.set(false));
+}
+
+/// Result lines shown now: from the first visible one, at most as many as the placement allows.
+fn shown_lines(a: &App) -> usize {
+    let v = a.session.view();
+    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
+    v.lines.len().saturating_sub(v.top).min(max)
+}
+
+fn place(p: ft_launcher_core::placement::Placement) {
+    let h = handles();
+    let n = with(|a| shown_lines(a)).unwrap_or(1);
+    let height = window_height(&p, n);
+    POSITIONING.with(|c| c.set(true));
+    // SAFETY: moving our own windows; no borrow is held.
+    unsafe {
+        let _ = SetWindowPos(h.hwnd, Some(HWND_TOPMOST), p.x, p.y, p.width, height, SWP_NOACTIVATE);
+    }
+    POSITIONING.with(|c| c.set(false));
+    set_edit_font(p.dpi.0);
+    layout_edit(p.width, p.dpi.0);
+}
+
+fn resize(p: ft_launcher_core::placement::Placement) {
+    let h = handles();
+    let n = with(|a| shown_lines(a)).unwrap_or(1);
+    let mut rc = RECT::default();
+    // SAFETY: plain query and resizing our own window.
+    unsafe {
+        let _ = GetWindowRect(h.hwnd, &mut rc);
+        let height = window_height(&p, n);
+        if rc.bottom - rc.top != height {
+            let _ = SetWindowPos(h.hwnd, None, 0, 0, rc.right - rc.left, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+fn layout_edit(width: i32, dpi: u32) {
+    let h = handles();
+    // SAFETY: moving our own control.
+    unsafe {
+        let _ = SetWindowPos(
+            h.edit,
+            None,
+            px(dpi, EDIT_LEFT),
+            px(dpi, EDIT_TOP),
+            width - 2 * px(dpi, EDIT_LEFT),
+            px(dpi, EDIT_HEIGHT),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// The input box font for this DPI, made again only when the DPI changes.
+fn set_edit_font(dpi: u32) {
+    let h = handles();
+    let made = with(|a| {
+        if a.font_dpi == dpi && !a.font.is_invalid() {
+            return None;
+        }
+        // SAFETY: a font owned by the app; the old one is deleted after the control lets go of it.
+        let font = unsafe {
+            CreateFontW(
+                -px(dpi, EDIT_FONT_DIP),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                FONT,
+            )
+        };
+        let old = std::mem::replace(&mut a.font, font);
+        a.font_dpi = dpi;
+        Some((font, old))
+    })
+    .flatten();
+    if let Some((font, old)) = made {
+        // SAFETY: handing our control the new font, then deleting the old one.
+        unsafe {
+            SendMessageW(h.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            if !old.is_invalid() {
+                let _ = DeleteObject(old.into());
+            }
+        }
+    }
+}
+
+/// Asks the icon thread for the icons of the rows on screen that are not known yet.
+fn ask_icons() {
+    let h = handles();
+    // SAFETY: plain query.
+    let dpi = unsafe { GetDpiForWindow(h.hwnd) }.max(96);
+    let size = px(dpi, ICON_DIP) as u32;
+    with(|a| {
+        let v = a.session.view();
+        let n = shown_lines(a);
+        for line in v.lines.iter().skip(v.top).take(n) {
+            if let Line::Row(r) = line {
+                let e = &v.rows[*r].entry;
+                let k = (e.key.clone(), size);
+                if !a.icons.contains_key(&k) && a.icons_asked.insert(k.clone()) {
+                    let _ = a.icon_tx.send(IconRequest { key: k.0, source: icons::source_of(e), px: size });
+                }
+            }
+        }
+    });
+}
+
+fn scene(a: &App, dpi: u32) -> Scene {
+    let v = a.session.view();
+    let icon_px = px(dpi, ICON_DIP) as u32;
+    let n = shown_lines(a);
+    let mut lines = Vec::with_capacity(n);
+    for line in v.lines.iter().skip(v.top).take(n) {
+        lines.push(match line {
+            Line::Header(Section::Pinned) => SceneLine::Header("固定".into()),
+            Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
+            Line::Header(Section::Results) => SceneLine::Header(String::new()),
+            Line::Status(s) => SceneLine::Status(status_text(*s)),
+            Line::Row(r) => {
+                let row = &v.rows[*r];
+                let e = &row.entry;
+                let detail = e.detail.clone();
+                let (name, second) = match &row.alias {
+                    Some(alias) => {
+                        let mut text = format!("别名：{alias}");
+                        let shift = "别名：".chars().count() as u32;
+                        if let Some(d) = &detail {
+                            text.push_str("  ·  ");
+                            text.push_str(d);
+                        }
+                        let marks = row.highlights.iter().map(|m| m + shift).collect();
+                        (Marked { text: e.name.display.to_string(), marks: Vec::new() }, Some(Marked { text, marks }))
+                    }
+                    None => (
+                        Marked { text: e.name.display.to_string(), marks: row.highlights.clone() },
+                        detail.map(|d| Marked { text: d, marks: Vec::new() }),
+                    ),
+                };
+                SceneLine::Row {
+                    selected: v.selected == Some(*r),
+                    name,
+                    second,
+                    flag: e.broken.then(|| "（已失效）".to_string()),
+                    icon: a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten(),
+                    icon_px,
+                }
+            }
+        });
+    }
+    Scene { palette: a.palette, dpi, lines }
+}
+
+pub fn status_text(s: Status) -> String {
+    let loading = |l: bool| if l { "（部分条目仍在加载）" } else { "" };
+    match s {
+        Status::NoMatch { loading: l } => format!("没有匹配的条目{}", loading(l)),
+        Status::Guide { loading: l } => format!("输入名称、拼音或首字母来搜索{}", loading(l)),
+        Status::Unresolved => "这个输入的结果取决于规格中尚未确定的规则，暂不显示结果".into(),
+    }
+}
+
+/// Whether an input method holds uncommitted text in the input box (REQ-54).
+fn composing(edit: HWND) -> bool {
+    // SAFETY: the input context is released right after the query.
+    unsafe {
+        let imc = ImmGetContext(edit);
+        if imc.is_invalid() {
+            return false;
+        }
+        let n = ImmGetCompositionStringW(imc, GCS_COMPSTR, None, 0);
+        let _ = ImmReleaseContext(edit, imc);
+        n > 0
+    }
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: plain query.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+/// The item menu of the selected row from the keyboard.
+fn row_menu_from_keyboard() {
+    let selected = with(|a| {
+        a.menu_at_pointer = false;
+        a.session.view().selected
+    })
+    .flatten();
+    if let Some(r) = selected {
+        dispatch(Event::RowMenu(r));
+    }
+}
+
+/// Keys the launcher takes before the input box sees them. During composition the input method gets the
+/// keys: the system then reports them as the process key, and the composition check covers the rest.
+fn pre_translate(msg: &MSG) -> bool {
+    let h = handles();
+    if msg.hwnd != h.edit {
+        return false;
+    }
+    let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
+    match msg.message {
+        WM_KEYDOWN => {
+            let key = match vk {
+                VK_UP => Some(Key::Up),
+                VK_DOWN => Some(Key::Down),
+                VK_RETURN => Some(Key::Enter),
+                VK_ESCAPE => Some(Key::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let composing = composing(h.edit);
+                dispatch(Event::Key { key, composing });
+                return !composing;
+            }
+            if vk == VK_APPS {
+                row_menu_from_keyboard();
+                return true;
+            }
+            if vk.0 == u16::from(b'M') && key_down(VK_CONTROL.0) && !key_down(VK_SHIFT.0) {
+                dispatch(Event::WindowMenu);
+                return true;
+            }
+            false
+        }
+        WM_KEYUP => vk == VK_APPS,
+        WM_SYSKEYDOWN if vk == VK_F10 && key_down(VK_SHIFT.0) => {
+            row_menu_from_keyboard();
+            true
+        }
+        WM_SYSKEYUP => vk == VK_F10,
+        _ => false,
+    }
+}
+
+fn refresh_monitors() {
+    let now = monitors::enumerate();
+    let changed = with(|a| {
+        if a.monitors != now {
+            a.monitors = now.clone();
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if changed {
+        dispatch(Event::MonitorsChanged(now.infos));
+    }
+}
+
+fn on_hotkey() {
+    refresh_monitors();
+    let h = handles();
+    // SAFETY: plain queries.
+    let (visible, focused) = unsafe {
+        let visible = IsWindowVisible(h.hwnd).as_bool();
+        (visible, visible && ours(GetForegroundWindow()))
+    };
+    let Some((at, allowed)) = with(|a| (a.monitors.place_input(), a.gate.allows_summon())) else { return };
+    if !visible && !allowed {
+        return;
+    }
+    dispatch(Event::Hotkey { focused, at });
+}
+
+/// The visible result line under a point of the client area.
+fn row_at(y: i32) -> Option<usize> {
+    with(|a| {
+        let p = a.session.placement()?;
+        let v = a.session.view();
+        let slot = slot_at(p, y)?;
+        if slot >= shown_lines(a) {
+            return None;
+        }
+        match v.lines.get(v.top + slot)? {
+            Line::Row(r) => Some(*r),
+            _ => None,
+        }
+    })
+    .flatten()
+}
+
+fn client_y(lp: LPARAM) -> i32 {
+    ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32
+}
+
+fn paint(hwnd: HWND) {
+    // SAFETY: plain query.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let Some((scene, renderer)) = with(|a| (scene(a, dpi), a.renderer.take())) else { return };
+    if let Some(mut r) = renderer {
+        r.paint(hwnd, &scene);
+        with(|a| a.renderer = Some(r));
+    }
+}
+
+fn drain_indexer() {
+    let (catalog, checked) = with(|a| {
+        let mut catalog = None;
+        let mut checked = Vec::new();
+        while let Ok(m) = a.from_indexer.try_recv() {
+            match m {
+                FromIndexer::Catalog(c) => catalog = Some(c),
+                FromIndexer::UserItems(list) => checked.push(list),
+            }
+        }
+        (catalog, checked)
+    })
+    .unwrap_or_default();
+    if let Some(c) = catalog {
+        dispatch(Event::CatalogReady(c));
+    }
+    for list in checked {
+        dispatch(Event::UserItemsChecked(list));
+    }
+}
+
+fn drain_icons() {
+    with(|a| {
+        while let Ok(r) = a.icon_rx.try_recv() {
+            a.icons.insert((r.key, r.px), r.pixels.map(Arc::new));
+        }
+    });
+    // SAFETY: invalidating our own window.
+    unsafe {
+        let _ = InvalidateRect(Some(handles().hwnd), None, false);
+    }
+}
+
+fn refresh_palette() {
+    let palette = theme::current();
+    let changed = with(|a| {
+        if a.palette == palette {
+            return false;
+        }
+        a.palette = palette;
+        // SAFETY: replacing a brush the app owns.
+        unsafe {
+            let old = std::mem::replace(&mut a.edit_brush, CreateSolidBrush(palette.background.colorref()));
+            let _ = DeleteObject(old.into());
+        }
+        true
+    })
+    .unwrap_or(false);
+    if changed {
+        let h = handles();
+        // SAFETY: invalidating our own windows.
+        unsafe {
+            let _ = InvalidateRect(Some(h.hwnd), None, false);
+            let _ = InvalidateRect(Some(h.edit), None, true);
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = guarded("window message", || on_message(hwnd, msg, wp, lp)).flatten();
+    match handled {
+        Some(r) => r,
+        // SAFETY: default handling of a message for our window.
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// `Some` when the launcher handled the message itself.
+fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let h = handles();
+    match msg {
+        WM_HOTKEY => {
+            on_hotkey();
+            Some(LRESULT(0))
+        }
+        WM_SECOND_INSTANCE => {
+            refresh_monitors();
+            if let Some(at) = with(|a| a.monitors.place_input()) {
+                dispatch(Event::SecondInstance { at });
+            }
+            Some(LRESULT(0))
+        }
+        WM_ACTIVATE => {
+            let inactive = (wp.0 & 0xFFFF) as u32 == WA_INACTIVE;
+            if inactive && !modal_open() && !ours(HWND(lp.0 as *mut _)) {
+                dispatch(Event::Deactivated);
+            }
+            None
+        }
+        WM_COMMAND => {
+            let code = ((wp.0 >> 16) & 0xFFFF) as u32;
+            if code == EN_CHANGE && lp.0 == h.edit.0 as isize && !SUPPRESS.with(|s| s.get()) {
+                dispatch(Event::TextChanged(text_of(h.edit)));
+            }
+            Some(LRESULT(0))
+        }
+        WM_CTLCOLOREDIT => {
+            let (palette, brush) = with(|a| (a.palette, a.edit_brush))?;
+            let hdc = HDC(wp.0 as *mut _);
+            // SAFETY: colouring the device context the control hands us.
+            unsafe {
+                SetTextColor(hdc, palette.text.colorref());
+                SetBkColor(hdc, palette.background.colorref());
+            }
+            Some(LRESULT(brush.0 as isize))
+        }
+        WM_NCHITTEST => {
+            // The input row outside the input box moves the window (REQ-11).
+            let mut pt = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: client_y(lp) };
+            // SAFETY: plain conversions on our window.
+            let dpi = unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+                GetDpiForWindow(hwnd).max(96)
+            };
+            Some(LRESULT(if pt.y < px(dpi, INPUT_HEIGHT_DIP) { HTCAPTION as isize } else { HTCLIENT as isize }))
+        }
+        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_CONTEXTMENU | WM_RBUTTONDOWN => Some(LRESULT(0)),
+        WM_NCRBUTTONUP => {
+            with(|a| a.menu_at_pointer = true);
+            dispatch(Event::WindowMenu);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            if let Some(r) = row_at(client_y(lp)) {
+                dispatch(Event::RowClicked(r));
+            }
+            Some(LRESULT(0))
+        }
+        WM_RBUTTONUP => {
+            with(|a| a.menu_at_pointer = true);
+            match row_at(client_y(lp)) {
+                Some(r) => dispatch(Event::RowMenu(r)),
+                None => dispatch(Event::WindowMenu),
+            }
+            Some(LRESULT(0))
+        }
+        WM_EXITSIZEMOVE => {
+            let mut rc = RECT::default();
+            // SAFETY: plain query.
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut rc);
+            }
+            refresh_monitors();
+            if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
+                dispatch(Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor });
+            }
+            Some(LRESULT(0))
+        }
+        WM_DPICHANGED => {
+            let dpi = (wp.0 & 0xFFFF) as u32;
+            if !POSITIONING.with(|c| c.get()) {
+                // Dragged onto a monitor with another scale: take the system's size until the drag ends (WIN-03).
+                // SAFETY: the system passes a rectangle valid for this message.
+                unsafe {
+                    let r = *(lp.0 as *const RECT);
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            set_edit_font(dpi);
+            let mut rc = RECT::default();
+            // SAFETY: plain query and invalidation on our window.
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut rc);
+                layout_edit(rc.right - rc.left, dpi);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            Some(LRESULT(0))
+        }
+        WM_DISPLAYCHANGE => {
+            refresh_monitors();
+            None
+        }
+        WM_SETTINGCHANGE => {
+            refresh_monitors();
+            refresh_palette();
+            None
+        }
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            refresh_palette();
+            None
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: the paint cycle of our window.
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                paint(hwnd);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_INDEXER => {
+            drain_indexer();
+            Some(LRESULT(0))
+        }
+        WM_ICON => {
+            drain_icons();
+            Some(LRESULT(0))
+        }
+        WM_LAUNCHED => {
+            let outcome = match lp.0 {
+                0 => LaunchOutcome::Started,
+                2 => LaunchOutcome::Cancelled,
+                _ => LaunchOutcome::Failed,
+            };
+            dispatch(Event::LaunchFinished { ticket: wp.0 as u64, outcome });
+            Some(LRESULT(0))
+        }
+        WM_CLOSE => {
+            // SAFETY: destroying our own windows on request.
+            unsafe {
+                let _ = DestroyWindow(h.notice);
+                let _ = DestroyWindow(hwnd);
+            }
+            Some(LRESULT(0))
+        }
+        WM_DESTROY => {
+            // SAFETY: ends this thread's message loop.
+            unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ notice
+
+/// A notice (REQ-05, REQ-74): a small window that does not take the focus, near the bottom of the monitor
+/// under the pointer, gone after a few seconds or on a click.
+fn show_notice(text: &str) {
+    let h = handles();
+    log(&format!("notice: {text}"));
+    let (mons, font) = match with(|a| {
+        a.notice = text.to_string();
+        (a.monitors.clone(), a.font)
+    }) {
+        Some(v) => v,
+        None => return,
+    };
+    let at = mons.place_input();
+    let Some(m) = mons.infos.get(at.pointer_monitor).or(mons.infos.first()) else { return };
+    let dpi = m.dpi.0;
+    let width = px(dpi, 480).min(m.work.width());
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT { left: 0, top: 0, right: width - 2 * px(dpi, 16), bottom: 0 };
+    // SAFETY: measuring and showing our own notice window.
+    unsafe {
+        let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(h.notice));
+        let old = SelectObject(hdc, font.into());
+        let mut buf = wide.clone();
+        DrawTextW(hdc, &mut buf, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(hdc, old);
+        windows::Win32::Graphics::Gdi::ReleaseDC(Some(h.notice), hdc);
+        let height = rc.bottom + 2 * px(dpi, 12);
+        let x = m.work.left + (m.work.width() - width) / 2;
+        let y = m.work.bottom - height - px(dpi, 24);
+        let _ = SetWindowPos(h.notice, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(Some(h.notice), None, true);
+        SetTimer(Some(h.notice), NOTICE_TIMER, NOTICE_MS, None);
+    }
+    write_test_state();
+}
+
+unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = guarded("notice message", || on_notice(hwnd, msg)).flatten();
+    match handled {
+        Some(r) => r,
+        // SAFETY: default handling of a message for our window.
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn hide_notice(hwnd: HWND) {
+    with(|a| a.notice.clear());
+    // SAFETY: hiding our own window and stopping its timer.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), NOTICE_TIMER);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    write_test_state();
+}
+
+fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
+    match msg {
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_TIMER | WM_LBUTTONUP => {
+            hide_notice(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_PAINT => {
+            let (text, palette, font) = with(|a| (a.notice.clone(), a.palette, a.font))?;
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: the paint cycle of our window with objects the app owns.
+            unsafe {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let brush = CreateSolidBrush(palette.background.colorref());
+                FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(brush.into());
+                let old = SelectObject(hdc, font.into());
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, palette.text.colorref());
+                let mut r = RECT { left: px(dpi, 16), top: px(dpi, 12), right: rc.right - px(dpi, 16), bottom: rc.bottom - px(dpi, 12) };
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(hdc, &mut wide, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                SelectObject(hdc, old);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------- test state
+
+/// Test builds only: what the window shows, one fact per line, for the desktop tests to read.
+#[cfg(feature = "desktop-tests")]
+fn write_test_state() {
+    let h = handles();
+    // SAFETY: plain queries on our windows.
+    let (visible, rect) = unsafe {
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(h.hwnd, &mut rc);
+        (IsWindowVisible(h.hwnd).as_bool(), rc)
+    };
+    let Some((path, text)) = with(|a| {
+        let path = a.state_file.clone()?;
+        let v = a.session.view();
+        let mut out = String::new();
+        out.push_str(&format!("visible\t{}\n", u8::from(visible)));
+        out.push_str(&format!("text\t{}\n", a.session.text()));
+        out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
+        if let Some(p) = a.session.placement() {
+            out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));
+        }
+        out.push_str(&format!("selected\t{}\n", v.selected.map_or("-".to_string(), |s| s.to_string())));
+        out.push_str(&format!("top\t{}\n", v.top));
+        for line in &v.lines {
+            match line {
+                Line::Header(s) => out.push_str(&format!("header\t{s:?}\n")),
+                Line::Status(s) => out.push_str(&format!("status\t{s:?}\t{}\n", status_text(*s))),
+                Line::Row(r) => {
+                    let row = &v.rows[*r];
+                    out.push_str(&format!(
+                        "row\t{:?}\t{}\t{}\t{}\t{}\n",
+                        row.section,
+                        row.entry.name.display,
+                        row.alias.as_deref().unwrap_or(""),
+                        u8::from(row.entry.broken),
+                        row.entry.key.as_str()
+                    ));
+                }
+            }
+        }
+        if let Some(m) = &a.menu_open {
+            out.push_str(&format!("menu\t{}\n", m.join("\t")));
+        }
+        if !a.notice.is_empty() {
+            out.push_str(&format!("notice\t{}\n", a.notice));
+        }
+        out.push_str(&format!("catalog\t{}\t{}\n", a.session.catalog().entries.len(), u8::from(a.session.catalog().all_scanned())));
+        Some((path, out))
+    })
+    .flatten() else {
+        return;
+    };
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(not(feature = "desktop-tests"))]
+fn write_test_state() {}

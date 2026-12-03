@@ -10,12 +10,13 @@ description = "Windows adapters for the launcher: window, input, rendering, sour
 [dependencies]
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
 
+[features]
+# Test-only switches: no input method on the input boxes, a state file for the desktop tests.
+desktop-tests = []
+
 [dependencies.windows]
 version = "0.101"
 features = [
-    "ApplicationModel",
-    "Foundation",
-    "Foundation_Collections",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -33,6 +34,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
