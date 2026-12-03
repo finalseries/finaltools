@@ -241,14 +241,14 @@ fn check_point(x: i32, y: i32) {
 
 // ------------------------------------------------------------------------------------------------ input
 
-fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+pub fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 } },
     }
 }
 
-fn unicode_input(u: u16, up: bool) -> INPUT {
+pub fn unicode_input(u: u16, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -271,7 +271,7 @@ fn send_raw(inputs: &[INPUT]) {
 }
 
 /// Keys, after checking the foreground window.
-fn send_keys(inputs: &[INPUT]) {
+pub fn send_keys(inputs: &[INPUT]) {
     check_keys();
     send_raw(inputs);
 }
