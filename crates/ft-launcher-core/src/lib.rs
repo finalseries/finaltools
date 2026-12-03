@@ -2,4 +2,6 @@
 #![forbid(unsafe_code)]
 
 pub mod bench;
+pub mod name;
 pub mod reading;
+pub mod text;
