@@ -179,7 +179,8 @@ probe build), which also answers a `WM_MEMPROBE` message by reading itself from 
 The categories add up to within 2 MB of private bytes; the rest is not attributed. At every step the probe
 build's private bytes are within 1.5 MB of the plain build's.
 
-**Steps, before the fix.** Private bytes in MB. Plain and probe are two separate fresh processes.
+**Steps, before the fix (commit `44713f1`: the launcher of `9437420`, plus the probe in test builds only).**
+Private bytes in MB. Plain and probe are two separate fresh processes.
 
 | Step | Plain release | Probe build | Inside the probe build | Libraries the step loaded |
 | --- | --- | --- | --- | --- |
@@ -197,8 +198,8 @@ pressed W and Space, which committed `我`. Neither text matches an entry, so no
 step 5. Loaded modules charge little: 1.27 MB for all 87. The input method, the menu and the launch each cost
 under 1 MB.
 
-**What the full sequence leaves.** The probe build after the harness's whole PERF-01 to PERF-08 sequence, in
-quick mode (3 samples per timing, all 36 PERF-02 characters), hidden after use:
+**What the full sequence leaves (commit `44713f1`).** The probe build after the harness's whole PERF-01 to
+PERF-08 sequence, in quick mode (3 samples per timing, all 36 PERF-02 characters), hidden after use:
 - private bytes 38.8 MB;
 - the default heap: **29.75 MB committed for 8.91 MB in use**;
 - 26 threads, stacks 0.85 MB;
@@ -208,7 +209,8 @@ quick mode (3 samples per timing, all 36 PERF-02 characters), hidden after use:
 The default heap keeps freed memory committed, and the more the window is used, the more it keeps. That is what
 grew the 23.7 MB of the eight steps to 37.9 MB on the full run.
 
-**What was tried.** Each was measured on its own: probe build, the eight steps, private bytes at step 8
+**What was tried.** Each was a change on top of commit `44713f1`, none of them committed, and each was measured
+on its own: probe build, the eight steps, private bytes at step 8
 ("hidden again"), one run each. Repeated runs of the same build differ by up to 0.6 MB.
 
 | Released at hide | Hidden again | Kept |
@@ -236,9 +238,10 @@ returned it. The launcher now runs on the segment heap, which returns freed memo
 - a desktop test checks that the built executable carries it, and fails without the build script;
 - nothing is released at hide, and no timer runs.
 
-Results, on commit `63e6543`:
+Results before the fix, on `44713f1` (the eight steps and the quick sequence) and `9437420` (the full runs), and
+after it, on `63e6543`:
 
-| Measure | Before | After |
+| Measure | Before (`44713f1`; full runs `9437420`) | After (`63e6543`) |
 | --- | --- | --- |
 | Eight steps, hidden again: plain release / probe build | 23.70 / 27.08 MB | 23.20 / 23.37 MB |
 | Full sequence in quick mode, probe build, hidden after use | 38.84 MB (default heap 29.75 committed, 8.91 in use) | 23.44 MB (default heap 14.21 committed, 8.90 in use) |
