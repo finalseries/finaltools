@@ -158,6 +158,43 @@ fn handles() -> Handles {
     H.with(|h| h.get())
 }
 
+/// A line of the detailed trace that the desktop tests read when one fails: what the hotkey found, what showing
+/// and hiding achieved, where the activation went. Written only in test builds, so the measured launcher pays
+/// nothing for it.
+fn trace(line: impl FnOnce() -> String) {
+    #[cfg(feature = "desktop-tests")]
+    log(&line());
+    #[cfg(not(feature = "desktop-tests"))]
+    let _ = line;
+}
+
+/// A window for the trace: ours (and which), none, or another process's, by process id and class.
+fn describe(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return "none".into();
+    }
+    let h = handles();
+    if hwnd == h.hwnd {
+        return "the launcher".into();
+    }
+    if hwnd == h.notice {
+        return "the notice".into();
+    }
+    let mut pid = 0u32;
+    let mut class = [0u16; 64];
+    // SAFETY: plain queries; the buffer outlives the call.
+    let n = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetClassNameW(hwnd, &mut class)
+    };
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    if ours(hwnd) {
+        format!("our {class}")
+    } else {
+        format!("process {pid} {class}")
+    }
+}
+
 fn px(dpi: u32, dip: u32) -> i32 {
     ft_launcher_core::placement::Dpi(dpi).px(dip)
 }
@@ -309,6 +346,7 @@ impl Drop for App {
 fn drain_mailboxes() {
     let Some((outcomes, settings)) = with(|a| (a.launched.drain(), a.settings_link.take())) else { return };
     for (ticket, outcome) in outcomes {
+        log(&format!("launch {ticket}: {outcome:?}"));
         dispatch(Event::LaunchFinished { ticket, outcome });
     }
     if let Some(s) = settings {
@@ -475,10 +513,17 @@ fn apply(effect: Effect) {
             // SAFETY: showing, activating and focusing our own window; no borrow is held.
             unsafe {
                 let _ = ShowWindow(h.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(h.hwnd);
-                let _ = SetFocus(Some(h.edit));
+                let front = SetForegroundWindow(h.hwnd).as_bool();
+                let focus = SetFocus(Some(h.edit)).is_ok();
                 let n = text.encode_utf16().count();
                 SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+                trace(|| {
+                    format!(
+                        "show: visible {}, foreground taken {front}, foreground now {}, focus set {focus}",
+                        IsWindowVisible(h.hwnd).as_bool(),
+                        describe(GetForegroundWindow())
+                    )
+                });
             }
             ask_icons();
             let user_items = user_item_paths();
@@ -501,12 +546,12 @@ fn apply(effect: Effect) {
             // SAFETY: handing the foreground on and hiding our own window; no borrow is held.
             unsafe {
                 if restore_previous {
-                    if IsWindow(Some(previous)).as_bool() {
-                        let _ = SetForegroundWindow(previous);
-                    }
+                    let back = IsWindow(Some(previous)).as_bool() && SetForegroundWindow(previous).as_bool();
+                    trace(|| format!("hide: previous window {} given the foreground {back}", describe(previous)));
                 } else {
                     // The entry about to be opened may take the foreground (REQ-77).
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    trace(|| "hide: for a launch or a click elsewhere".into());
                 }
                 let _ = ShowWindow(h.hwnd, SW_HIDE);
             }
@@ -986,6 +1031,8 @@ fn refresh_monitors() {
     })
     .unwrap_or(false);
     if changed {
+        let work: Vec<String> = now.infos.iter().map(|m| format!("{:?}", m.work)).collect();
+        log(&format!("monitors: changed, work areas {}", work.join(", ")));
         dispatch(Event::MonitorsChanged(now.infos));
     }
 }
@@ -994,10 +1041,12 @@ fn on_hotkey() {
     refresh_monitors();
     let h = handles();
     // SAFETY: plain queries.
-    let (visible, focused) = unsafe {
+    let (visible, focused, fg) = unsafe {
         let visible = IsWindowVisible(h.hwnd).as_bool();
-        (visible, visible && ours(GetForegroundWindow()))
+        let fg = GetForegroundWindow();
+        (visible, visible && ours(fg), fg)
     };
+    trace(|| format!("hotkey: received, window visible {visible}, foreground {}", describe(fg)));
     // The pointer where it was when the hotkey was pressed, not where it is now (WIN-09).
     let pointer = Monitors::pointer_of_message();
     let Some((at, allowed, known)) = with(|a| (a.monitors.place_input(pointer), a.gate.allows_summon(), !a.monitors.infos.is_empty())) else { return };
@@ -1006,6 +1055,7 @@ fn on_hotkey() {
         return;
     }
     if !visible && !allowed {
+        log("hotkey: the summon gate refused");
         return;
     }
     dispatch(Event::Hotkey { focused, at });
@@ -1154,7 +1204,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_ACTIVATE => {
             let inactive = (wp.0 & 0xFFFF) as u32 == WA_INACTIVE;
-            if inactive && !modal_open() && !ours(HWND(lp.0 as *mut _)) {
+            let other = HWND(lp.0 as *mut _);
+            if inactive {
+                trace(|| format!("deactivated: to {}", describe(other)));
+            }
+            if inactive && !modal_open() && !ours(other) {
                 dispatch(Event::Deactivated);
             }
             None
@@ -1239,6 +1293,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_DISPLAYCHANGE => {
+            log("display: changed");
             refresh_monitors();
             None
         }
@@ -1339,6 +1394,7 @@ unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 fn hide_notice(hwnd: HWND) {
+    log("notice: closed");
     with(|a| a.notice.clear());
     // SAFETY: hiding our own window and stopping its timer.
     unsafe {
