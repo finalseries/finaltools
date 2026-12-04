@@ -108,10 +108,10 @@ fn highlights_are_the_characters_used() {
     assert_eq!(hl("QQ音乐 Player", "qqyyplayer"), (0..11).filter(|i| *i != 4).collect::<Vec<u32>>());
 }
 
-/// Character classes after REQ-41 folding, as the code owner ruled on the third review: English letters are
-/// `a` to `z`, digits `0` to `9`; initials and readings pass over punctuation, symbols and white space only;
-/// anything else stops them, and a name that begins with it has no initials or reading match. Literal
-/// matching is untouched.
+/// Character classes after REQ-41 folding, as the lead ruled on the third review (not ruled on by the code
+/// owner): English letters are `a` to `z`, digits `0` to `9`; initials and readings pass over punctuation,
+/// symbols and white space only; anything else stops them, and a name that begins with it has no initials or
+/// reading match. Literal matching is untouched.
 #[test]
 fn character_classes_after_folding() {
     let removed: &[(&str, &str)] = &[

@@ -80,8 +80,9 @@ fn a_launch_outcome_for_a_removed_entry_records_nothing() {
 }
 
 /// A launch belongs to the entry that was opened, not to its path: an outcome that arrives after the item was
-/// removed and the same path added back teaches the new entry nothing (the code owner's ruling on the third
-/// review). The new entry has no recent, no total and no learned query, through the alias or otherwise.
+/// removed and the same path added back teaches the new entry nothing (the lead's ruling on the third review,
+/// applying the code owner's answer of 2026-12-04). The new entry has no recent, no total and no learned
+/// query, through the alias or otherwise.
 #[test]
 fn an_old_launch_outcome_teaches_nothing_to_the_same_path_added_back() {
     let mut h = with_items(&[A]);
@@ -295,7 +296,8 @@ fn the_window_menu_is_offered_only_while_shown() {
     assert!(h.labels(Section::Results).is_empty());
 }
 
-/// Remember-position mode before any drag (the code owner's answer of 2026-12-03 as ruled on the third review):
+/// Remember-position mode before any drag (the code owner's answer of 2026-12-03, as the lead ruled on the
+/// third review):
 /// every summon centres on the primary monitor's work area as it is at that summon, and nothing is written.
 /// The first drag release writes the first remembered position.
 #[test]
