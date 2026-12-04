@@ -14,7 +14,7 @@ named by the spec's ids. Entries of `specs/GAPS.md` are named by their position 
 | System | Windows 11 Pro 25H2, version 10.0.26200.9974, en-US display language |
 | Input method | Chinese (Simplified) input method active, Chinese mode for new windows |
 | Toolchain | Rust 1.85.0 |
-| Code measured | the launcher and the harness at commit `63e6543`; the commits after it change only `docs/` |
+| Code measured | the launcher and the harness at commit `63e6543`. After it, `a23e829` changes which shortcut the seventh open question's entries launch (section 3) and was verified in section 8, but the budgets were not measured again on it; every other later commit changes only `docs/` |
 | Launcher build | `cargo build --release --bin finaltools --target-dir target/measure`: release profile, no features, so none of the test switches and no state file |
 | Harness | `tests/perf.rs`, built with `cargo test --release --features desktop-tests --test perf`; it is a separate process |
 
@@ -280,10 +280,19 @@ one entry (REQ-24); most desktop shortcuts duplicate a Start menu one.
 **Shortcuts that disagree.** 8 entries stand for shortcuts with one display name and target that differ
 in arguments or start directory: for example, a browser's Start menu shortcut and its desktop shortcut differ
 only in an argument naming where they were started from. That is the seventh open question in
-`specs/GAPS.md`. Such an entry is now built, shown and searchable like any other; only a launch of it ("open" or
-"run as administrator") stops, shows a notice and launches nothing (section 6). Before this change the catalog
-build stopped at the first such pair and the indexer thread ended, so on this machine the Start menu entries
-were missing and later changes were not picked up.
+`specs/GAPS.md`. Such an entry is built, shown and searchable like any other. Before commit `0352f2e` the
+catalog build stopped at the first such pair and the indexer thread ended, so on this machine the Start menu
+entries were missing and later changes were not picked up.
+
+The code owner answered the seventh question on 2026-12-04: such an entry launches the shortcut of the first
+source in the order user Start menu, common Start menu, user desktop, public desktop, for "open" and "run as
+administrator" alike (commit `a23e829`). The answer does not cover disagreeing shortcuts inside that first
+source, so only those entries still stop at a launch, show a notice and launch nothing (section 6). The
+launcher's scanner and indexer ran again on this machine's real sources, read only, on commit `a23e829`
+(`FT_MEASURE_ONLY=REAL`): the same item counts as in the table above and 160 entries. 8 names with one target
+have shortcuts that disagree; the source order decides 7 of them, and **1 entry still reaches the stop**, its
+disagreeing shortcuts being in one source. The same run measured PERF-05 on the real sources again: 847.59 /
+901.54 / 905.02 ms (p50 / p95 / max), inside the declared 10 s.
 
 The measured launcher ran on the same sources. Its log held no scan problem and no caught panic after the
 time given in the raw values.
@@ -468,7 +477,7 @@ state, others cost the one action (section 3 of the design).
 | 4th | Whether initials or readings may start after the beginning of the name | Answered on 2026-12-03 and implemented (from the start only); waits for the amendment. |
 | 5th | Pinned and recent system entries while "search local apps" is off | Open. The empty view stops only when the two answers would list different entries. |
 | 6th | Level of a whole-name match through removed spaces or readings | Open. Stops when the answer would change the order. |
-| 7th | Which arguments and start directory a launch uses for one entry whose shortcuts (same name and target) disagree on them | Open. The entry is built, shown and searchable (REQ-24). Only building its launch request stops: nothing is launched or recorded, the window shows a notice that this entry's launch depends on an open question, and the program goes on; "open location" works. On this machine 8 entries are such entries (section 3). |
+| 7th | Which arguments and start directory a launch uses for one entry whose shortcuts (same name and target) disagree on them | Answered by the code owner on 2026-12-04 and implemented in `a23e829` (the shortcut of the first source, in the order user Start menu, common Start menu, user desktop, public desktop); waits for the amendment. The answer does not cover disagreeing shortcuts within that first source, so for those only the stop remains: building the launch request stops, nothing is launched or recorded, the window shows a notice, and "open location" works. On this machine 1 entry still reaches it (section 3). |
 | 8th | `.com`, `.bat` and `.cmd` targets and "run as administrator" | Answered on 2026-12-03 and implemented (they count); waits for the amendment. |
 | 9th | Remember-position mode before any drag | Answered on 2026-12-03 and implemented (the WIN-07 fallback); waits for the amendment. |
 | 10th | "Open location" for a protocol entry | Open. The menu action stops for such an entry. |
@@ -517,14 +526,15 @@ microseconds at p95).
 
 ## 8. Final run on Rust 1.85.0
 
-Run on commit `63e6543`, the code measured in section 2, with `rustc 1.85.0 (4d91de4e4 2025-02-17)`. The
-commits after it change only `docs/`.
+Run on commit `a23e829` (the seventh open question's answer, section 3) with `rustc 1.85.0 (4d91de4e4
+2025-02-17)`. The code measured in section 2 is `63e6543`; the ten-run desktop series below was run on it.
+The commits after `a23e829` change only `docs/`.
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Build | `cargo +1.85.0 build --workspace --all-targets`, the same with `--all-features`, and `cargo +1.85.0 build --release --bin finaltools --target-dir target/measure` | all built |
-| Workspace tests | `cargo +1.85.0 test --workspace` | 211 passed, 0 failed, 0 ignored |
-| Desktop suite | `cargo +1.85.0 test --features desktop-tests --test desktop -- --test-threads=1`, ten runs in a row | 10 of 10 runs: 28 passed, 0 failed (each run 31 to 35 s); no launcher or probe process left afterwards |
+| Workspace tests | `cargo +1.85.0 test --workspace` | 214 passed, 0 failed, 0 ignored |
+| Desktop suite | `cargo +1.85.0 test --features desktop-tests --test desktop -- --test-threads=1` | on `a23e829`, 8 runs: the 3 requested runs and 5 more because the first one failed. 7 of 8 had 28 passed, 0 failed (each run 30 to 35 s). The first had 27 passed and 1 failed (37.5 s); which test failed was not captured, because that loop kept only the summary line. The 5 extra runs were logged in full, and all were clean. On `63e6543`, 10 of 10 runs had 28 passed. No launcher or probe process was left after either series. |
 | Clippy | `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings`, the same with `--all-features`, and the measurement target (`--features desktop-tests --test perf`, which `--all-targets` leaves out because it is not a test that `cargo test` runs) | clean |
 | Dependencies | `cargo deny --all-features check licenses sources bans` | bans ok, licenses ok, sources ok |
 | Diff scan | `.github/cleanroom/diff-scan.sh <merge base> HEAD` | passed, no findings |
@@ -548,18 +558,23 @@ commits after it change only `docs/`.
   failing halfway; and the render target failing to resize. A panic is contained per job on every long-lived
   thread; only the indexer's (a catalog build that panics) has a test. The writer's, the log thread's and the
   settings watch's containment are checked by reading the code only.
-- **The seventh open question.** Until it is answered, "open" and "run as administrator" on the 8
-  entries of section 3 show a notice instead of launching. Everything else about those entries works.
+- **The seventh open question, same-source case.** "Open" and "run as administrator" on the 1 entry of
+  section 3 whose disagreeing shortcuts are in one source show a notice instead of launching, until the
+  answer covers that case. Everything else about that entry works.
 - **PERF-07, what is left.** The software renderer's block of about 6.2 MB (section 2a) stays once a long
   result list has been drawn; with the segment heap the full run still ends at 23.1 MB. For the segment heap,
   the probe's range-by-range attribution is less reliable than for the default heap (a range can be counted
   under another heap); `HeapSummary`'s committed figure per heap is the one to read. The probe exists only in
   test builds.
-- **Next.** Review fixes, if any, then the push and the pull request, on the lead's word.
+- **One unexplained desktop failure.** On `a23e829`, 1 of 8 desktop runs had one failing test, and its name
+  was not kept (section 8). The 7 runs after it passed, so the rate there is 1 in 8; on `63e6543` it was 0 in
+  10.
+- **Next.** The pull request is open; review fixes as asked, and the spec amendment for the answered entries.
 
-Open questions: the second, third, fifth, sixth, seventh, tenth, eleventh, thirteenth and fourteenth entries of
-`specs/GAPS.md` are open; the first, fourth, eighth, ninth and twelfth are answered and wait for the spec
-amendment. Dependency changes: none; `Cargo.lock` is unchanged. The test feature `desktop-tests` of
+Open questions: the second, third, fifth, sixth, tenth, eleventh, thirteenth and fourteenth entries of
+`specs/GAPS.md` are open; the first, fourth, eighth, ninth and twelfth (2026-12-03) and the seventh
+(2026-12-04, with its stop kept for shortcuts that disagree within one source) are answered and wait for the
+spec amendment. Dependency changes: none; `Cargo.lock` is unchanged. The test feature `desktop-tests` of
 `ft-launcher-win` now also turns on three features of the `windows` crate already in the lockfile
 (`Win32_System_Ole`, `Win32_System_Memory`, `Win32_System_Diagnostics_ToolHelp`) for the memory probe; the
 release build does not use them.

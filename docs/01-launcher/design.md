@@ -4,7 +4,8 @@ This is how the launcher module is built from `specs/01-launcher.md`. It names r
 and vectors (M-01, R-04 and so on) by the ids the spec gives them. Questions the spec does not answer are in
 `specs/GAPS.md`; this document describes where the code stops on each of them but does not repeat their ids.
 Five of them (the first, fourth, eighth, ninth and twelfth in that file) were answered by the code owner on
-2026-12-03; the code follows those answers, and the entries stay open in the file until the spec is amended.
+2026-12-03, and the seventh on 2026-12-04; the code follows those answers, and the entries stay open in the file
+until the spec is amended. The seventh answer leaves one case open, and its stop remains for that case.
 
 Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation for the Windows API
 and for those crates.
@@ -48,11 +49,16 @@ workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate ru
   and `Ａ`, or `Foo` and `foo`, stay two entries. One entry per group, chosen by source order and then path, so
   the choice is the same every time. Entries that share a name but not a target get a detail line (the path)
   so the user can tell them apart (SRC-11). When grouped shortcuts differ in arguments (compared as written)
-  or start directory (compared as paths), the entry is still built, shown and searchable, and remembers that
-  its shortcuts disagree. Which arguments and start directory a launch of it uses is an open question, so the
-  code stops where a launch request for that entry is built (`Entry::launch_target`) and nowhere else. The
-  session contains that stop: nothing is launched or recorded, the window stays and shows a notice that this
-  entry's launch depends on an open question, and the program goes on. "Open location" still works.
+  or start directory (compared as paths), the entry is still built, shown and searchable. As the code owner
+  answered on 2026-12-04 (the seventh open question), it launches the shortcut of the first source in the
+  order user Start menu, common Start menu, user desktop, public desktop, which is the source order above:
+  the entry is built from that shortcut, and "open" and "run as administrator" both hand that shortcut file to
+  the shell, so its own arguments and start directory apply. Shortcuts of later sources never matter. The
+  answer does not say which shortcut wins when the disagreeing ones are in that same first source (two folders
+  under one Start menu), so for that case only the entry remembers the disagreement and the code stops where
+  its launch request is built (`Entry::launch_target`) and nowhere else. The session contains that stop:
+  nothing is launched or recorded, the window stays and shows a notice that this entry's launch depends on an
+  open question, and the program goes on. "Open location" still works.
 - **User data.** User items, aliases, the pinned list (its order is the display order), the recent list (most
   recent first, no duplicates), usage history, and the remembered position. History counts successful opens
   per (folded query, entry) and in total, with a logical clock for "most recent". History is not capped:
