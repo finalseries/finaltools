@@ -366,6 +366,58 @@ fn disagreement_after_the_first_source_does_not_stop_the_launch() {
     assert_eq!(launched(&h.enter_on("X00")), LaunchRequest::Open(chosen));
 }
 
+/// Disagreeing shortcuts in one source launch the one whose shortcut file path sorts first (the code owner's
+/// answer of 2026-12-04), compared as the catalog compares paths for identity: case and separators do not
+/// count, and the order is ascending. In the first source with shortcuts, by Enter and by run as administrator.
+#[test]
+fn disagreeing_shortcuts_in_one_source_launch_the_one_whose_path_sorts_first() {
+    let cases: &[(SourceId, &[&str], &str)] = &[
+        (SourceId::StartMenuUser, &[r"C:\Menu\Sub\Foo.lnk", r"C:\Menu\Foo.lnk"], r"C:\Menu\Foo.lnk"),
+        (SourceId::StartMenuUser, &[r"C:\Menu\b.lnk", r"c:\menu\A.lnk"], r"c:\menu\A.lnk"),
+        (SourceId::StartMenuCommon, &[r"C:\Menu\B\Foo.lnk", r"C:/Menu/a/Foo.lnk", r"C:\Menu\C.lnk"], r"C:/Menu/a/Foo.lnk"),
+        (SourceId::DesktopCommon, &[r"C:\Public\Foo 2.lnk", r"C:\Public\Foo 10.lnk"], r"C:\Public\Foo 10.lnk"),
+    ];
+    for (source, files, first) in cases {
+        for (args, dir) in [(true, false), (false, true)] {
+            let items: Vec<RawItem> = files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let a = if args { format!("--{i}") } else { String::new() };
+                    let w = if dir { format!(r"C:\W{i}") } else { String::new() };
+                    foo_shortcut(*source, f, &a, &w)
+                })
+                .collect();
+            let case = format!("{files:?} in {source:?}, differing in {}", if args { "arguments" } else { "start directory" });
+            let chosen = LaunchTarget::ShellFile { file: first.to_string(), working_dir: None };
+
+            let mut h = foo_harness(items.clone());
+            assert_eq!(h.catalog.entries.len(), 1, "{case}: one entry");
+            h.type_text("foo");
+            assert_eq!(launched(&h.enter_on("X00")), LaunchRequest::Open(chosen.clone()), "{case}");
+
+            let mut h = foo_harness(items);
+            h.type_text("foo");
+            assert_eq!(launched(&h.choose("X00", MenuItem::RunAsAdmin)), LaunchRequest::RunAsAdmin(chosen), "{case}");
+        }
+    }
+}
+
+/// The source order comes before the path order: a later source's shortcut whose path sorts first is not
+/// launched.
+#[test]
+fn the_source_order_comes_before_the_path_order() {
+    let items = vec![
+        foo_shortcut(SourceId::StartMenuUser, r"C:\Z\Foo.lnk", "--z", ""),
+        foo_shortcut(SourceId::StartMenuUser, r"C:\Y\Foo.lnk", "--y", ""),
+        foo_shortcut(SourceId::StartMenuCommon, r"C:\A\Foo.lnk", "--a", ""),
+    ];
+    let mut h = foo_harness(items);
+    h.type_text("foo");
+    let chosen = LaunchTarget::ShellFile { file: r"C:\Y\Foo.lnk".into(), working_dir: None };
+    assert_eq!(launched(&h.enter_on("X00")), LaunchRequest::Open(chosen));
+}
+
 /// While "search local apps" is off, pinned and recent entries from the system sources are not shown, and
 /// their records are kept: turned on again, they are shown where they were, in the same order (the code
 /// owner's answer of 2026-12-04). The display limits apply to what is shown.

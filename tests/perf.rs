@@ -640,7 +640,7 @@ fn real_sources(out: &mut Out) -> Duration {
         out.line(&format!("real source {s:?}: {what} ({:.1} ms)", ms(t.elapsed())));
     }
     // Shortcuts with one display name and target whose arguments or start directories differ anywhere, and those
-    // that differ within the first source they appear in (the only ones the source order does not decide).
+    // that differ within the first source they appear in, where the shortcut file's path decides.
     let differ = |v: &[&(SourceId, String, String)]| v.iter().any(|x| (&x.1, &x.2) != (&v[0].1, &v[0].2));
     let mut anywhere = 0;
     let mut first_source = 0;
@@ -652,7 +652,7 @@ fn real_sources(out: &mut Out) -> Duration {
         first_source += usize::from(differ(&in_first));
     }
     out.line(&format!(
-        "real sources, scanned once: {anywhere} names with one target whose shortcuts disagree on arguments or start directory; {} decided by the source order, {first_source} within one source",
+        "real sources, scanned once: {anywhere} names with one target whose shortcuts disagree on arguments or start directory; {} decided by the source order, {first_source} by the shortcut file path within one source",
         anywhere - first_source
     ));
     let t0 = Instant::now();
@@ -672,8 +672,6 @@ fn real_sources(out: &mut Out) -> Duration {
         let health = catalog.health.get(&s).copied().unwrap_or(SourceHealth::NeverScanned);
         out.line(&format!("  catalog entries from {s:?}: {n} ({health:?})"));
     }
-    let disagree = catalog.entries.iter().filter(|e| e.launch_settings_disagree).count();
-    out.line(&format!("  entries whose launch still stops (shortcuts of the first source disagree on arguments or start directory): {disagree}"));
     let start_menu = catalog.entries.iter().filter(|e| matches!(e.source, Some(SourceId::StartMenuUser | SourceId::StartMenuCommon))).count();
     assert!(start_menu > 0, "the Start menu entries are in the catalog");
     took
@@ -703,8 +701,7 @@ fn perf05(out: &mut Out, root: &Temp, target: &Path, samples: usize, real: bool)
         }
     };
     if real {
-        let disagree = first.entries.iter().filter(|e| e.launch_settings_disagree).count();
-        out.line(&format!("PERF-05 on the real sources: {} entries at the start, {disagree} of them still stopping at launch", first.entries.len()));
+        out.line(&format!("PERF-05 on the real sources: {} entries at the start", first.entries.len()));
     }
     let mut times = Vec::new();
     for i in 0..samples {

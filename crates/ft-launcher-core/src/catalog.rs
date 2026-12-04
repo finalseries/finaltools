@@ -83,9 +83,6 @@ pub struct Entry {
     pub target_class: TargetClass,
     /// A user item whose path is gone (REQ-32).
     pub broken: bool,
-    /// Two or more shortcuts of the source this entry launches from disagree on their arguments or start
-    /// directory. Shortcuts of later sources never count: the first source's shortcut is the one launched.
-    pub launch_settings_disagree: bool,
 }
 
 impl Entry {
@@ -95,20 +92,7 @@ impl Entry {
 
     /// What a launch of this entry hands to the system (REQ-73). Every launch request is built from this.
     pub fn launch_target(&self) -> &LaunchTarget {
-        stop_if_launch_settings_disagree(self);
         &self.launch
-    }
-}
-
-/// Shortcuts that share display name and target are one entry (REQ-24). When they disagree on arguments or
-/// start directory, the code owner's answer of 2026-12-04 decides by source: the shortcut of the first source
-/// in the order user Start menu, common Start menu, user desktop, public desktop is launched, by "open" and by
-/// "run as administrator" alike (`CatalogBuilder::build` picks it). That answer does not say which one wins
-/// when the disagreeing shortcuts come from that same first source, so building the launch request stops here
-/// in that case only. Arguments are compared as written; start directories as paths.
-fn stop_if_launch_settings_disagree(e: &Entry) {
-    if e.launch_settings_disagree {
-        todo!("GAP-07");
     }
 }
 
@@ -234,13 +218,12 @@ impl CatalogBuilder {
         }
         let mut entries: Vec<Entry> = Vec::new();
         for ((display, identity), mut group) in groups {
-            group.sort_by(|a, b| (a.source, &a.file).cmp(&(b.source, &b.file)));
-            // `group[0]` is a shortcut of the first source in `SourceId` order, which is the order the code
-            // owner gave on 2026-12-04 for shortcuts that disagree; the entry launches that shortcut file.
-            let mut entry = entry_from(group[0], &display, &identity);
-            let first_source: Vec<&RawItem> = group.iter().copied().filter(|it| it.source == group[0].source).collect();
-            entry.launch_settings_disagree = launch_settings_differ(&first_source);
-            entries.push(entry);
+            // The entry is built from, and launches, the first item: the first source in `SourceId` order,
+            // and within one source the shortcut file whose path sorts first, compared as the catalog compares
+            // paths for identity (`PathKey`, ascending). Those are the code owner's answers of 2026-12-04 for
+            // shortcuts that disagree on arguments or start directory, so the order decides a launch too.
+            group.sort_by_cached_key(|it| (it.source, it.file.as_deref().map(PathKey::from_windows_path)));
+            entries.push(entry_from(group[0], &display, &identity));
         }
         // Same name, other target: show where each one points (REQ-24, SRC-11).
         let mut by_name: HashMap<Box<str>, usize> = HashMap::new();
@@ -261,18 +244,6 @@ impl CatalogBuilder {
         }
         CatalogSnapshot { entries, by_key, health }
     }
-}
-
-fn launch_settings_differ(group: &[&RawItem]) -> bool {
-    let settings = |it: &RawItem| match &it.target {
-        RawTarget::File { arguments, working_dir, .. } => {
-            (arguments.clone(), PathKey::from_windows_path(working_dir))
-        }
-        _ => (String::new(), PathKey::from_windows_path("")),
-    };
-    let Some((head, rest)) = group.split_first() else { return false };
-    let first = settings(head);
-    rest.iter().any(|it| settings(it) != first)
 }
 
 /// The target identity of a kept item, or `None` when the filter drops it.
@@ -300,7 +271,6 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             location: Some(path.clone()),
             target_class: class_of(path),
             broken: false,
-            launch_settings_disagree: false,
         },
         RawTarget::Url { url, .. } => Entry {
             key: EntryKey::new(format!("url|{url}|{display}")),
@@ -312,7 +282,6 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             location: None,
             target_class: TargetClass::Other,
             broken: false,
-            launch_settings_disagree: false,
         },
         RawTarget::Packaged { app_id } => Entry {
             key: EntryKey::new(format!("app|{app_id}")),
@@ -324,7 +293,6 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             location: None,
             target_class: TargetClass::Other,
             broken: false,
-            launch_settings_disagree: false,
         },
     }
 }
@@ -360,6 +328,5 @@ pub fn user_entry(path: &str, is_dir: bool, exists: bool) -> Entry {
         location: Some(path.to_string()),
         target_class: if is_dir { TargetClass::Other } else { class_of(path) },
         broken: !exists,
-        launch_settings_disagree: false,
     }
 }
