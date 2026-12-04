@@ -2,29 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hotkey {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub win: bool,
-    /// Windows virtual-key code.
-    pub virtual_key: u16,
-}
-
-impl Hotkey {
-    /// The declared default, Alt+Space (REQ-06).
-    pub const DEFAULT: Hotkey = Hotkey { ctrl: false, alt: true, shift: false, win: false, virtual_key: 0x20 };
-}
-
-/// REQ-10.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SummonPosition {
-    PointerMonitor,
-    PrimaryMonitor,
-    ForegroundWindowMonitor,
-    Remembered,
-}
+pub use ft_common::summon::{Hotkey, SummonPosition};
 
 /// REQ-08.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

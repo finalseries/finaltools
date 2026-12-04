@@ -38,7 +38,7 @@ test = false
 required-features = ["desktop-tests"]
 
 [workspace]
-members = ["crates/ft-launcher-core", "crates/ft-launcher-win"]
+members = ["crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win"]
 resolver = "3"
 
 [workspace.package]
