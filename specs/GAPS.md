@@ -19,3 +19,73 @@ from the first entry heading on that is not an entry, so `main` never holds an o
 as this belongs above the first entry and names no gap id.
 
 Entries start below.
+
+## GAP-01
+Status: resolved
+Question: Under REQ-47, which reading of a multi-reading Han character is the common reading inside a word that no vector in section 4 fixes?
+Spec: REQ-84
+
+## GAP-02
+Status: resolved
+Question: Under REQ-44 and REQ-45, which ASCII spelling in Q, if any, stands for ü in a reading?
+Spec: REQ-85
+
+## GAP-03
+Status: resolved
+Question: Under REQ-43, does a change from a lower-case to an upper-case letter, or between a letter and a digit, inside one run of letters start a new English word?
+Spec: REQ-81
+
+## GAP-04
+Status: resolved
+Question: Under REQ-43 to REQ-46, may a match through word initials or readings start at an English word or Han character other than the first one in N?
+Spec: REQ-82
+
+## GAP-05
+Status: resolved
+Question: Under REQ-29 and REQ-61, are pinned and recent entries that come from REQ-20 sources shown in the pinned and recent areas while "search local apps" is off?
+Spec: REQ-87
+
+## GAP-06
+Status: resolved
+Question: Under REQ-55, which tier applies when Q equals the whole of N only after removing the spaces inside N, or only through readings?
+Spec: REQ-86
+
+## GAP-07
+Status: resolved
+Question: Under REQ-24 and REQ-73, when two shortcuts have the same display name and the same target but different arguments or start directories, whose arguments and start directory does the single entry use?
+Spec: REQ-79
+
+## GAP-08
+Status: resolved
+Question: Under REQ-71, does an entry whose target is a .com, .bat or .cmd file count as an executable entry that offers run as administrator?
+Spec: REQ-88
+
+## GAP-09
+Status: resolved
+Question: Under REQ-10 option ④ and WIN-07, where does the window appear when no position has been remembered yet because the user has never dragged it?
+Spec: REQ-78
+
+## GAP-10
+Status: resolved
+Question: Under REQ-76, what does "open location" open for an entry whose target is a protocol address and not a file?
+Spec: REQ-76
+
+## GAP-11
+Status: resolved
+Question: Under REQ-31, do the aliases and usage history of a removed user item apply again when the same path is added back?
+Spec: REQ-80
+
+## GAP-12
+Status: resolved
+Question: Under REQ-73, is a .com, .bat or .cmd user item an executable file whose start directory is its own folder?
+Spec: REQ-88
+
+## GAP-13
+Status: resolved
+Question: Under REQ-43 and REQ-46, does a run of digits in N count as English text, that is, a word whose initial is its first digit and text that Q gives as written?
+Spec: REQ-81
+
+## GAP-14
+Status: resolved
+Question: Under REQ-43 to REQ-45, may a match through word initials or readings pass over other text between the words or Han characters it uses (Han text between English words, or text other than white space between Han characters)?
+Spec: REQ-83
