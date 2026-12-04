@@ -295,8 +295,9 @@ fn the_window_menu_is_offered_only_while_shown() {
     assert!(h.labels(Section::Results).is_empty());
 }
 
-/// Remember-position mode before any drag, as the code owner answered it on 2026-12-03: the WIN-07 fallback,
-/// centred in the primary monitor's work area, and that position is remembered from then on.
+/// Remember-position mode before any drag (the code owner's answer of 2026-12-03 as ruled on the third review):
+/// every summon centres on the primary monitor's work area as it is at that summon, and nothing is written.
+/// The first drag release writes the first remembered position.
 #[test]
 fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
     let monitors: Vec<MonitorInfo> = layout_1().iter().map(monitor_info).collect();
@@ -306,18 +307,34 @@ fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
     let p = place(SummonPosition::Remembered, at, None, &monitors);
     let centred = place(SummonPosition::PrimaryMonitor, at, None, &monitors);
     assert_eq!((p.monitor, p.x, p.y, p.width), (primary, centred.x, centred.y, centred.width));
-    assert_eq!(p.new_remembered, Some(PointPx { x: centred.x, y: centred.y }));
+    assert_eq!(p.new_remembered, None, "nothing to remember before a drag");
 
     let settings = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
-    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, UserData::default(), monitors);
+    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, UserData::default(), monitors.clone());
     h.at = at;
     let fx = h.summon();
-    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
-    assert_eq!(h.s.user().remembered_position, Some(PointPx { x: centred.x, y: centred.y }));
-    h.key(Key::Escape);
-    let fx = h.summon();
-    assert!(!fx.contains(&Effect::SaveUserData), "the remembered position is used, not replaced: {fx:?}");
+    assert!(!fx.contains(&Effect::SaveUserData), "nothing is written before a drag: {fx:?}");
+    assert_eq!(h.s.user().remembered_position, None);
     assert_eq!(h.s.placement().map(|p| (p.x, p.y)), Some((centred.x, centred.y)));
+    h.key(Key::Escape);
+
+    // The primary work area grows to the whole monitor (its taskbar hidden) while the first rectangle would
+    // still be fully visible; the next summon, still without a drag, centres on the work area as it is now.
+    let mut grown = monitors.clone();
+    assert_ne!(grown[primary].work, grown[primary].bounds, "the layout has a taskbar");
+    grown[primary].work = grown[primary].bounds;
+    h.ev(Event::MonitorsChanged(grown.clone()));
+    let now = place(SummonPosition::PrimaryMonitor, at, None, &grown);
+    assert_ne!((now.x, now.y), (centred.x, centred.y), "the test moves the centre");
+    let fx = h.summon();
+    assert!(!fx.contains(&Effect::SaveUserData), "{fx:?}");
+    assert_eq!(h.s.placement().map(|p| (p.x, p.y)), Some((now.x, now.y)));
+    assert_eq!(h.s.user().remembered_position, None);
+
+    // The first drag release writes the first remembered position.
+    let fx = h.ev(Event::DragEnded { top_left: PointPx { x: now.x + 30, y: now.y + 20 }, monitor: primary });
+    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
+    assert_eq!(h.s.user().remembered_position, Some(PointPx { x: now.x + 30, y: now.y + 20 }));
 }
 
 /// `.com`, `.bat` and `.cmd` targets are executable entries, as the code owner answered it on 2026-12-03:
