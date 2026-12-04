@@ -27,19 +27,29 @@ fn stated_forms_match() {
         ("Visual Studio Code", "vsc", WordInitials, InitialsFromStart),
         ("Visual Studio Code", "vs", WordInitials, InitialsFromStart),
         ("Foo (Beta) Bar", "fbb", WordInitials, InitialsFromStart),
+        ("CodeBlocks", "cb", WordInitials, InitialsFromStart),
+        ("Visual Studio 2022", "vs2", WordInitials, InitialsFromStart),
+        ("2048 Game", "2g", WordInitials, InitialsFromStart),
         // REQ-44, REQ-47
         ("微信", "weixin", Readings, Prefix),
         ("微信", "weix", Readings, Prefix),
         ("网易云音乐", "wangyiyunyinle", Readings, Prefix),
         ("腾讯 会议", "tengxunhuiyi", Readings, Prefix),
+        ("绿色", "lvse", Readings, Prefix),
+        ("绿色", "luse", Readings, Prefix),
         // REQ-45
         ("微信", "wx", ReadingInitials, Prefix),
         ("网易云音乐", "wyy", ReadingInitials, Prefix),
+        // REQ-43 to REQ-45 passing over a symbol between the units used
+        ("微信·网页版", "wxw", ReadingInitials, Prefix),
+        ("微信·网页版", "weixinwang", Readings, Prefix),
         // REQ-46
         ("QQ音乐", "qqyy", Mixed, Prefix),
         ("QQ音乐", "qqyinyue", Mixed, Prefix),
         ("QQ音乐 Player", "qqyyplayer", Mixed, Prefix),
         ("微信 PC版", "weixinpcban", Mixed, Prefix),
+        ("微信2", "wx2", Mixed, Prefix),
+        ("微信2", "weixin2", Mixed, Prefix),
     ];
     for (name, q, form, tier) in kept {
         assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name}");
@@ -57,6 +67,14 @@ fn combinations_no_requirement_states_do_not_match() {
         ("+foo Bar", "+b"),
         ("+foo Bar", "+fb"),
         ("+foo Bar", "fb"),
+        ("·微信", "wx"),
+        // Initials or readings passing over a letter, a digit or a Han character.
+        ("微信PC版", "wxb"),
+        ("QQ音乐 Player", "qp"),
+        ("Win10Pro", "wp"),
+        // Upper case after upper case as a word start; more than the first digit of a digit word.
+        ("XMLHttpRequest", "xh"),
+        ("Visual Studio 2022", "vs20"),
         // Full readings and initials mixed inside one Han run.
         ("微信", "wxin"),
         ("网易云音乐", "wangyy"),
