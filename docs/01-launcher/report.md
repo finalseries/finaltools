@@ -14,7 +14,7 @@ named by the spec's ids. Entries of `specs/GAPS.md` are named by their position 
 | System | Windows 11 Pro 25H2, version 10.0.26200.9974, en-US display language |
 | Input method | Chinese (Simplified) input method active, Chinese mode for new windows |
 | Toolchain | Rust 1.85.0 |
-| Code measured | the launcher and the harness at commit `63e6543`. After it, `a23e829` changes which shortcut the seventh open question's entries launch (section 3) and was verified in section 8, but the budgets were not measured again on it; every other later commit changes only `docs/` |
+| Code measured | the launcher and the harness at commit `ad17a9e`, the last commit that changes code: every answer of `specs/GAPS.md` is in it and no stop is left (section 6). The commits after it change only `docs/` and the forms table test |
 | Launcher build | `cargo build --release --bin finaltools --target-dir target/measure`: release profile, no features, so none of the test switches and no state file |
 | Harness | `tests/perf.rs`, built with `cargo test --release --features desktop-tests --test perf`; it is a separate process |
 
@@ -36,21 +36,30 @@ digits, which reach the input box directly.
 
 ## 2. Performance
 
-Each timing was taken 32 times (36 for PERF-02) in one run on the final code, with the declared values
-unchanged. p95 is the nearest-rank 95th percentile, as the spec measures. All raw values are listed under the
-table.
+Each timing was taken 32 times (36 for PERF-02) in one full run on commit `ad17a9e`, with the declared values
+unchanged: 32 samples per timing and a 600-second idle window. p95 is the nearest-rank 95th percentile, as the
+spec measures. All raw values are listed under the table.
 
 | Budget | Spec limit | Measured: p50 / p95 / max | Result |
 | --- | --- | --- | --- |
-| PERF-01 hotkey to visible and ready for input | 0.1 s | in front with the input focused: 8.65 / 12.69 / 16.01 ms; first screen frame equal to the final one: 36.50 / 43.67 / 51.93 ms | pass |
-| PERF-02 one character to its results | 0.1 s | first screen frame equal to the final one: 29.98 / 34.67 / 37.82 ms | pass |
-| PERF-03 Enter to the window gone | 0.1 s | not visible: 1.11 / 1.42 / 2.37 ms; first screen frame without the window: 17.01 / 19.04 / 19.11 ms; the item opened 32 of 32 times | pass |
-| PERF-04 start to summon and type | 1 s | 59.38 / 67.07 / 74.77 ms (warm starts) | pass for warm starts; a start right after boot is in section 5 |
-| PERF-05 source change to the catalog | declared 10 s | a watched folder alone: 817.69 / 869.66 / 870.71 ms; this machine's real sources with a watched folder in the user desktop's place: 820.41 / 868.17 / 871.04 ms (release indexer) | pass, on this machine's own sources too |
-| PERF-06 idle processor use, hidden | declared at most 0.1 % of one logical processor over 600 s, from 60 s after the last hide | 0.000 s of processor time in 600.0 s: 0.0000 % (the counter's step is 15.6 ms, so below 0.003 %) | pass |
-| PERF-07 memory, hidden | 30 MB | private bytes: 13.5 MB before the first summon, 23.1 MB after use, 22.4 MB after the idle window (working set 37.0, 67.7, 67.6 MB) | pass, and inside the lead's target for this fix (at most 27 MB after use); section 2a |
-| PERF-07 memory, shown | 80 MB | private bytes, sampled after each PERF-01 and PERF-02 sample: max 30.33 MB (p50 28.29) | pass |
-| PERF-08 20 characters in one burst | every key taken, final result for the whole input | 32 of 32 bursts with all 20 characters in the input box and the final view equal to that of the whole input; last character to that view: 58.11 / 74.28 / 74.83 ms, inside the PERF-02 limit | pass |
+| PERF-01 hotkey to visible and ready for input | 0.1 s | in front with the input focused: 7.73 / 11.50 / 11.50 ms; first screen frame equal to the final one: 37.22 / 45.01 / 45.14 ms | pass |
+| PERF-02 one character to its results | 0.1 s | first screen frame equal to the final one: 30.60 / 36.32 / 38.96 ms | pass |
+| PERF-03 Enter to the window gone | 0.1 s | not visible: 1.08 / 1.73 / 5.61 ms; first screen frame without the window: 17.28 / 19.01 / 21.99 ms; the item opened 32 of 32 times | pass |
+| PERF-04 start to summon and type | 1 s | 59.97 / 76.60 / 135.25 ms (warm starts) | pass for warm starts; a start right after boot is in section 5 |
+| PERF-05 source change to the catalog | declared 10 s | a watched folder alone: 881.35 / 1,065.56 / 1,125.26 ms; this machine's real sources with a watched folder in the user desktop's place: 865.66 / 1,044.05 / 1,086.76 ms (release indexer) | pass, on this machine's own sources too |
+| PERF-06 idle processor use, hidden | declared at most 0.1 % of one logical processor over 600 s, from 60 s after the last hide | 0.016 s of processor time in 600.0 s: 0.0026 % (one step of the 15.6 ms counter) | pass |
+| PERF-07 memory, hidden | 30 MB | private bytes: 12.6 MB before the first summon, 22.8 MB after use, 22.1 MB after the idle window (working set 36.1, 67.7, 67.6 MB) | pass; section 2a |
+| PERF-07 memory, shown | 80 MB | private bytes, sampled after each PERF-01 and PERF-02 sample: max 29.99 MB (p50 28.00) | pass |
+| PERF-08 20 characters in one burst | every key taken, final result for the whole input | 32 of 32 bursts with all 20 characters in the input box and the final view equal to that of the whole input; last character to that view: 58.03 / 82.75 / 89.36 ms, inside the PERF-02 limit | pass |
+
+Every budget passes. Against the run on `63e6543`, the earlier measured code: PERF-05's p95 rose from about
+0.87 s to about 1.05 to 1.07 s on both paths, still about a tenth of the declared 10 s. Its samples grow over the
+run (from about 0.78 s to about 1.1 s), as they did in that run (0.78 to 0.87 s), more steeply this time. The
+answers of 2026-12-04 do not change the indexer or the scanner; the cause of the steeper rise was not
+investigated. PERF-04's maximum, 135.25 ms, is
+the first start of the run (process start to the log line 109.61 ms, against about 35 ms for the others).
+PERF-06 is one tick of the processor-time counter in 600 s, where the run on `63e6543` showed none. The other
+figures are within a few milliseconds or a few hundred kilobytes of that run.
 
 PERF-01, PERF-02 and PERF-06 above were measured in full on the final code. It releases nothing at hide
 (section 2a says why), so there is no separate case of a summon after a hide that released resources.
@@ -80,14 +89,13 @@ per catalog, and a rescan that changes nothing sends nothing; each fix has a tes
   the line saying the hotkey is registered, then presses the hotkey once. The time runs from just before the
   process is created to the window being visible, in front and focused; typing then had to reach the input
   box. Waiting for the log line adds its own delay, so these times are upper bounds. Process start to that log
-  line: 33.79 / 39.37 / 48.89 ms. These are warm starts: the files are in the system's cache, which a start
+  line: 35.32 / 47.95 / 109.61 ms. These are warm starts: the files are in the system's cache, which a start
   right after boot is not.
   An earlier attempt, pressing the hotkey every 15 ms until the window showed, kept only the starts whose
   first show took under 15 ms. Its numbers are not used.
 - **PERF-05.** The release-built indexer (`ft_launcher_win::indexer`) runs twice: on a temporary Start menu
   folder alone, and on this machine's real sources (read only) with a temporary folder in the user desktop's
-  place, so the catalog holds the real entries, including those whose shortcuts disagree (4 with the user
-  desktop replaced). The time runs from just before a shortcut file is created to the first published catalog
+  place, so the catalog holds the real entries, including those whose shortcuts disagree. The time runs from just before a shortcut file is created to the first published catalog
   that holds it. The shortcuts are 2 seconds apart, so the burst cap does not apply. This covers the watched path: the 750 ms
   quiet period plus the scan. The unwatched path (packaged apps) cannot be changed here without installing a
   package; it is held by the rescan rule in design.md and by
@@ -102,62 +110,62 @@ per catalog, and a rescan that changes nothing sends nothing; each fix has a tes
   view was kept as the reference. Then, 32 times, all 20 characters went in one injection of 40 key events.
   The harness checks the input box holds all 20, and that the final screen view equals the reference. The time
   runs from the injection returning to the first capture equal to the reference.
-- **Screen captures.** One capture of the window takes 10.13 ms on this machine. Frame times therefore carry
+- **Screen captures.** One capture of the window takes 10.20 ms on this machine. Frame times therefore carry
   up to about 10 ms of sampling step, plus the compositor's frame delay, and are upper bounds of when the
   pixels were on screen.
 
-**Raw values (ms unless stated).**
+**Raw values (ms unless stated), commit `ad17a9e`.**
 
 ```text
 launcher: target/measure/release/finaltools.exe
 catalog: 2000 benchmark user items, 2 test user items, plus what this machine's own sources publish
-real source StartMenuUser: ok, 56 items (236.6 ms)
-real source StartMenuCommon: ok, 80 items (136.1 ms)
-real source DesktopUser: ok, 29 items (56.0 ms)
-real source DesktopCommon: ok, 14 items (20.1 ms)
-real source PackagedApps: ok, 48 items (223.1 ms)
-real sources: every source scanned and the catalog published after 234.0 ms; 160 entries
+real source StartMenuUser: ok, 56 items (771.3 ms)
+real source StartMenuCommon: ok, 80 items (927.0 ms)
+real source DesktopUser: ok, 29 items (389.0 ms)
+real source DesktopCommon: ok, 14 items (188.3 ms)
+real source PackagedApps: ok, 48 items (486.9 ms)
+real sources, scanned once: 8 names with one target whose shortcuts disagree on arguments or start directory; 7 decided by the source order, 1 by the shortcut file path within one source
+real sources: every source scanned and the catalog published after 629.6 ms; 160 entries
   catalog entries from StartMenuUser: 48 (Fresh)
   catalog entries from StartMenuCommon: 58 (Fresh)
   catalog entries from DesktopUser: 4 (Fresh)
   catalog entries from DesktopCommon: 2 (Fresh)
   catalog entries from PackagedApps: 48 (Fresh)
-  entries whose shortcuts disagree on arguments or start directory: 8 (built, shown and searchable; only their launch stops)
-PERF-04 process start to the hotkey registered, as the log shows it: n=32 p50=33.79ms p95=39.37ms max=48.89ms
-  raw (ms): 38.42 35.84 32.82 31.88 38.14 39.37 39.28 35.75 35.31 30.85 36.86 35.13 48.89 32.55 35.02 32.05 33.34 34.08 32.41 32.01 32.12 39.19 34.53 32.92 31.91 34.36 32.94 33.68 32.69 33.79 30.87 34.48
-PERF-04 process start to summoned, in front and focused (the hotkey pressed once, right after the log line): n=32 p50=59.38ms p95=67.07ms max=74.77ms
-  raw (ms): 66.49 61.97 57.11 58.79 62.64 67.07 64.71 64.60 59.38 61.44 64.78 62.87 74.77 58.28 60.77 56.98 58.92 60.61 58.96 57.73 57.40 66.29 61.07 57.09 59.62 58.38 58.30 59.16 56.65 62.61 57.03 52.38
-launcher log after 5.7 s: 0 scan problem or panic lines
-PERF-07 hidden, never shown: private 13.5 MB, working set 37.0 MB
+PERF-04 process start to the hotkey registered, as the log shows it: n=32 p50=35.32ms p95=47.95ms max=109.61ms
+  raw (ms): 109.61 36.15 47.95 35.33 33.71 33.76 35.32 37.46 32.86 38.31 34.33 32.76 42.19 33.93 33.83 33.79 35.68 33.28 35.79 33.15 39.06 39.10 32.07 40.56 33.34 40.50 31.02 35.12 34.41 36.16 37.02 35.90
+PERF-04 process start to summoned, in front and focused (the hotkey pressed once, right after the log line): n=32 p50=59.97ms p95=76.60ms max=135.25ms
+  raw (ms): 135.25 63.10 76.60 61.52 61.84 64.05 62.61 61.45 58.46 71.47 60.57 56.50 64.90 57.72 56.82 58.12 59.11 55.74 59.97 57.64 71.33 62.29 55.29 66.60 58.57 64.14 59.69 57.86 59.57 59.09 60.77 59.93
+launcher log after 6.9 s: 0 scan problem or panic lines
+PERF-07 hidden, never shown: private 12.6 MB, working set 36.1 MB
 window: RECT { left: 800, top: 273, right: 1760, bottom: 423 }
-one screen capture of the window: 10.13 ms
-PERF-01 key-down to shown, in front, input focused: n=32 p50=8.65ms p95=12.69ms max=16.01ms
-  raw (ms): 10.59 10.57 10.28 11.56 16.01 12.39 9.04 9.24 11.12 7.92 11.89 7.21 8.98 9.65 9.84 8.19 7.71 7.43 8.26 8.65 10.46 8.10 8.05 7.94 8.18 7.44 8.02 8.65 8.36 6.71 10.60 12.69
-PERF-01 key-down to the first screen frame equal to the final one (input box masked): n=32 p50=36.50ms p95=43.67ms max=51.93ms
-  raw (ms): 32.97 32.82 35.36 34.69 43.67 37.43 33.10 35.19 34.94 35.05 36.05 35.76 37.97 36.78 51.93 37.10 36.57 37.81 36.11 36.37 36.86 36.50 36.22 36.66 38.43 36.81 36.95 38.35 36.85 35.38 33.10 41.18
-PERF-02 character injected to the first frame equal to the final one: n=36 p50=29.98ms p95=34.67ms max=37.82ms
-  raw (ms): 27.84 33.71 28.53 27.08 26.69 27.47 31.34 29.82 32.10 28.07 32.16 27.76 32.78 27.78 27.59 31.24 34.67 31.06 29.98 31.05 27.93 28.33 26.91 30.39 29.41 27.86 31.83 32.37 37.82 31.23 31.49 27.25 29.59 31.16 30.68 31.64
+one screen capture of the window: 10.20 ms
+PERF-01 key-down to shown, in front, input focused: n=32 p50=7.73ms p95=11.50ms max=11.50ms
+  raw (ms): 8.08 8.16 7.59 8.99 11.50 6.67 7.67 7.89 9.09 6.97 7.73 7.51 7.54 8.13 6.46 6.91 7.61 6.14 8.75 6.74 7.49 8.36 6.06 9.52 8.48 7.97 10.20 11.50 6.71 6.39 11.23 7.91
+PERF-01 key-down to the first screen frame equal to the final one (input box masked): n=32 p50=37.22ms p95=45.01ms max=45.14ms
+  raw (ms): 36.54 34.42 37.66 37.23 43.71 40.09 39.09 35.74 35.03 38.53 37.18 36.69 45.01 42.70 38.19 43.25 41.56 38.71 45.14 34.65 35.02 34.72 42.64 35.40 39.37 39.29 36.29 35.91 35.86 37.22 36.35 36.05
+PERF-02 character injected to the first frame equal to the final one: n=36 p50=30.60ms p95=36.32ms max=38.96ms
+  raw (ms): 34.18 31.02 27.57 31.49 29.43 30.83 36.32 33.03 32.53 24.87 30.47 30.33 38.96 33.18 32.27 34.94 29.73 25.58 33.03 29.75 32.89 27.60 29.81 30.60 29.58 32.32 26.61 29.28 28.02 27.83 31.95 30.42 34.01 30.47 30.69 32.46
 PERF-08 query: "微信网易云音乐记事本计算器腾讯会议银行客"
 PERF-08 bursts with a character missing or a final view not that of the whole input: 0 of 32
-PERF-08 last character injected to the first frame equal to the whole input's view: n=32 p50=58.11ms p95=74.28ms max=74.83ms
-  raw (ms): 65.75 74.83 57.59 65.32 56.92 57.82 56.82 58.48 55.58 51.10 56.58 71.16 58.41 56.50 71.00 65.13 69.19 58.11 58.48 65.07 64.93 68.89 56.15 52.98 54.87 50.40 57.21 50.87 74.28 52.92 59.08 63.42
+PERF-08 last character injected to the first frame equal to the whole input's view: n=32 p50=58.03ms p95=82.75ms max=89.36ms
+  raw (ms): 46.92 82.75 65.34 48.67 39.16 49.40 43.37 59.03 65.10 58.03 65.16 60.89 49.97 58.92 61.35 62.21 66.31 59.24 73.99 57.31 50.88 49.70 50.49 49.72 64.17 57.42 57.46 47.84 61.70 45.61 74.46 89.36
 PERF-03 probe opened: 32 of 32
-PERF-03 Enter key-down to the window not visible: n=32 p50=1.11ms p95=1.42ms max=2.37ms
-  raw (ms): 1.21 1.14 0.94 1.25 1.19 1.40 0.95 1.42 1.07 1.00 1.11 0.94 1.00 1.15 0.94 0.84 2.37 1.37 0.89 1.15 1.01 1.12 1.02 0.99 1.16 1.28 0.96 1.05 1.06 1.26 1.21 1.35
-PERF-03 Enter key-down to the first frame that differs from the shown window: n=32 p50=17.01ms p95=19.04ms max=19.11ms
-  raw (ms): 18.15 17.42 18.02 18.48 17.40 16.31 14.47 15.27 13.63 12.83 18.12 19.04 17.87 16.18 11.81 12.67 12.62 13.17 12.47 17.40 14.71 18.27 17.52 15.45 14.75 17.34 16.13 17.06 18.52 17.94 19.11 17.01
-PERF-07 hidden after use: private 23.1 MB, working set 67.7 MB
-PERF-07 shown, private MB, sampled after each PERF-01 and PERF-02 sample: n=68 p50=28.29MB p95=29.88MB max=30.33MB
-  raw (MB): 17.77 16.97 18.71 18.50 16.97 18.73 19.60 18.39 17.16 18.45 18.34 18.38 18.51 16.84 18.30 18.68 17.14 17.02 19.67 18.73 17.56 16.77 18.40 18.33 18.31 17.20 18.70 18.58 17.06 16.84 18.49 19.52 30.33 28.39 28.39 28.53 29.12 28.46 28.65 29.75 28.83 29.80 29.94 28.29 28.16 28.50 28.95 28.43 28.56 29.78 28.75 29.70 29.75 28.42 28.39 28.64 29.00 28.56 28.55 29.68 29.00 29.88 30.11 28.72 28.64 28.96 29.15 28.88
+PERF-03 Enter key-down to the window not visible: n=32 p50=1.08ms p95=1.73ms max=5.61ms
+  raw (ms): 1.45 1.04 5.61 1.03 1.05 1.22 1.73 1.10 1.03 1.21 1.25 1.00 1.28 1.18 0.82 1.07 0.78 0.93 0.84 1.46 1.02 1.01 1.02 1.08 1.19 1.19 0.94 1.63 1.18 1.03 1.09 1.48
+PERF-03 Enter key-down to the first frame that differs from the shown window: n=32 p50=17.28ms p95=19.01ms max=21.99ms
+  raw (ms): 18.45 18.23 21.99 14.39 15.74 18.21 18.13 15.62 16.84 17.95 17.07 18.60 17.28 15.33 14.56 18.67 17.29 15.45 16.48 18.03 17.52 16.23 17.02 17.01 18.28 19.01 17.33 17.88 13.83 15.87 15.78 17.44
+PERF-07 hidden after use: private 22.8 MB, working set 67.7 MB
+PERF-07 shown, private MB, sampled after each PERF-01 and PERF-02 sample: n=68 p50=28.00MB p95=29.69MB max=29.99MB
+  raw (MB): 17.68 17.21 18.59 18.50 17.19 17.59 18.63 18.72 17.32 16.88 18.67 18.96 17.20 16.91 18.28 18.27 17.61 17.25 19.74 18.55 17.18 17.29 18.64 18.51 18.34 17.16 18.37 18.27 17.20 18.28 18.75 18.72 29.69 29.87 29.62 29.47 28.03 28.12 28.21 28.60 28.34 28.23 29.38 28.55 29.55 29.60 28.00 28.19 28.66 28.31 28.47 28.46 29.26 28.46 29.58 29.52 27.82 28.28 28.26 28.50 28.64 28.27 29.46 28.93 29.99 29.72 28.09 28.19
 PERF-06 window started
-PERF-06: 0.000 s of processor time in 600.0 s = 0.0000 % of one logical processor
-PERF-07 hidden after the idle window: private 22.4 MB, working set 67.6 MB
-PERF-07 hidden samples (private MB): 13.5 23.1 22.4
-PERF-05 shortcut created in a watched folder to a published catalog holding it (release indexer): n=32 p50=817.69ms p95=869.66ms max=870.71ms
-  raw (ms): 779.21 780.13 783.57 782.47 776.43 779.36 783.33 795.27 809.34 795.75 802.16 803.49 814.18 807.30 806.29 817.69 826.54 842.16 827.20 826.97 827.96 835.51 848.88 846.11 850.65 848.73 856.37 857.16 868.86 863.79 869.66 870.71
-PERF-05 on the real sources: 156 entries at the start, 4 of them with disagreeing shortcuts
-PERF-05 on this machine's real sources (read only) plus a watched temporary folder in the user desktop's place: shortcut created to a published catalog holding it (release indexer): n=32 p50=820.41ms p95=868.17ms max=871.04ms
-  raw (ms): 772.54 785.88 776.77 782.41 785.55 789.08 784.04 792.40 791.52 793.05 793.47 813.91 811.74 820.41 804.13 822.35 824.15 819.81 832.31 824.42 837.51 837.98 843.62 849.02 846.23 853.13 857.44 850.39 868.17 858.95 866.90 871.04
+PERF-06: 0.016 s of processor time in 600.0 s = 0.0026 % of one logical processor
+PERF-07 hidden after the idle window: private 22.1 MB, working set 67.6 MB
+PERF-07 hidden samples (private MB): 12.6 22.8 22.1 
+PERF-05 shortcut created in a watched folder to a published catalog holding it (release indexer): n=32 p50=881.35ms p95=1065.56ms max=1125.26ms
+  raw (ms): 794.35 790.32 781.97 798.01 815.19 813.88 824.59 791.18 817.62 827.88 862.50 855.02 818.94 864.45 881.35 917.24 920.44 913.92 864.50 948.74 912.08 903.91 905.32 951.42 978.01 995.87 1020.87 1065.56 1037.22 1003.12 1013.26 1125.26
+PERF-05 on the real sources: 156 entries at the start
+PERF-05 on this machine's real sources (read only) plus a watched temporary folder in the user desktop's place: shortcut created to a published catalog holding it (release indexer): n=32 p50=865.66ms p95=1044.05ms max=1086.76ms
+  raw (ms): 782.01 784.49 776.09 820.65 806.41 826.11 796.27 857.97 836.42 818.29 872.62 865.92 863.80 873.36 908.37 902.35 908.26 941.95 939.57 934.54 830.63 865.66 841.22 853.01 846.19 999.23 1044.05 1020.70 1027.92 1019.75 980.22 1086.76
 done
 ```
 
@@ -269,30 +277,28 @@ own indexer on them until every source was scanned. Nothing was created, changed
 | Packaged apps | 48 | 48 | fresh |
 | All | 227 | 160 | |
 
-Every source scanned without an error. The indexer had scanned all five and published the catalog 238.4 ms
-after it started.
+Every source scanned without an error. In the full run on `ad17a9e`, the indexer had scanned all five and
+published the catalog 629.6 ms after it started (238.4 ms in the run on `63e6543`; the first scans of this run
+took longer, see the raw values).
 
 The Start menu entries are there: 48 from the user's Start menu and 58 from the common one. A
 catalog entry counts under the source of the item it was built from. The catalog holds fewer entries than the
 sources hold items because items are filtered (REQ-21, REQ-22) and items with one display name and target are
 one entry (REQ-24); most desktop shortcuts duplicate a Start menu one.
 
-**Shortcuts that disagree.** 8 entries stand for shortcuts with one display name and target that differ
-in arguments or start directory: for example, a browser's Start menu shortcut and its desktop shortcut differ
-only in an argument naming where they were started from. That is the seventh open question in
-`specs/GAPS.md`. Such an entry is built, shown and searchable like any other. Before commit `0352f2e` the
-catalog build stopped at the first such pair and the indexer thread ended, so on this machine the Start menu
-entries were missing and later changes were not picked up.
+**Shortcuts that disagree.** 8 names with one target stand for shortcuts that differ in arguments or start
+directory: for example, a browser's Start menu shortcut and its desktop shortcut differ only in an argument
+naming where they were started from. That is the seventh entry of `specs/GAPS.md`. Such an entry is built,
+shown and searchable like any other. Before commit `0352f2e` the catalog build stopped at the first such pair
+and the indexer thread ended, so on this machine the Start menu entries were missing and later changes were not
+picked up.
 
-The code owner answered the seventh question on 2026-12-04: such an entry launches the shortcut of the first
-source in the order user Start menu, common Start menu, user desktop, public desktop, for "open" and "run as
-administrator" alike (commit `a23e829`). The answer does not cover disagreeing shortcuts inside that first
-source, so only those entries still stop at a launch, show a notice and launch nothing (section 6). The
-launcher's scanner and indexer ran again on this machine's real sources, read only, on commit `a23e829`
-(`FT_MEASURE_ONLY=REAL`): the same item counts as in the table above and 160 entries. 8 names with one target
-have shortcuts that disagree; the source order decides 7 of them, and **1 entry still reaches the stop**, its
-disagreeing shortcuts being in one source. The same run measured PERF-05 on the real sources again: 847.59 /
-901.54 / 905.02 ms (p50 / p95 / max), inside the declared 10 s.
+The code owner answered the seventh entry on 2026-12-04 in two parts. Such an entry launches the shortcut of the
+first source in the order user Start menu, common Start menu, user desktop, public desktop (`a23e829`); within
+that source, the one whose shortcut file path sorts first (`d3df718`). "Open" and "run as administrator" both
+use it. On this machine, the full run on `ad17a9e` counted the 8 names again: the source order decides 7 of them
+and the path order the other 1, whose disagreeing shortcuts are in one source. Nothing stops at a launch any
+more.
 
 The measured launcher ran on the same sources. Its log held no scan problem and no caught panic after the
 time given in the raw values.
@@ -305,7 +311,7 @@ for M-01), plus `tests/prefixes.rs` for every prefix of the M, H, R and L querie
 `tests/desktop.rs`, the real launcher window driven with injected input. All three suites passed on Rust 1.85.0;
 the desktop suite passed ten runs in a row (section 8).
 
-The catalog CAT-A of section 4.1 is built and checked by `cat_a_catalog` (core). `all_spec_vectors_with_probes_active_reach_no_marker` runs every core vector in one go.
+The catalog CAT-A of section 4.1 is built and checked by `cat_a_catalog` (core). `all_spec_vectors_in_one_run` runs every core vector in one go.
 
 | Vector | Core | Headless | Desktop | Ran in | Note |
 | --- | --- | --- | --- | --- | --- |
@@ -465,83 +471,98 @@ or as close as the hardware allows. "Summon" means pressing the hotkey; "W" is 6
 
 ## 6. Open questions in `specs/GAPS.md`
 
-Every entry in the file is `Status: open`, because the file changes only with the spec. The code stops at each
-open question with a marker in its own function; a stop reached while building the view shows the unresolved
-state, others cost the one action (section 3 of the design).
+The code owner answered every entry. The code follows every answer and has no stop left: no marker is left
+outside `specs/`, and the local gap gate fails only on the fourteen entries that are still `Status: open` in
+the file, which changes only with the spec. Each answer was implemented in its own commit, which removed the
+stop, its marker and its marker test, made the answer the rule and added tests that pin it.
 
-| Entry | Subject | State |
-| --- | --- | --- |
-| 1st | Common reading of a multi-reading character inside a word | Answered by the code owner on 2026-12-03 and implemented (the first listed reading, except in the word table); waits for the spec amendment. |
-| 2nd | ASCII spelling of ü in a reading | Open. The search stops when the answer would change the results. |
-| 3rd | Whether a case or letter-digit change starts an English word | Open. Stops as the 2nd. |
-| 4th | Whether initials or readings may start after the beginning of the name | Answered on 2026-12-03 and implemented (from the start only); waits for the amendment. |
-| 5th | Pinned and recent system entries while "search local apps" is off | Open. The empty view stops only when the two answers would list different entries. |
-| 6th | Level of a whole-name match through removed spaces or readings | Open. Stops when the answer would change the order. |
-| 7th | Which arguments and start directory a launch uses for one entry whose shortcuts (same name and target) disagree on them | Answered by the code owner on 2026-12-04 and implemented in `a23e829` (the shortcut of the first source, in the order user Start menu, common Start menu, user desktop, public desktop); waits for the amendment. The answer does not cover disagreeing shortcuts within that first source, so for those only the stop remains: building the launch request stops, nothing is launched or recorded, the window shows a notice, and "open location" works. On this machine 1 entry still reaches it (section 3). |
-| 8th | `.com`, `.bat` and `.cmd` targets and "run as administrator" | Answered on 2026-12-03 and implemented (they count); waits for the amendment. |
-| 9th | Remember-position mode before any drag | Answered on 2026-12-03 and implemented (the WIN-07 fallback); waits for the amendment. |
-| 10th | "Open location" for a protocol entry | Open. The menu action stops for such an entry. |
-| 11th | Aliases and history of a removed user item that is added back | Open. Adding the same path back stops before anything changes. |
-| 12th | Start directory of a `.com`, `.bat` or `.cmd` user item | Answered on 2026-12-03 and implemented (its own folder); waits for the amendment. |
-| 13th | Whether a digit run in a name is English text | Open. Stops as the 2nd. |
-| 14th | Whether initials or readings may pass over other text | Open. Stops as the 2nd. |
+| Entry | Subject | Answer, as built | Answered | Commit |
+| --- | --- | --- | --- | --- |
+| 1st | Common reading of a multi-reading character inside a word | The first listed reading, except in the word table | 2026-12-03 | `9eb65be` |
+| 2nd | ASCII spelling of ü in a reading | `v` or `u`, and `ü` itself; readings written with `u` unchanged | 2026-12-04 | `b80b571` |
+| 3rd | Whether a case or letter-digit change starts an English word | Lower to upper, and letter to digit either way, start a word; upper to upper does not | 2026-12-04 | `ee4ae38` |
+| 4th | Whether initials or readings may start after the beginning of the name | From the start only | 2026-12-03 | `fddfac0` |
+| 5th | Pinned and recent system entries while "search local apps" is off | Hidden, records kept, shown again in the same order when turned on | 2026-12-04 | `e089016` |
+| 6th | Level of a whole-name match through removed spaces or readings | The prefix level | 2026-12-04 | `ddf529f` |
+| 7th | Launch of one entry whose shortcuts (same name and target) disagree on arguments or start directory | The first source's shortcut (user Start menu, common Start menu, user desktop, public desktop); within one source, the one whose shortcut path sorts first | 2026-12-04 | `a23e829`, `d3df718` |
+| 8th | `.com`, `.bat` and `.cmd` targets and "run as administrator" | They count | 2026-12-03 | `e23c5b7` |
+| 9th | Remember-position mode before any drag | The WIN-07 fallback | 2026-12-03 | `c9e6045` |
+| 10th | "Open location" for a protocol entry | Not offered; the rest of the menu works | 2026-12-04 | `883f82a` |
+| 11th | Aliases and history of a removed user item that is added back | Removal deletes them; adding back is a new entry | 2026-12-04 | `f7cc145` |
+| 12th | Start directory of a `.com`, `.bat` or `.cmd` user item | Its own folder | 2026-12-03 | `e23c5b7` |
+| 13th | Whether a digit run in a name is English text | It is a word: first digit as initial (REQ-43), as written in a mixed form (REQ-46) | 2026-12-04 | `55e3223` |
+| 14th | Whether initials or readings may pass over other text | Over punctuation, white space and symbols between the units used, never over a letter, a digit or a Han character | 2026-12-04 | `904bf8e` |
 
+`ad17a9e` removed what only the stops needed: the unresolved view and the unresolved launch notice with their
+texts, the session's containment of markers, and the example that measured unresolved shares. The per-job
+panic containment of the Windows side stays (design section 5).
 
-## 7. Forms, prefix holes and unresolved shares
+**Details the answers did not give, and what the code does.** Each is stated in design.md.
+- Fifth entry: the display limits apply after the hiding, to what is shown.
+- Seventh entry, same source: "sorts first" compares the shortcut file paths as the catalog compares paths for
+  identity (`PathKey`: separators unified, letters upper-cased), as strings, ascending. The code owner said
+  this detail is the implementer's.
+- Thirteenth entry: a name that starts with a digit run starts with an English word, so `2g` matches 2048 Game
+  through word initials.
+- Fourteenth entry: no case at the start of a name needed a decision beyond the two answers. A name that
+  begins with a symbol is still not reached by skipping it.
+- Sixth entry: every name is matched once. The readings and mixed forms no longer prefer a way through the
+  whole name in full readings. They report the fewest uncommon readings that any way needs. That preference
+  existed only to tell whether such a match might be exact.
+
+## 7. Forms and prefix holes
 
 **Forms.** An entry matches only through a form a requirement states; each form is tried on its own
-(`crates/ft-launcher-core/tests/forms.rs`).
+(`crates/ft-launcher-core/tests/forms.rs`, and `tests/answers.rs` for the answers of 2026-12-04).
 
 | Form | Example | Requirement | Kept |
 | --- | --- | --- | --- |
 | Q is a contiguous part of N, both folded, white space removed from both; anywhere in N | `chrome` on Google Chrome, `studio c` on Visual Studio Code, `notepad++` | REQ-41, REQ-42, REQ-48, REQ-49 | kept |
-| Q is a prefix of the initials of N's English words, N starting with an English word | `vsc`, `vs` on Visual Studio Code; `fbb` on Foo (Beta) Bar | REQ-43 | kept |
-| Q is a prefix of the full readings of N's Han characters written together, N starting with a Han character, any reading per character | `weix`, `weixin` on 微信; `wangyiyunyinle` | REQ-44, REQ-47 | kept |
+| Q is a prefix of the initials of N's English words, N starting with an English word; a word starts after a non-letter-or-digit, at a lower-to-upper change and at a letter-digit change; a digit run is a word | `vsc`, `vs` on Visual Studio Code; `fbb` on Foo (Beta) Bar; `cb` on CodeBlocks; `vs2` on Visual Studio 2022; `2g` on 2048 Game | REQ-43 (third and thirteenth entries) | kept |
+| Q is a prefix of the full readings of N's Han characters written together, N starting with a Han character, any reading per character, ü typed as `v`, `u` or `ü` | `weix`, `weixin` on 微信; `wangyiyunyinle`; `lvse`, `luse` on 绿色 | REQ-44, REQ-47 (second entry) | kept |
 | Q is a prefix of the reading initials of N's Han characters, N starting with a Han character | `wx` on 微信, `wyy` on 网易云音乐 | REQ-45 | kept |
-| Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐 | REQ-46 | kept |
+| The three forms above passing over symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, `weixinwang` on 微信·网页版 | REQ-43 to REQ-45 (fourteenth entry) | kept |
+| Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
-| A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code | none (the fourth entry, answered: from the start only) | removed |
+| A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code; `wx` on ·微信 | none (the fourth entry: from the start only) | removed |
+| Initials or readings passing over a letter, a digit or a Han character | `wxb` on 微信PC版; `qp` on QQ音乐 Player; `wp` on Win10Pro | none (the fourteenth entry) | removed |
+| Upper case after upper case as a word start | `xh` on XMLHttpRequest | none (the third entry) | removed |
+| More than the first digit of a digit word as its initial | `vs20` on Visual Studio 2022 | none (the thirteenth entry) | removed |
 | Full readings and initials mixed inside one Han run | `wxin` on 微信, `wangyy` on 网易云音乐 | none | removed |
 | A Han character as written together with readings | `微x` on 微信 | none | removed |
 | A prefix of a mixed form | `qqy`, `qqyin` on QQ音乐 | none: REQ-46 has no prefix clause | removed |
 | English word initials inside a mixed form | `vsdm` on Visual Studio 代码 | none: REQ-46 gives English text as written | removed |
 | Reordered input | `xw` on 微信 | REQ-50 | never matched |
 
-**Prefix holes.** `tests/prefixes.rs` types every prefix of every M, H, R and L query. On CAT-A no prefix
-reaches a stop. Prefixes that are not a stated form and so find nothing: `qqy` (M-20, H-05), and `qqy`, `qqyi`,
-`qqyin`, `qqyiny`, `qqyinyu` (M-21), on QQ音乐. The test lists them and fails if any other prefix finds nothing.
+**Prefix holes.** `tests/prefixes.rs` types every prefix of every M, H, R and L query. Prefixes that are not a
+stated form find nothing: `qqy` (M-20, H-05), and `qqy`, `qqyi`, `qqyin`, `qqyiny`, `qqyinyu` (M-21), on
+QQ音乐. These are the same seven as before the answers of 2026-12-04, which close none of them: the holes come
+from REQ-46 having no prefix clause, and no answer was about that. The test lists them and fails if any other
+prefix finds nothing.
 
-**Unresolved shares.** `crates/ft-launcher-core/examples/unresolved.rs`, release build, rerun on the measured
-code. On the 2,000-name benchmark catalog, over every query of one, two and three letters from `a` to `z`:
-
-| Query length | Unresolved | Share | Search p50 / p95 |
-| --- | --- | --- | --- |
-| 1 letter | 0 of 26 | 0.0 % | 0.86 / 1.03 ms |
-| 2 letters | 0 of 676 | 0.0 % | 0.69 / 0.83 ms |
-| 3 letters | 0 of 17,576 | 0.0 % | 0.68 / 0.83 ms |
-
-No prefix of a vector query is unresolved. The open questions about the forms are still reachable through
-other text, for example `cb` on CAT-A (0.007 ms to reach the unresolved state; a stop and its catch cost 3 to 4
-microseconds at p95).
+**Unresolved shares.** None any more: no input can reach a stop, so the example that measured the shares was
+removed with the stops.
 
 ## 8. Final run on Rust 1.85.0
 
-Run on commit `a23e829` (the seventh open question's answer, section 3) with `rustc 1.85.0 (4d91de4e4
-2025-02-17)`. The code measured in section 2 is `63e6543`; the ten-run desktop series below was run on it.
-The commits after `a23e829` change only `docs/`.
+Run on commit `ad17a9e`, the last commit that changes code, with `rustc 1.85.0 (4d91de4e4 2025-02-17)`. Section 2
+was measured on it too. The two commits after it add rows to the forms table test (`e99b843`) and change only
+`docs/`; the workspace tests and clippy ran with those rows in place.
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Build | `cargo +1.85.0 build --workspace --all-targets`, the same with `--all-features`, and `cargo +1.85.0 build --release --bin finaltools --target-dir target/measure` | all built |
-| Workspace tests | `cargo +1.85.0 test --workspace` | 214 passed, 0 failed, 0 ignored |
-| Desktop suite | `cargo +1.85.0 test --features desktop-tests --test desktop -- --test-threads=1` | on `a23e829`, 8 runs: the 3 requested runs and 5 more because the first one failed. 7 of 8 had 28 passed, 0 failed (each run 30 to 35 s). The first had 27 passed and 1 failed (37.5 s); which test failed was not captured, because that loop kept only the summary line. The 5 extra runs were logged in full, and all were clean. On `63e6543`, 10 of 10 runs had 28 passed. No launcher or probe process was left after either series. |
+| Workspace tests | `cargo +1.85.0 test --workspace` | 207 passed, 0 failed, 0 ignored. Core 178: vectors 120, session rules 22, units 14, answers 6, reading data 4, start rule 4, common reading 3, forms 3, prefixes 2. Windows crate 29: failures 18, headless 9, unit 2 |
+| Desktop suite | `cargo +1.85.0 test --features desktop-tests --test desktop -- --test-threads=1`, every run's full log kept | two series of ten. First series: runs 2 to 10 had 28 passed, 0 failed; run 1 had 23 passed and 5 failed: `a_click_on_a_row_opens_it`, `o09_packaged_app_menu_has_no_open_location`, `perf08_twenty_fast_characters` and `s06_s07_input_retention_never_and_immediately` on the kit's check "the editor probe in front", and `d06_remembered_position_after_a_drag` with the window at (371, 422) instead of (500, 423). That run overlapped `cargo deny`, the lockfile delta script and `cargo metadata`, started from this session in the same minute; no other run did, so the likely cause is another process taking the foreground, but that was not proven. Second series, with nothing else running: 10 of 10 runs had 28 passed, 0 failed, 33 to 36 s each. So 1 of 20 runs failed, 0 of the 10 with nothing running beside them. No launcher or probe process was left after either series |
 | Clippy | `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings`, the same with `--all-features`, and the measurement target (`--features desktop-tests --test perf`, which `--all-targets` leaves out because it is not a test that `cargo test` runs) | clean |
+| Bounds | `cargo +1.85.0 run --release -p ft-launcher-core --example bounds` | 2,000 names of 64 letters: worst 2.15 ms (`a`), 0.78 ms (`ab`), 0.63 ms (`aaaab`), 2.44 ms (64 letters); 4,096-character name and query: worst 0.017, 0.012, 0.054 and 0.043 ms |
 | Dependencies | `cargo deny --all-features check licenses sources bans` | bans ok, licenses ok, sources ok |
 | Diff scan | `.github/cleanroom/diff-scan.sh <merge base> HEAD` | passed, no findings |
 | Lockfile delta | `.github/cleanroom/lock-delta.sh <merge base> HEAD` | 27 crates added since the merge base with main, all from the first phase (the `windows`, `pinyin` and `serde_json` trees); `Cargo.lock` is unchanged by this phase |
-| Segment heap | the desktop test `the_launcher_asks_for_the_segment_heap` reads the manifest resource of the built executable | passed in every run above; fails when `build.rs` is removed |
-| Open questions | `.github/cleanroom/gap-gate.sh HEAD` | fails as expected: 14 open entries |
-| Workspace | `workspace-check.sh` needs `jq`, which this machine lacks; checked by hand with `cargo metadata --no-deps --offline` | three packages, all workspace members; all three path dependencies carry `version = "0.0.0"` |
+| Segment heap | the desktop test `the_launcher_asks_for_the_segment_heap` reads the manifest resource of the built executable | passed in every run above |
+| Markers | `git grep -n -w -E 'GAP-[0-9]+' -- . ':(exclude)specs/'` | no match outside `specs/` |
+| Open questions | `.github/cleanroom/gap-gate.sh HEAD` | fails as expected, only on the 14 entries of `specs/GAPS.md` that are `Status: open`; no marker finding |
+| Workspace | `workspace-check.sh` needs `jq`, which this machine lacks; checked by hand with `cargo metadata --no-deps --offline` | three packages, all workspace members; every tracked `Cargo.toml` is one of them; all three path dependencies carry `version = "0.0.0"` |
 
 ## 9. Not verified, and next
 
@@ -558,23 +579,22 @@ The commits after `a23e829` change only `docs/`.
   failing halfway; and the render target failing to resize. A panic is contained per job on every long-lived
   thread; only the indexer's (a catalog build that panics) has a test. The writer's, the log thread's and the
   settings watch's containment are checked by reading the code only.
-- **The seventh open question, same-source case.** "Open" and "run as administrator" on the 1 entry of
-  section 3 whose disagreeing shortcuts are in one source show a notice instead of launching, until the
-  answer covers that case. Everything else about that entry works.
 - **PERF-07, what is left.** The software renderer's block of about 6.2 MB (section 2a) stays once a long
-  result list has been drawn; with the segment heap the full run still ends at 23.1 MB. For the segment heap,
+  result list has been drawn; with the segment heap the full run ends at 22.8 MB after use. For the segment heap,
   the probe's range-by-range attribution is less reliable than for the default heap (a range can be counted
   under another heap); `HeapSummary`'s committed figure per heap is the one to read. The probe exists only in
   test builds.
-- **One unexplained desktop failure.** On `a23e829`, 1 of 8 desktop runs had one failing test, and its name
-  was not kept (section 8). The 7 runs after it passed, so the rate there is 1 in 8; on `63e6543` it was 0 in
-  10.
-- **Next.** The pull request is open; review fixes as asked, and the spec amendment for the answered entries.
+- **Desktop failures.** In this task, 1 of 20 desktop runs failed, the one that ran beside other commands
+  (section 8); its log is kept in full. In the earlier task, on `a23e829`, 1 of 8 runs had one failing test
+  whose name was not kept; on `63e6543`, 0 of 10.
+- **PERF-05's rise.** Its p95 went from about 0.87 s to about 1.05 s between `63e6543` and `ad17a9e`, with
+  no change to the indexer or the scanner; still about a tenth of the declared bound. Not investigated.
+- **Next.** The spec amendment for the fourteen answered entries, which then become resolved in
+  `specs/GAPS.md`; review fixes as asked.
 
-Open questions: the second, third, fifth, sixth, tenth, eleventh, thirteenth and fourteenth entries of
-`specs/GAPS.md` are open; the first, fourth, eighth, ninth and twelfth (2026-12-03) and the seventh
-(2026-12-04, with its stop kept for shortcuts that disagree within one source) are answered and wait for the
-spec amendment. Dependency changes: none; `Cargo.lock` is unchanged. The test feature `desktop-tests` of
-`ft-launcher-win` now also turns on three features of the `windows` crate already in the lockfile
-(`Win32_System_Ole`, `Win32_System_Memory`, `Win32_System_Diagnostics_ToolHelp`) for the memory probe; the
-release build does not use them.
+Open questions: none open in the code. All fourteen entries of `specs/GAPS.md` are answered by the code owner
+(the first, fourth, eighth, ninth and twelfth on 2026-12-03, the others on 2026-12-04, with the commits in
+section 6) and stay `Status: open` in the file until the spec is amended. Dependency changes: none;
+`Cargo.lock` is unchanged. The test feature `desktop-tests` of `ft-launcher-win` also turns on three features of
+the `windows` crate already in the lockfile (`Win32_System_Ole`, `Win32_System_Memory`,
+`Win32_System_Diagnostics_ToolHelp`) for the memory probe; the release build does not use them.

@@ -2,10 +2,29 @@
 
 This is how the launcher module is built from `specs/01-launcher.md`. It names requirements (REQ, PERF, WIN)
 and vectors (M-01, R-04 and so on) by the ids the spec gives them. Questions the spec does not answer are in
-`specs/GAPS.md`; this document describes where the code stops on each of them but does not repeat their ids.
-Five of them (the first, fourth, eighth, ninth and twelfth in that file) were answered by the code owner on
-2026-12-03, and the seventh on 2026-12-04; the code follows those answers, and the entries stay open in the file
-until the spec is amended. The seventh answer leaves one case open, and its stop remains for that case.
+`specs/GAPS.md`; this document refers to them by their position in that file and does not repeat their ids.
+The code owner answered all fourteen. The code follows every answer and has no stop left. The entries stay
+`Status: open` in the file until the spec is amended.
+
+| Entry | Answer, as built | Answered | Commit |
+| --- | --- | --- | --- |
+| 1st | The common reading outside the word table is the first one the reading data lists (section 3) | 2026-12-03 | `9eb65be` |
+| 2nd | A reading's ü may be typed as `v`, `u` or `ü` (section 3) | 2026-12-04 | `b80b571` |
+| 3rd | Lower to upper case, and a letter-digit change either way, start an English word (section 3) | 2026-12-04 | `ee4ae38` |
+| 4th | Initials and readings match from the start of the name only (section 3) | 2026-12-03 | `fddfac0` |
+| 5th | With "search local apps" off, pinned and recent system entries are hidden and their records kept (section 4) | 2026-12-04 | `e089016` |
+| 6th | A whole-name match through removed spaces or readings is at the prefix level (section 3) | 2026-12-04 | `ddf529f` |
+| 7th | Disagreeing shortcuts: the first source's, then the one whose shortcut path sorts first (section 2) | 2026-12-04 | `a23e829`, `d3df718` |
+| 8th | `.com`, `.bat` and `.cmd` targets count for "run as administrator" (section 4) | 2026-12-03 | `e23c5b7` |
+| 9th | Remember-position mode before any drag uses the WIN-07 fallback (section 4) | 2026-12-03 | `c9e6045` |
+| 10th | A protocol entry's menu has no "open location" (section 4) | 2026-12-04 | `883f82a` |
+| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry (section 2) | 2026-12-04 | `f7cc145` |
+| 12th | A `.com`, `.bat` or `.cmd` user item starts in its own folder (section 4) | 2026-12-03 | `e23c5b7` |
+| 13th | A run of digits is an English word (section 3) | 2026-12-04 | `55e3223` |
+| 14th | Initials and readings pass over symbols and white space between their units, never over text (section 3) | 2026-12-04 | `904bf8e` |
+
+`ad17a9e` then removed what only the stops needed: the unresolved view and the unresolved launch notice, their
+texts, and the example that measured unresolved shares.
 
 Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation for the Windows API
 and for those crates.
@@ -48,26 +67,25 @@ workspace uses resolver 3 and `rust-version = "1.85"`, the toolchain the gate ru
   are the same string: REQ-24 compares names as shown, and folding is for matching a query (REQ-41), so `A`
   and `Ａ`, or `Foo` and `foo`, stay two entries. One entry per group, chosen by source order and then path, so
   the choice is the same every time. Entries that share a name but not a target get a detail line (the path)
-  so the user can tell them apart (SRC-11). When grouped shortcuts differ in arguments (compared as written)
-  or start directory (compared as paths), the entry is still built, shown and searchable. As the code owner
-  answered on 2026-12-04 (the seventh open question), it launches the shortcut of the first source in the
-  order user Start menu, common Start menu, user desktop, public desktop, which is the source order above:
-  the entry is built from that shortcut, and "open" and "run as administrator" both hand that shortcut file to
-  the shell, so its own arguments and start directory apply. Shortcuts of later sources never matter. The
-  answer does not say which shortcut wins when the disagreeing ones are in that same first source (two folders
-  under one Start menu), so for that case only the entry remembers the disagreement and the code stops where
-  its launch request is built (`Entry::launch_target`) and nowhere else. The session contains that stop:
-  nothing is launched or recorded, the window stays and shows a notice that this entry's launch depends on an
-  open question, and the program goes on. "Open location" still works.
+  so the user can tell them apart (SRC-11). The entry is built from the chosen shortcut, and "open" and "run
+  as administrator" both hand that shortcut file to the shell, so its own arguments and start directory apply.
+  That choice is also what the code owner answered on 2026-12-04 for grouped shortcuts that disagree on
+  arguments or start directory (the seventh entry). The shortcut of the first source in the order user Start
+  menu, common Start menu, user desktop, public desktop is launched; that is the `SourceId` order. Within that
+  source, the one whose shortcut file path sorts first is launched. The answer does not name the comparison.
+  The code uses the one the catalog already uses for path identity: `PathKey` (separators unified, letters
+  upper-cased), compared as strings, ascending. So `c:\menu\A.lnk` comes before `C:\Menu\b.lnk`. That
+  comparison is the implementer's choice. Shortcuts of later sources never matter.
 - **User data.** User items, aliases, the pinned list (its order is the display order), the recent list (most
   recent first, no duplicates), usage history, and the remembered position. History counts successful opens
   per (folded query, entry) and in total, with a logical clock for "most recent". History is not capped:
   dropping a pair would change the order of a query the user did not touch (REQ-56). Counters saturate, and on
   load the clock is raised to the latest recorded open, so stored extremes cannot overflow or reorder.
 - **Removed user items.** Removal takes the item out of the catalog, the pinned and the recent areas (REQ-31).
-  Its aliases and usage history are set aside under its key and read by nothing, except that adding the same
-  path back stops at an open question (whether they apply again), before anything changes. An item that left
-  nothing behind comes back without a stop.
+  As the code owner answered on 2026-12-04 (the eleventh entry), it also deletes the item's aliases and usage
+  history. Adding the same path again gives a new entry with no aliases and no history. Nothing is kept for a
+  removed item. A stored user data file from before this answer may still carry a field with such data. It
+  loads without error, the field is dropped, and the next save does not write it.
 - **Settings.** Hotkey, summon position, input retention, search local apps, show recents, pinned and recent
   limits (REQ-60). Changes apply without a restart.
 
@@ -88,16 +106,24 @@ match.
 
 **Names.** A name is analysed once: its folded text with white space removed (with a map back to the displayed
 characters), and its characters that are not white space, each classed as Han (with its readings), letter,
-digit or symbol. An English word starts at a letter or digit whose previous character is not a letter or digit
-outside Han text. A lower-to-upper or letter-digit change inside a run is not a word start; that is an open
-question.
+digit or symbol. An English word starts at a letter or digit whose previous character is not a letter or
+digit. Inside one run of letters and digits, a change from lower to upper case starts a word, and so does a
+change between a letter and a digit in either direction; upper case after upper case does not (the third
+entry, answered on 2026-12-04). So `CodeBlocks` has the words C and B, `Win10Pro` has W, 1 and P, and
+`XMLHttpRequest` has X and R. A run of digits is a word (the thirteenth entry). Its first digit is its
+initial under REQ-43, so `vs2` matches Visual Studio 2022. In a REQ-46 mixed form it is text given as
+written, so `wx2` matches 微信2.
 
 **Readings.** Each Han character holds its readings without tones and which one is common. As the code owner
 answered on 2026-12-03, the common reading is the first one the reading data lists, except inside a word of
 the word table. The word table holds exactly the two words the vectors fix: 银行 (yin, hang) and 音乐 (yin,
 yue). The per-character data lists 行 as xing first and 乐 as le first, which is why the word table exists
 (checked in `crates/ft-launcher-core/tests/reading_data.rs`). Every listed reading stays matchable (REQ-47);
-the rule only says which one is common. `tests/common_reading.rs` pins it.
+the rule only says which one is common. `tests/common_reading.rs` pins it. A reading written with ü may be
+typed with `v` or with `u`, and `ü` itself still matches (the second entry, answered on 2026-12-04). So `lv` and
+`lu` match 绿, and `nv` and `nu` match 女, in full readings and in their prefixes. Readings that the standard
+spelling already writes with `u` (`ju`, `qu`, `xu`, `yu`) are unchanged: `jv` does not match 居. A reading
+initial is a consonant or a vowel and never ü, so reading initials are unchanged.
 
 **The forms (REQ-40 to REQ-50).** An entry matches only through a form a requirement states. Each form is tried
 on its own; a combination of forms no requirement states is not a match.
@@ -105,32 +131,42 @@ on its own; a combination of forms no requirement states is not a match.
 | Form | Example | Requirement | Kept |
 | --- | --- | --- | --- |
 | Q is a contiguous part of N, both folded, white space removed from both; anywhere in N | `chrome` on Google Chrome, `studio c` on Visual Studio Code, `notepad++` | REQ-41, REQ-42, REQ-48, REQ-49 | kept |
-| Q is a prefix of the initials of N's English words, N starting with an English word | `vsc`, `vs` on Visual Studio Code; `fbb` on Foo (Beta) Bar | REQ-43 | kept |
-| Q is a prefix of the full readings of N's Han characters written together, N starting with a Han character, any reading per character | `weix`, `weixin` on 微信; `wangyiyunyinle` | REQ-44, REQ-47 | kept |
+| Q is a prefix of the initials of N's English words, N starting with an English word; a word starts after a non-letter-or-digit, at a lower-to-upper change and at a letter-digit change; a digit run is a word | `vsc`, `vs` on Visual Studio Code; `fbb` on Foo (Beta) Bar; `cb` on CodeBlocks; `vs2` on Visual Studio 2022; `2g` on 2048 Game | REQ-43 (third and thirteenth entries) | kept |
+| Q is a prefix of the full readings of N's Han characters written together, N starting with a Han character, any reading per character, ü typed as `v`, `u` or `ü` | `weix`, `weixin` on 微信; `wangyiyunyinle`; `lvse`, `luse` on 绿色 | REQ-44, REQ-47 (second entry) | kept |
 | Q is a prefix of the reading initials of N's Han characters, N starting with a Han character | `wx` on 微信, `wyy` on 网易云音乐 | REQ-45 | kept |
-| Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐 | REQ-46 | kept |
+| The three forms above passing over symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, `weixinwang` on 微信·网页版 | REQ-43 to REQ-45 (fourteenth entry) | kept |
+| Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
-| A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code | none (the fourth open question, answered by the code owner: from the start only) | removed |
+| A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code; `wx` on ·微信 | none (the fourth entry: from the start only) | removed |
+| Initials or readings passing over a letter, a digit or a Han character | `wxb` on 微信PC版; `qp` on QQ音乐 Player; `wp` on Win10Pro | none (the fourteenth entry) | removed |
+| Upper case after upper case as a word start | `xh` on XMLHttpRequest | none (the third entry) | removed |
+| More than the first digit of a digit word as its initial | `vs20` on Visual Studio 2022 | none (the thirteenth entry) | removed |
 | Full readings and initials mixed inside one Han run | `wxin` on 微信, `wangyy` on 网易云音乐 | none: REQ-44 and REQ-45 each give one kind for the characters, REQ-46 one kind per Han part | removed |
 | A Han character as written together with readings | `微x` on 微信 | none | removed |
 | A prefix of a mixed form | `qqy`, `qqyin` on QQ音乐 | none: REQ-46 has no prefix clause, unlike REQ-43 to REQ-45 | removed |
 | English word initials inside a mixed form | `vsdm` on Visual Studio 代码 | none: REQ-46 gives English text as written | removed |
 | Reordered input | `xw` on 微信 | REQ-50 | never matched |
 
-Four terms the requirements use without defining are open questions, each with a stop: whether `v` or `u`
-stands for ü; whether a case or letter-digit change starts a word; whether a run of digits counts as English
-text (a word with its first digit as initial under REQ-43, text given as written under REQ-46); and whether a
-match through initials or readings passes over other text between the words or Han characters it uses (Han
-text between English words, or anything but white space between Han characters). Under the determined reading
-a digit run is not a word and a mixed name containing digits has no mixed form, and an initials or readings
-sequence ends at the first other text.
+**Passing over symbols (the fourteenth entry, answered on 2026-12-04).** A match through initials or readings
+may pass over punctuation, white space and symbols that stand between the words or Han characters it uses,
+and never over a letter, a digit or a Han character. White space is never a unit of a name, so it is passed
+over in any case. The passed-over characters are not highlighted. This concerns text between the units used.
+It does not change the fourth entry: such a match still starts at the beginning of the name, so a name that
+begins with a symbol (`·微信`) is not reached by skipping that symbol. The answers left no case at the start
+that needed another decision. A symbol typed in the query is still literal (REQ-49): `wx·w` matches 微信·网页版
+through no form, and `微信·网` matches it literally.
+
+**Prefix holes.** `tests/prefixes.rs` types every prefix of every M, H, R and L query. Prefixes that are not a
+stated form find nothing: `qqy` (M-20, H-05) and `qqy`, `qqyi`, `qqyin`, `qqyiny`, `qqyinyu` (M-21) on QQ音乐,
+because REQ-46 has no prefix clause. The answers of 2026-12-04 close none of these holes: they are about other
+forms. The test lists them and fails if any other prefix finds nothing.
 
 There is no length limit on names or queries. The literal form is one substring search (linear in name and
 query); the initials forms read one character per query character; the readings forms keep, per Han
 character, only the query positions some path can reach. Measured in a release build
-(`crates/ft-launcher-core/examples/bounds.rs`, i7-12700K): 2,000 names of 64 letters searched with `ab` take
-at most 1.4 ms, with `a` at most 2.5 ms, with 64 letters at most 3.9 ms; one name of 4,096 characters against a
-query of 4,096 characters takes at most 0.07 ms in either script.
+(`crates/ft-launcher-core/examples/bounds.rs`, i7-12700K, on `ad17a9e`): 2,000 names of 64 letters searched
+with `ab` take at most 0.78 ms, with `a` at most 2.15 ms, with 64 letters at most 2.44 ms; one name of 4,096
+characters against a query of 4,096 characters takes at most 0.054 ms in either script.
 
 **Highlights (REQ-51).** The literal form marks the characters of the substring, the initials forms the
 characters whose initials were used, the readings form the Han characters it read (the last one partly read
@@ -139,10 +175,12 @@ highlights (REQ-34). One entry gives one row however many of its names match (RE
 one with the lowest level, then fewest word jumps, earliest start, fewest uncommon readings, display name
 before aliases.
 
-**Levels (REQ-55).** `Exact`: the name equals the query after folding. `Prefix`: a literal match at the start
-of the name, or a readings, reading-initials or mixed match. `InitialsFromStart`: a word-initials match, placed
-between prefix and inner (implementer's choice). `Inner`: a literal match starting later. A whole-name match
-that needs removed spaces or readings sorts with `Prefix`; whether it belongs with `Exact` is an open question.
+**Levels (REQ-55).** `Exact`: the name equals the query after folding, only leading and trailing white space
+dropped. `Prefix`: a literal match at the start of the name, or a readings, reading-initials or mixed match.
+`InitialsFromStart`: a word-initials match, placed between prefix and inner (implementer's choice). `Inner`: a
+literal match starting later. A match that equals the whole name only after removing spaces (`googlechrome` on
+Goo gle Chrome), or only through readings (`weixin` on 微信, `qqyinyue` on QQ音乐), is at the prefix level, not
+the exact level (the sixth entry, answered on 2026-12-04). Each name of each entry is matched once.
 
 **Order.** Learned entries for this query first (at least the declared count of successful opens with this
 exact folded query, more first, then more recent); then the level; then fewer word jumps, earlier start, more
@@ -151,50 +189,11 @@ key. The reading count comes after everything R-09 names as "other conditions" (
 right before the final name and key tie-break. The key is total, so the same input, catalog and history give
 the same order (R-03).
 
-**Stops fire only on what the user would see.** A stop fires only when the open answer would change the
-membership or the order of the final result, or the name or characters a row shows; never on an intermediate
-comparison. For the questions about the forms (ü spelling, case word starts, digit runs, passing over other
-text) and the level of a whole-name match, each entry's matches are computed under every answer that could
-change them, each entry's shown name is picked under each combination of answers, and the final results are
-compared; when two combinations differ, the search stops at the first question, in the order of the gap list,
-whose answer alone changes the result. The reading count is exact for every hit, so two hits equal on
-everything before it are ordered by it and then by name and key, the same way on every run, with no stop.
-
-**Stops always run.** There is no switch that turns the checks for open questions off, in any build. The
-shipped configuration and the tested one are the same.
-
 **Learning.** Only a successful open is recorded (REQ-57). Clearing history empties recents and all counts
 (REQ-58).
 
 **Search runs synchronously on the UI thread** over the current snapshot. Each text change computes and
 replaces the results before the next message is read, so stale results are never shown (REQ-53, PERF-08).
-
-**The unresolved state.** The session builds the view inside `catch_unwind` (safe code), for a query and for
-the empty input alike. When building it reaches the marker of an open question, the view is the unresolved
-state: no rows, the previous rows are not kept, and the view says that this input depends on an open question
-in the specification. The event that asked for the view still completes (a summon still shows the window). The
-next input builds the view again. Any other panic is passed on. A contained stop costs about 2 to 5
-microseconds in a release build (measured by `crates/ft-launcher-core/examples/unresolved.rs`).
-
-**A stop at a launch.** The session builds a launch request ("open" or "run as administrator") inside
-`catch_unwind` as well. When building it reaches the marker of an open question, nothing is launched, nothing
-is recorded, the window stays shown, and a notice says that this entry's launch depends on an open question in
-the specification. Any other panic is passed on.
-
-How often input ends unresolved, measured with the same example after the forms, the order and the
-common-reading rule above (release build). On CAT-A, no prefix of any M, H, R or L query reaches a stop.
-Prefixes of vector queries that are not a stated form and so find nothing: `qqy` (M-20, H-05) and `qqy`,
-`qqyi`, `qqyin`, `qqyiny`, `qqyinyu` (M-21) on QQ音乐. On the 2,000-entry benchmark catalog, over every one-,
-two- and three-letter query from `a` to `z`:
-
-| Query length | Unresolved | Share | Search p50 / p95 |
-| --- | --- | --- | --- |
-| 1 letter | 0 of 26 | 0.0 % | 0.84 / 0.99 ms |
-| 2 letters | 0 of 676 | 0.0 % | 0.72 / 0.88 ms |
-| 3 letters | 0 of 17,576 | 0.0 % | 1.33 / 1.62 ms |
-
-Before the common-reading rule, 18, 161 and 75 of these ended unresolved, all on that question. The remaining
-open questions about the forms are still reachable through other text, for example `cb` on CAT-A.
 
 ## 4. Session
 
@@ -224,10 +223,18 @@ it, sized for that monitor and moved inside its work area; placed afresh by the 
 holds any of it. A summon from a second instance while shown uses that placement.
 
 **Nothing half-changed.** Placement, menu items and launch requests are computed before anything in the session
-changes, so a stop reached there (outside the view, caught at the Windows side's outer boundary and logged)
-leaves the session as it was. Stops reached while building the view are contained there (section 3). The empty
-view applies the display limits first and stops only when the two answers about system entries with local apps
-off would list different entries.
+changes.
+
+**Local apps off (the fifth entry, answered on 2026-12-04).** While "search local apps" is off, pinned and
+recent entries that come from the REQ-20 sources (Start menus, desktops, packaged apps) are not shown in the
+pinned and recent areas. Their records are kept: the pinned and recent lists are not changed, so turning the
+setting on again shows them where they were, in the same order. The display limits (REQ-60) apply after the
+hiding, to what is shown. That order is the implementer's choice: with a limit of 10, up to 10 user items are
+shown even when system entries came first in the list.
+
+**Protocol entries (the tenth entry, answered on 2026-12-04).** An entry whose target is a protocol address has
+no "open location" in its item menu. The rest of its menu works: pin or unpin, aliases, removal from the recent
+area, and the launch itself.
 
 **Start directories.** A shortcut is handed to the shell as the shortcut file, so its own arguments and start
 directory apply (REQ-73). A user-added executable starts in its own folder (O-11); as the code owner answered
@@ -241,8 +248,8 @@ user clicks another window. The session offers:
 - A window menu: opened by a right-click on the window outside the input box and outside a result row, and by
   Ctrl+M. Items: 添加文件… (system file dialog, owned by the launcher window), 添加文件夹… (system folder
   dialog), 清空使用历史.
-- The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row): 打开所在位置,
-  以管理员身份运行, 固定 or 取消固定, 添加别名…, one 移除别名「…」 per alias, 从最近区移除 in the recent area, and 移除条目 on
+- The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row): 打开所在位置
+  (not for a protocol entry), 以管理员身份运行 (executable targets only), 固定 or 取消固定, 添加别名…, one 移除别名「…」 per alias, 从最近区移除 in the recent area, and 移除条目 on
   user items only.
 - 添加别名… opens a small prompt owned by the launcher window with one input line; Enter confirms, Esc cancels.
 - The window does not hide while its own menu, dialog or prompt is open, and still hides on a click in another
@@ -286,8 +293,7 @@ waiting on its handles fails, it drops its watches and waits on the wake event a
 up to 60 seconds, rescanning the sources it can no longer watch; no loop spins on a failed wait. Dropping the
 indexer stops its thread and waits for it.
 
-Stops inside the search and at a launch are contained by the session (section 3). For everything else, a
-panic is contained at the job that raised it, logged, and the thread goes on to its next job; a guard at a
+A panic is contained at the job that raised it, logged, and the thread goes on to its next job; a guard at a
 thread's entry alone would let one panic end the thread for good. The jobs are: on the indexer, each message
 it handles, each catalog build (a build that panics sends nothing, so the last good catalog stays, and the
 next scan builds again) and each scan start, with a guard around each turn as well that pauses on the wake
@@ -295,8 +301,7 @@ event alone (1 second, doubling up to 60) so a panic that repeats cannot spin it
 workers, the scan or the checks; on the icon thread, each request; on a launch thread, its launch (a panic is
 a failed launch, so the session retires it); on the writer, each file write (a panic is a failed write, kept
 and tried again); on the log thread, each batch of lines; on the settings watch, each change; on the UI
-thread, each window message. A stop at any other open question therefore costs that one action, not the
-thread or the process. Every profile keeps the default unwinding panic strategy.
+thread, each window message. A panic therefore costs that one action, not the thread or the process. Every profile keeps the default unwinding panic strategy.
 
 **Window and input.** One top-level popup with the tool-window and topmost styles, created hidden at start and
 reused, so it has no taskbar button and no Alt+Tab entry (REQ-09). The input box is the system edit control,
@@ -406,15 +411,13 @@ as it is.
 - **Core.** One test per vector id whose expectation the core can decide, named by the id, in
   `tests/vectors.rs`. It reads `specs/01-launcher.md` with `include_str!` and parses the CAT-A block, the M and H
   tables and LAYOUT-1, failing if it finds fewer rows than the spec has. Every query is typed into the session
-  one character at a time, and after every character the view must be results for exactly that text or the
-  unresolved state. One test runs every vector in a row. `tests/prefixes.rs` takes every prefix of every M, H, R
-  and L query at two levels: the search over a set holding only the must-contain entry finds it and reaches no
-  stop; and the session, typed key by key, is never left with rows of an earlier text and meets the vector at the
+  one character at a time, and after every character the view must be results for exactly that text. One test
+  runs every vector in a row. `tests/prefixes.rs` takes every prefix of every M, H, R
+  and L query at two levels: the search over a set holding only the must-contain entry finds it; and the session, typed key by key, is never left with rows of an earlier text and meets the vector at the
   full query; prefixes that are not a stated form are listed in the test and must find nothing.
-  `tests/markers.rs` reaches each stop in the function that holds it with a should-panic test whose expected
-  text proves it is that stop, checks that stops while building the view end in the unresolved state, that
-  other stops leave the session unchanged, and that the same states without the trigger do not stop.
-  `tests/forms.rs` holds the forms table; `tests/session_rules.rs` the rules of section 4.
+  `tests/forms.rs` holds the forms table; `tests/answers.rs` pins the answers about the forms and the levels
+  (the second, third, sixth, thirteenth and fourteenth entries); `tests/session_rules.rs` the rules of sections 2
+  and 4, among them the fifth, seventh, tenth and eleventh entries.
 - **Headless Windows** (`crates/ft-launcher-win/tests/headless.rs`). Real folder scans over temporary trees with
   shortcut and internet-shortcut files created at test time (SRC-01 to SRC-14), the packaged Calculator's name
   and icon (SRC-13), a missing icon, an unreadable folder, shortcut arguments and start directory, launch
@@ -433,7 +436,7 @@ as it is.
   from its input box for the tests that type letters, and S-11 runs without it. The input method active on the
   development machine turns injected letters into composition otherwise. The switch exists only under a cargo
   feature that the release binary does not enable, and the phase 4 measurements are taken on a build without
-  it. Typing tests assert the final query; intermediate keys may show the unresolved state.
+  it. Typing tests assert the final query.
   Desktop tests touch only what they created. Before every injected key the foreground window, and before
   every click or drag the window under the point, must belong to a process the test started (its launchers,
   the editor probe, or a probe copy in one of its temporary folders); otherwise the test fails and injects
@@ -470,7 +473,6 @@ Declared before any measurement. A change needs a measurement that forces it.
 | Empty result text | 没有匹配的条目 |
 | Empty input text, nothing pinned or recent | 输入名称、拼音或首字母来搜索 |
 | Still loading (REQ-28) | （部分条目仍在加载） |
-| Unresolved state | 这个输入的结果取决于规格中尚未确定的规则，暂不显示结果 |
 | Alias row second line | 别名：followed by the alias |
 | Broken user item mark (REQ-32) | （已失效） |
 | Alias prompt title | 添加别名 |
