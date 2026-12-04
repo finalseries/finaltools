@@ -15,6 +15,11 @@ requirement that answers it (the last column below). The gap gate passes. Where 
 owner's answer", the requirement now states it. Read against the amended text, the matcher differed in two
 points of REQ-82 and REQ-83, fixed in `1e1ea28` (section 3, "Spec final v2").
 
+**The fifteenth to seventeenth entries.** Three details the amended text leaves open were put to the code owner,
+who answered them on 2026-12-04. They are recorded in `specs/GAPS.md` as entries 15 to 17 with `Status: open`
+until the spec is amended, so the gap gate fails on those three entries and on nothing else. The code follows
+the answers and has no stop. Where an answer left a detail open, the lead ruled (marked below).
+
 | Entry | Answer, as built | Answered | Commit | Requirement (final v2) |
 | --- | --- | --- | --- | --- |
 | 1st | The common reading outside the word table is the first one the reading data lists (section 3) | 2026-12-03 | `9eb65be` | REQ-84 |
@@ -31,6 +36,9 @@ points of REQ-82 and REQ-83, fixed in `1e1ea28` (section 3, "Spec final v2").
 | 12th | A `.com`, `.bat` or `.cmd` user item starts in its own folder (section 4) | 2026-12-03 | `e23c5b7` | REQ-73 |
 | 13th | A run of the digits 0 to 9 is an English word; English letters are A to Z (section 3) | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `55e3223`, `df075e8` | REQ-81 |
 | 14th | Initials and readings pass over Unicode punctuation, symbols and white space between their units, and over nothing else (section 3) | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `904bf8e`, `df075e8` | REQ-83 |
+| 15th | In the mixed form a run of punctuation and symbols between two units is passed over or typed whole as written, each run on its own (section 3) | 2026-12-04: the present behaviour stays; the run as a whole is that behaviour, as the lead read it | this pull request (no change) | open |
+| 16th | In the mixed form the characters after the last unit, whatever their class, may be left out of Q or typed as written; one run, left out or typed whole (section 3) | 2026-12-04; the run as a whole is the lead's ruling | this pull request | open |
+| 17th | An English letter is A to Z, a to z or their full-width forms, judged as written; the Kelvin sign and the long s are not (section 3) | 2026-12-04 | this pull request | open |
 
 `ad17a9e` then removed what only the stops needed: the unresolved view and the unresolved launch notice, their
 texts, and the example that measured unresolved shares. The lead's rulings on the third review about the 9th, 11th,
@@ -123,10 +131,19 @@ not match; the code owner confirmed them on 2026-12-04:
 | Class | Characters | Initials and readings |
 | --- | --- | --- |
 | Han | the characters the reading data gives a reading for, and CJK ideographs without one | read (one without a reading ends a reading match) |
-| English letter | `a` to `z` once folded (so also `A` to `Z` and their full-width forms) | start and continue words |
+| English letter | `A` to `Z`, `a` to `z` and their full-width forms, judged on the character as written in N (the seventeenth entry, answered on 2026-12-04) | start and continue words |
 | Digit | `0` to `9` once folded (also full-width) | start and continue words |
 | Skippable | Unicode punctuation (`P*`), Unicode symbols (`S*`); white space, which is not kept as a character | passed over |
-| Other | everything else: letters of other scripts, Latin letters with a diacritic, other numbers (fractions, circled numbers, other scripts' numerals), combining marks, format characters such as U+200B, controls, unassigned code points | not passed over: the match stops there |
+| Other | everything else: letters of other scripts, Latin letters with a diacritic, letters that only fold to `a` to `z` such as the Kelvin sign U+212A, the long s U+017F, other numbers (fractions, circled numbers, other scripts' numerals), combining marks, format characters such as U+200B, controls, unassigned code points | not passed over: the match stops there |
+
+**English letters (the seventeenth entry, answered on 2026-12-04).** Which characters are English letters is judged on the
+character as written in N, not on its folded form: the Kelvin sign (U+212A) folds to `k` but is not an English
+letter, and neither is the long s (U+017F). Both are Other characters, so they start no word and stop
+initials, readings and the mixed form (REQ-81 to REQ-83): `kt` does not find "Kelvin Tools" written with the
+Kelvin sign, and `kyy` does not find K音乐. The answer is about classes only. Literal matching (REQ-42) and the query's
+folding (REQ-41) are unchanged: both sides are folded with full-width mapping then lower-case mapping, so the
+Kelvin sign is `k` on either side (`k` and `kelvin` find "Kelvin Tools" literally, and a Kelvin sign typed in
+Q is a `k` for every form), while the long s stays `ſ` (lower case of itself; `s` does not find it, `ſ` does).
 
 The general categories come from the `unicode-general-category` crate (Unicode 16.0). An English word starts at
 an English letter or digit whose previous displayed character is not an English letter or digit. Inside one run of letters and digits, a change from lower to upper case starts a word, and so does a
@@ -163,7 +180,11 @@ on its own; a combination of forms no requirement states is not a match.
 | Literal text of the names the rows below remove: any character matches itself | `caf` and `é t` on Café Tools; `½ t` on Office ½ Tools; `ж音` on Ж音乐; `信½` on 微信½; `微` U+0301 on 微 U+0301 信 | REQ-42, REQ-48, REQ-49 | kept |
 | Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
 | The mixed form passing over punctuation, symbols and white space between two of its units | `officezs` on Office·助手, `qqyyplayer` on QQ音乐·Player, `wxpcb` on 微信（PC）版 | REQ-83, which counts REQ-46 among the initials and readings forms (spec final v2; `1e1ea28`) | kept |
-| Punctuation or a symbol of N typed as written inside the mixed form | `office·zs` on Office·助手 | not settled by REQ-46, REQ-49 and the sentence before the 2.5 table; asked, kept as before | kept |
+| A run of punctuation and symbols between two units of the mixed form typed whole as written, each run on its own | `office·zs` on Office·助手; `office··zs` on Office··助手; `office·zspro` and `officezs·pro` on Office·助手·Pro | REQ-46, REQ-49; the fifteenth entry, answered on 2026-12-04: the present behaviour stays | kept |
+| The mixed form leaving out the characters after N's last unit, whatever their class, or typing them whole as written | `qqyy` and `qqyy!` on QQ音乐!; `qqyy` and `qqyyé` on QQ音乐é; `qqyy` on QQ音乐 ② | REQ-46; the sixteenth entry, answered on 2026-12-04 | kept |
+| Part of a run of marks between two units typed, the rest passed over | `office·zs` on Office··助手 | none: the fifteenth entry keeps the present behaviour, a run passed over or typed whole | removed |
+| Part of the characters after the last unit typed | `qqyy!` and `qqyy?` on QQ音乐!? | none: the sixteenth entry answers that they may be left out, the earlier behaviour typed them whole; a part is neither (the lead's ruling) | removed |
+| A character that only folds to an English letter used as one | `kt` on Kelvin Tools and `kyy` on K音乐, each written with the Kelvin sign | none: the seventeenth entry, answered on 2026-12-04 | removed |
 | Initials or readings passing over a character that is neither a word or Han character nor punctuation, a symbol or white space; a name starting with one | `wx`, `weixin` on 微 U+0301 信 and on 微 U+200B 信; `o½t` on Office ½ Tools; `ct` on Café Tools; `ét` on Ébène Tools | none (the lead's ruling on the third review, about the 13th and 14th entries; confirmed by the code owner on 2026-12-04) | removed |
 | A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text, and English letters are A to Z by the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | removed |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
