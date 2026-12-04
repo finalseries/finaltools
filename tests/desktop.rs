@@ -578,6 +578,100 @@ fn o11_user_executable_starts_in_its_folder() {
     assert!(r.contains(&format!("cwd\t{}\n", tools.display())), "O-11: {r}");
 }
 
+/// N-02a: a Foo shortcut in the user Start menu and one in the public desktop, same target, different
+/// arguments and start directories. One row, and Enter starts the program with the user menu's `--a` in its
+/// start directory (REQ-79, REQ-73).
+#[test]
+fn n02a_merged_shortcuts_start_with_the_first_sources_arguments() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let mut setup = Setup::new("n02a");
+    let exe = setup.root.0.join("Apps").join("Foo").join("foo.exe");
+    probe_copy(&exe);
+    let (a, b) = (setup.root.dir("A"), setup.root.dir("B"));
+    let public = setup.root.dir("desktop-public");
+    make_lnk(&setup.start_menu.join("Foo.lnk"), &exe, "--a", Some(&a));
+    make_lnk(&public.join("Foo.lnk"), &exe, "--b", Some(&b));
+    setup.desktop_common = Some(public);
+    let l = setup.start();
+    l.summon();
+    let s = l.search("foo");
+    assert_eq!(s.names(), vec!["Foo"], "N-02a: one row");
+    press(VK_RETURN);
+    assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "N-02a: the app started");
+    let r = record(&setup).unwrap();
+    close_targets();
+    assert!(r.contains(&format!("cwd\t{}\n", a.display())), "N-02a start directory: {r}");
+    assert!(r.contains("args\t--a\n"), "N-02a arguments: {r}");
+}
+
+/// N-03 through the real item menu: run as administrator for a shortcut to a `.bat` file and a `.cmd` user
+/// item, not for a user document, a user folder or a protocol entry; the protocol entry has no "open
+/// location", and pinning it works (REQ-88, REQ-76).
+#[test]
+fn n03_item_menus_offer_run_as_administrator_for_executables_only() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("n03");
+    let tools = setup.root.dir("Tools");
+    let docs = setup.root.dir("资料");
+    let bat = tools.join("run.bat");
+    let cmd = tools.join("job.cmd");
+    let weekly = docs.join("周报.txt");
+    for f in [&bat, &cmd, &weekly] {
+        std::fs::write(f, "@exit\r\n").unwrap();
+    }
+    make_lnk(&setup.start_menu.join("run.lnk"), &bat, "", None);
+    std::fs::write(setup.desktop.join("某游戏.url"), "[InternetShortcut]\r\nURL=ms-calculator:\r\n").unwrap();
+    setup.write_user_data(&user_with(&[(&cmd, false), (&weekly, false), (&docs, true)]));
+    let l = setup.start();
+    l.summon();
+    const ADMIN: &str = "以管理员身份运行";
+    const LOCATION: &str = "打开所在位置";
+    let menu_of = |q: &str, name: &str| {
+        l.clear();
+        let s = l.search(q);
+        assert_eq!(s.names().first(), Some(&name), "{q}: {:?}", s.names());
+        press(ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_APPS);
+        let menu = l.wait("item menu", |s| s.menu.is_some()).menu.unwrap();
+        press(VK_ESCAPE);
+        l.wait_shown("menu closed", |s| s.menu.is_none());
+        menu
+    };
+    assert!(menu_of("run", "run").contains(&ADMIN.to_string()), "N-03a");
+    assert!(menu_of("job", "job.cmd").contains(&ADMIN.to_string()), "N-03c");
+    assert!(!menu_of("周报", "周报.txt").contains(&ADMIN.to_string()), "N-03g file");
+    assert!(!menu_of("资料", "资料").contains(&ADMIN.to_string()), "N-03g folder");
+    let game = menu_of("某游戏", "某游戏");
+    assert!(!game.contains(&ADMIN.to_string()) && !game.contains(&LOCATION.to_string()), "N-03f: {game:?}");
+    l.choose("固定");
+    l.clear();
+    l.wait_shown("N-03f pinned", |s| s.menu.is_none() && s.section("Pinned") == vec!["某游戏"]);
+}
+
+/// N-03d: a `.cmd` user item starts in its own folder (REQ-73). The file starts the probe, which records the
+/// start directory it inherits.
+#[test]
+fn n03d_a_cmd_user_item_starts_in_its_folder() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("n03d");
+    let tools = setup.root.dir("Tools");
+    let probe = setup.root.0.join("Apps").join("Job").join("job-probe.exe");
+    probe_copy(&probe);
+    let cmd = tools.join("job.cmd");
+    std::fs::write(&cmd, format!("@start \"\" \"{}\"\r\n", probe.display())).unwrap();
+    setup.write_user_data(&user_with(&[(&cmd, false)]));
+    let l = setup.start();
+    l.summon();
+    l.search("job");
+    press(VK_RETURN);
+    assert!(wait_until(Duration::from_secs(10), || record(&setup).is_some()), "N-03d: the file ran");
+    let r = record(&setup).unwrap();
+    close_targets();
+    assert!(r.contains(&format!("cwd\t{}\n", tools.display())), "N-03d: {r}");
+}
+
 /// L-04 and L-05 through the real item menu: a user item whose file is gone is marked, and "remove item"
 /// takes it out while another user item stays.
 #[test]
