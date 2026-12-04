@@ -50,10 +50,16 @@ fn stated_forms_match() {
         ("微信 PC版", "weixinpcban", Mixed, Prefix),
         ("微信2", "wx2", Mixed, Prefix),
         ("微信2", "weixin2", Mixed, Prefix),
-        // REQ-83 in the mixed form: punctuation, symbols and white space between two units passed over; a
-        // symbol typed as written is kept as before (an open question).
+        // REQ-83 in the mixed form: punctuation, symbols and white space between two units passed over, or
+        // typed whole as written (the fifteenth entry, answered on 2026-12-04: the present behaviour stays).
         ("Office·助手", "officezs", Mixed, Prefix),
         ("Office·助手", "office·zs", Mixed, Prefix),
+        ("Office··助手", "office··zs", Mixed, Prefix),
+        // The sixteenth entry, answered on 2026-12-04: the characters after the last unit left out whole, or
+        // typed whole.
+        ("QQ音乐!", "qqyy", Mixed, Prefix),
+        ("QQ音乐!", "qqyy!", Mixed, Prefix),
+        ("QQ音乐é", "qqyy", Mixed, Prefix),
     ];
     for (name, q, form, tier) in kept {
         assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name}");
@@ -101,6 +107,16 @@ fn combinations_no_requirement_states_do_not_match() {
         ("·QQ音乐", "·qqyy"),
         ("QQ½音乐", "qq½yy"),
         ("Café音乐", "caféyy"),
+        // A part of a run of marks between two units (the fifteenth entry) or of the characters after the last unit
+        // (the sixteenth entry): each run is left out or typed whole.
+        ("Office··助手", "office·zs"),
+        ("QQ音乐!?", "qqyy!"),
+        ("QQ音乐!?", "qqyy?"),
+        // A prefix of a mixed form stays missing when N has characters after its last unit.
+        ("QQ音乐!", "qqy"),
+        // A character that only folds to an English letter is not one (the seventeenth entry): the Kelvin sign U+212A.
+        ("\u{212A}elvin Tools", "kt"),
+        ("\u{212A}音乐", "kyy"),
     ];
     for (name, q) in removed {
         assert_eq!(found(name, q), None, "{q} must not match {name}");
