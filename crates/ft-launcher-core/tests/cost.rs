@@ -35,6 +35,7 @@ fn two_runs(k: usize) -> IndexedName {
         folded,
         display: display.into(),
         chars: chars.into(),
+        mixed: true,
     }
 }
 

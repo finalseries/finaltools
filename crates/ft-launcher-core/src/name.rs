@@ -66,6 +66,9 @@ pub struct IndexedName {
     pub flat_src: Box<[u32]>,
     /// The characters that are not white space, in order.
     pub chars: Box<[Ch]>,
+    /// Han text and an English letter or digit both present: a name the mixed form (REQ-46) can match. Kept
+    /// in the struct's padding, so it adds no bytes.
+    pub mixed: bool,
 }
 
 fn is_han_char(c: char) -> bool {
@@ -128,6 +131,7 @@ impl IndexedName {
             folded: folded.into(),
             flat: flat.into(),
             flat_src: flat_src.into(),
+            mixed: out.iter().any(Ch::is_han) && out.iter().any(Ch::is_word),
             chars: out.into(),
         }
     }

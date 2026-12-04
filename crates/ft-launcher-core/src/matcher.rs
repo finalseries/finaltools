@@ -292,6 +292,9 @@ impl Matcher {
     /// two sets, one for full readings and one for initials, so a run is never read half one way and half
     /// the other.
     fn mixed(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
+        if !name.mixed {
+            return None;
+        }
         let qc = &q.chars;
         let m = qc.len();
         let size = m + 1;
@@ -299,13 +302,11 @@ impl Matcher {
         let Matcher { a: cur, b: next, full, full_next, init, init_next, .. } = self;
         cur.reset(size);
         cur.relax(0, 0);
-        let (mut has_han, mut has_word) = (false, false);
         let chars = &name.chars;
         let mut i = 0;
         let result = loop {
             let Some(c) = chars.get(i) else { break cur.slot.get(m).copied().flatten() };
             if c.is_han() {
-                has_han = true;
                 full.reset(size);
                 init.reset(size);
                 full.merge(cur);
@@ -341,7 +342,6 @@ impl Matcher {
                 next.merge(full);
                 next.merge(init);
             } else {
-                has_word |= c.is_word();
                 next.reset(size);
                 for &p in &cur.keys {
                     let Some(st) = cur.slot[p] else { continue };
@@ -359,7 +359,7 @@ impl Matcher {
             }
         };
         self.steps += steps;
-        let st = result.filter(|_| has_han && has_word)?;
+        let st = result?;
         Some(Match {
             tier: Tier::Prefix,
             form: Form::Mixed,
