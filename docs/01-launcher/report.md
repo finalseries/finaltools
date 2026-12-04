@@ -14,7 +14,7 @@ named by the spec's ids. Entries of `specs/GAPS.md` are named by their position 
 | System | Windows 11 Pro 25H2, version 10.0.26200.9974, en-US display language |
 | Input method | Chinese (Simplified) input method active, Chinese mode for new windows |
 | Toolchain | Rust 1.85.0 |
-| Code measured | the launcher and the harness at commit `2e778e3`, the last commit that changes behaviour: every answer of `specs/GAPS.md` and every ruling of the lead on the third review (confirmed by the code owner on 2026-12-04) is in it, and no stop is left (section 6). After it, `f8fafc5` changes the waits of one headless test (section 7b), `d0d9fcb` and the commit that records the code owner's confirmation of the lead's rulings change comments only, and the other commits change only `docs/`; none of them changes the launcher or the harness, so they were not measured again |
+| Code measured | the launcher and the harness at commit `2e778e3`, the last commit that changes behaviour: every answer of `specs/GAPS.md` and every ruling of the lead on the third review (confirmed by the code owner on 2026-12-04) is in it, and no stop is left (section 6). After it, `f8fafc5` changes the waits of one headless test (section 7b), `d0d9fcb` and the commit that records the code owner's confirmation of the lead's rulings change comments only, and the other commits change only `docs/`; none of them changes the launcher or the harness, so they were not measured again. Spec final v2's matcher change `1e1ea28` was measured again in full (section 10) |
 | Launcher build | `cargo build --release --bin finaltools --target-dir target/measure`: release profile, no features, so none of the test switches and no state file |
 | Harness | `tests/perf.rs`, built with `cargo test --release --features desktop-tests --test perf`; it is a separate process |
 
@@ -452,6 +452,80 @@ The catalog CAT-A of section 4.1 is built and checked by `cat_a_catalog` (core).
 | U-04 | `u_04` | `indexer_refreshes_within_the_bound_and_keeps_a_failed_source`, `a_failed_scan_keeps_the_last_good_items` |  | core, headless |  |
 | U-05 | `u_05` | `indexer_refreshes_within_the_bound_and_keeps_a_failed_source` | `u05_summon_and_type_right_after_start`, `the_window_is_found_only_once_its_hotkey_is_registered` | core, headless, desktop | The test presses the hotkey once, as soon as the window can be found. It failed in three of five suite runs before the fix: the window could be found before its hotkey was registered. The launcher now names its window only after the registration; the second test checks that order over five starts. |
 
+## 4a. Vectors of sections 4.12 and 4.13 (spec final v2)
+
+Spec final v2 added these vectors. Each has a core test named by its id in `crates/ft-launcher-core/tests/vectors.rs`
+(`x_01` for X-01, `n_02a` for N-02a). CAT-C and the three tables of 4.12 are read from the spec text, as CAT-A and the M and H
+tables are; `every_section_4_12_row_has_a_test` and `every_section_4_13_vector_has_a_test` check every id
+against the spec. "Before" names a test that already had the same input and expectation before these
+vectors (the same query on the same name, or the same steps); "no" means none did. Every one of them passed on
+the code as merged (`1cd74b1`) and passes after `1e1ea28`. The differences found (section 10) came from
+reading the requirements, not from these vectors.
+
+| Vector | Query | Expected | Core test | Before | Result |
+| --- | --- | --- | --- | --- | --- |
+| X-01 | `lvse` | C01 | `x_01` | no | pass |
+| X-02 | `luse` | C01 | `x_02` | no | pass |
+| X-03 | `lüse` | C01 | `x_03` | no | pass |
+| X-04 | `lsxzq` | C01 | `x_04` | no | pass |
+| X-05 | `jujia` | C02 | `x_05` | no | pass |
+| X-06 | `jvjia` | not C02 | `x_06` | no | pass |
+| X-07 | `w1p` | C03 | `x_07` | `a_digit_run_is_a_word` (answers.rs): `w1p` on Win10Pro | pass |
+| X-08 | `wp` | not C03 | `x_08` | `a_digit_run_is_a_word` (answers.rs), `combinations_no_requirement_states_do_not_match` (forms.rs): `wp` on Win10Pro | pass |
+| X-09 | `2g` | C04 | `x_09` | `a_digit_run_is_a_word` (answers.rs), `stated_forms_match` (forms.rs): `2g` on 2048 Game | pass |
+| X-10 | `mah` | C05 | `x_10` | no | pass |
+| X-11 | `mahd` | not C05 | `x_11` | no | pass |
+| X-12 | `qqyy2024` | C06 | `x_12` | no | pass |
+| X-13 | `wxwyb` | C07, not C14 | `x_13` | no | pass |
+| X-14 | `weixinwangyeban` | C07 | `x_14` | no | pass |
+| X-15 | `ot` | not C08 | `x_15` | no | pass |
+| X-16 | `office` | C08 | `x_16` | no | pass |
+| X-17 | `ct` | not C09 | `x_17` | no | pass |
+| X-18 | `cr` | C09 | `x_18` | no | pass |
+| X-19 | `np` | not C10 | `x_19` | no | pass |
+| X-20 | `note` | C10 | `x_20` | no | pass |
+| X-21 | `bq` | not C11 | `x_21` | no | pass |
+| X-22 | `bianqian` | not C11 | `x_22` | no | pass |
+| X-23 | `便签` | C11 | `x_23` | no | pass |
+| X-24 | `yy` | not C06, C12 | `x_24` | no | pass |
+| X-25 | `yinyue` | not C06, C12 | `x_25` | no | pass |
+| X-26 | `音乐` | C06, C12 | `x_26` | no | pass |
+| X-27 | `xing` | C18 | `x_27` | no | pass |
+| X-28 | `weixin` | C13 before C14 | `x_28` | no | pass |
+| X-29 | `googlechrome` | C15 before C16 | `x_29` | no | pass |
+| X-30 | `hang` | C17 before C18 | `x_30` | no | pass |
+| X-31 | `yy` (CAT-A) | not A02, A10 | `x_31` | `initials_and_readings_do_not_start_later_through_the_session` (start_rule.rs) | pass |
+| X-32 | `yinyue` (CAT-A) | not A02, A10 | `x_32` | no | pass |
+| X-33 | `sc` (CAT-A) | not A03 | `x_33` | `initials_and_readings_do_not_start_later_through_the_session` (start_rule.rs) | pass |
+| X-34 | `vs2` (CAT-A) | A04, not A03 | `x_34` | no | pass |
+
+X-30's premise holds: the reading data (pinyin-data 0.15.0, design section 3) lists xing first for 行; `x_30`
+checks it before the order.
+
+| Vector | Core test | Before | Headless | Desktop | Result |
+| --- | --- | --- | --- | --- | --- |
+| N-01 | `n_01` | no (`local_apps_off_hides_their_pins_and_recents_and_keeps_them` is the same rule on other entries) | | | pass |
+| N-02a | `n_02a` | no (`disagreeing_shortcuts_launch_the_one_of_the_first_source` differs in arguments or in start directory, not both) | `n02_merged_shortcuts_on_real_files` | `n02a_merged_shortcuts_start_with_the_first_sources_arguments` | pass |
+| N-02b | `n_02b` | yes: `disagreeing_shortcuts_launch_the_one_of_the_first_source` (common menu before user desktop, arguments differing) | `n02_merged_shortcuts_on_real_files` | | pass |
+| N-02c | `n_02c` | yes: the same test (user desktop before public desktop) | `n02_merged_shortcuts_on_real_files` | | pass |
+| N-02d | `n_02d` | no (`disagreeing_shortcuts_in_one_source_launch_the_one_whose_path_sorts_first` has other paths and no rescan or restart) | `n02_merged_shortcuts_on_real_files` | | pass |
+| N-03a | `n_03a` | yes: `com_bat_and_cmd_are_handled_as_executables` (a shortcut to `C:\Tools\run.bat`) | `n03_executable_entries_from_real_shortcuts` | `n03_item_menus_offer_run_as_administrator_for_executables_only` | pass |
+| N-03b | `n_03b` | no (`.com` and `.BAT` were tested, not `.COM`) | `n03_executable_entries_from_real_shortcuts` with `OLD.CMD`: this machine's shell link object refuses to save a shortcut to any `.com` target | | pass |
+| N-03c | `n_03c` | no (`D:\Tools\build.cmd`) | | `n03_item_menus_offer_run_as_administrator_for_executables_only` | pass |
+| N-03d | `n_03d` | no (`D:\Tools\build.cmd`) | | `n03d_a_cmd_user_item_starts_in_its_folder` | pass |
+| N-03e | `n_03e` | yes, desktop: `o09_packaged_app_menu_has_no_open_location` reads Calculator's real menu | | `o09_packaged_app_menu_has_no_open_location` | pass |
+| N-03f | `n_03f` | yes: `a_protocol_entry_has_no_open_location_and_the_rest_of_its_menu_works` (SRC-07's entry) | the protocol entry in `n03_executable_entries_from_real_shortcuts` | `n03_item_menus_offer_run_as_administrator_for_executables_only` | pass |
+| N-03g | `n_03g` | no | | `n03_item_menus_offer_run_as_administrator_for_executables_only` | pass |
+| N-04 | `n_04` | no (`remembered_mode_before_any_drag_centres_on_the_primary_monitor` has no change of primary monitor and no restart) | | needs a person (section 5) | pass (core) |
+| N-05 | `n_05` | no (`removal_deletes_aliases_and_history_and_adding_back_is_a_new_entry` is the same rule on other names) | | | pass |
+| N-06 | `n_06`, with its control run | no (`an_old_launch_outcome_teaches_nothing_to_the_same_path_added_back` has one launch outstanding) | | | pass |
+
+N-04 runs in the core on LAYOUT-1: summoned with the pointer on M1 and then M2, then M2 made the primary
+monitor while running (the layout's coordinates shifted so that the new primary is at the origin, as Windows
+does), then both stores written and read back into a new session with M1 primary again, then a drag, then a
+second restart. N-06 opens X K times without finishing any, removes and adds it back, then finishes all K;
+the control run does the same without the removal.
+
 ## 5. Checks that need a person
 
 These are not automated: they need a second or third monitor, a change to the operator's system, or the
@@ -482,30 +556,37 @@ or as close as the hardware allows. "Summon" means pressing the hotkey; "W" is 6
 | S-05 | Summon, then click an empty spot of the desktop with no icon under it. | The window hides. |
 | S-10 | Summon, look at the taskbar, then press Alt+Tab. | No taskbar button for the launcher and no entry in the Alt+Tab list. |
 | PERF-04 | Restart the machine with the launcher set to start with the system; as soon as the desktop appears, press the hotkey and type. | The window shows and takes the typing within 1 second of the launcher's start (the launcher's log has its start time). |
+| N-04 | Start from a fresh data folder (no `user-data.json`), summon position "remember position", LAYOUT-1. 1: pointer on M1, summon. 2: hide, pointer on M2, summon. 3: hide, make M2 the primary monitor (Settings, Display, "Make this my main display"), summon. 4: quit the launcher, make M1 the primary monitor again with M2 still connected, start the launcher, summon. 5: drag the window to a spot of M1 where it is fully visible and not centred, release, hide, summon. 6: quit, start, summon. | 1: on M1, where "primary monitor" mode puts it. 2: the same place. 3: on M2, where "primary monitor" mode puts it. 4: on M1 at the place of step 1, not that of step 3. 5 and 6: at the release point. |
+| N-03b | Make a shortcut in the Start menu folder to a file named `OLD.COM` (this machine's shell link object refused to save one, so this was not run here), open its item menu. | The menu has 以管理员身份运行. |
 
 ## 6. Open questions in `specs/GAPS.md`
+
+**Spec final v2.** PR #4, merged to `main` as `a548c3d` on 2026-12-04, amended the spec with REQ-78 to REQ-88
+and marked all fourteen entries `Status: resolved`, each with the requirement that answers it (the last column
+below). The gap gate now passes: `specs/GAPS.md has 0 open and 14 resolved entries`. The paragraph below and
+the table describe the state before that amendment; section 10 has what changed.
 
 The code owner answered every entry. The code follows every answer and has no stop left: no marker is left
 outside `specs/`, and the local gap gate fails only on the fourteen entries that are still `Status: open` in
 the file, which changes only with the spec. Each answer was implemented in its own commit, which removed the
 stop, its marker and its marker test, made the answer the rule and added tests that pin it.
 
-| Entry | Subject | Answer, as built | Answered | Commit |
-| --- | --- | --- | --- | --- |
-| 1st | Common reading of a multi-reading character inside a word | The first listed reading, except in the word table | 2026-12-03 | `9eb65be` |
-| 2nd | ASCII spelling of ü in a reading | `v` or `u`, and `ü` itself; readings written with `u` unchanged | 2026-12-04 | `b80b571` |
-| 3rd | Whether a case or letter-digit change starts an English word | Lower to upper, and letter to digit either way, start a word; upper to upper does not | 2026-12-04 | `ee4ae38` |
-| 4th | Whether initials or readings may start after the beginning of the name | From the start only | 2026-12-03 | `fddfac0` |
-| 5th | Pinned and recent system entries while "search local apps" is off | Hidden, records kept, shown again in the same order when turned on | 2026-12-04 | `e089016` |
-| 6th | Level of a whole-name match through removed spaces or readings | The prefix level | 2026-12-04 | `ddf529f` |
-| 7th | Launch of one entry whose shortcuts (same name and target) disagree on arguments or start directory | The first source's shortcut (user Start menu, common Start menu, user desktop, public desktop); within one source, the one whose shortcut path sorts first | 2026-12-04 | `a23e829`, `d3df718` |
-| 8th | `.com`, `.bat` and `.cmd` targets and "run as administrator" | They count | 2026-12-03 | `e23c5b7` |
-| 9th | Remember-position mode before any drag | Centred on the primary work area as it is at each summon, nothing written; the first drag writes the first position; WIN-07 only for a remembered position | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `c9e6045`, `67e6f74` |
-| 10th | "Open location" for a protocol entry | Not offered; the rest of the menu works | 2026-12-04 | `883f82a` |
-| 11th | Aliases and history of a removed user item that is added back | Removal deletes them; adding back is a new entry; a launch of the removed one that finishes later teaches the new one nothing | 2026-12-04; the late launch is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `f7cc145`, `b184941` |
-| 12th | Start directory of a `.com`, `.bat` or `.cmd` user item | Its own folder | 2026-12-03 | `e23c5b7` |
-| 13th | Whether a digit run in a name is English text | It is a word: first digit as initial (REQ-43), as written in a mixed form (REQ-46). Digits are 0 to 9 and English letters A to Z after folding | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `55e3223`, `df075e8` |
-| 14th | Whether initials or readings may pass over other text | Over Unicode punctuation, white space and symbols between the units used, and over nothing else | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `904bf8e`, `df075e8` |
+| Entry | Subject | Answer, as built | Answered | Commit | Requirement (final v2) |
+| --- | --- | --- | --- | --- | --- |
+| 1st | Common reading of a multi-reading character inside a word | The first listed reading, except in the word table | 2026-12-03 | `9eb65be` | REQ-84 |
+| 2nd | ASCII spelling of ü in a reading | `v` or `u`, and `ü` itself; readings written with `u` unchanged | 2026-12-04 | `b80b571` | REQ-85 |
+| 3rd | Whether a case or letter-digit change starts an English word | Lower to upper, and letter to digit either way, start a word; upper to upper does not | 2026-12-04 | `ee4ae38` | REQ-81 |
+| 4th | Whether initials or readings may start after the beginning of the name | From the start only | 2026-12-03 | `fddfac0` | REQ-82 |
+| 5th | Pinned and recent system entries while "search local apps" is off | Hidden, records kept, shown again in the same order when turned on | 2026-12-04 | `e089016` | REQ-87 |
+| 6th | Level of a whole-name match through removed spaces or readings | The prefix level | 2026-12-04 | `ddf529f` | REQ-86 |
+| 7th | Launch of one entry whose shortcuts (same name and target) disagree on arguments or start directory | The first source's shortcut (user Start menu, common Start menu, user desktop, public desktop); within one source, the one whose shortcut path sorts first | 2026-12-04 | `a23e829`, `d3df718` | REQ-79 |
+| 8th | `.com`, `.bat` and `.cmd` targets and "run as administrator" | They count | 2026-12-03 | `e23c5b7` | REQ-88 |
+| 9th | Remember-position mode before any drag | Centred on the primary work area as it is at each summon, nothing written; the first drag writes the first position; WIN-07 only for a remembered position | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `c9e6045`, `67e6f74` | REQ-78 |
+| 10th | "Open location" for a protocol entry | Not offered; the rest of the menu works | 2026-12-04 | `883f82a` | REQ-76 |
+| 11th | Aliases and history of a removed user item that is added back | Removal deletes them; adding back is a new entry; a launch of the removed one that finishes later teaches the new one nothing | 2026-12-04; the late launch is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `f7cc145`, `b184941` | REQ-80 |
+| 12th | Start directory of a `.com`, `.bat` or `.cmd` user item | Its own folder | 2026-12-03 | `e23c5b7` | REQ-73 |
+| 13th | Whether a digit run in a name is English text | It is a word: first digit as initial (REQ-43), as written in a mixed form (REQ-46). Digits are 0 to 9 and English letters A to Z after folding | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `55e3223`, `df075e8` | REQ-81 |
+| 14th | Whether initials or readings may pass over other text | Over Unicode punctuation, white space and symbols between the units used, and over nothing else | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `904bf8e`, `df075e8` | REQ-83 |
 
 `ad17a9e` removed what only the stops needed: the unresolved view and the unresolved launch notice with their
 texts, the session's containment of markers, and the example that measured unresolved shares. The per-job
@@ -709,7 +790,7 @@ confirmation, no behaviour change) and `docs/` changes.
 | Lockfile delta | `.github/cleanroom/lock-delta.sh <merge base> HEAD` | one crate added by this phase: `unicode-general-category` 1.1.0 from the registry (Apache-2.0, no dependencies of its own), for the character classes of the lead's ruling on the third review, confirmed by the code owner on 2026-12-04; the other 27 added since the merge base with main are from the first phase |
 | Segment heap | the desktop test `the_launcher_asks_for_the_segment_heap` reads the manifest resource of the built executable | passed in every run above |
 | Markers | `git grep -n -w -E 'GAP-[0-9]+' -- . ':(exclude)specs/'` | no match outside `specs/` |
-| Open questions | `.github/cleanroom/gap-gate.sh HEAD` | fails as expected, only on the 14 entries of `specs/GAPS.md` that are `Status: open`; no marker finding |
+| Open questions | `.github/cleanroom/gap-gate.sh HEAD` | at the time, failed as expected, only on the 14 entries of `specs/GAPS.md` that were `Status: open`; no marker finding. Since spec final v2 it passes (section 10) |
 | Workspace | `workspace-check.sh` needs `jq`, which this machine lacks; checked by hand with `cargo metadata --no-deps --offline` | three packages, all workspace members; every tracked `Cargo.toml` is one of them; all three path dependencies carry `version = "0.0.0"` |
 
 **The launcher's trace.** The lines added for section 7a that say when the window is shown or hidden, when the
@@ -741,12 +822,101 @@ summon, none of them on a keystroke or a show. The measured release build is the
   the fix, 20 of 20 runs passed. A series run while a person uses the desk after the fix was not run.
 - **PERF-05's rise.** Not the code: the earlier commit measures the same as the current one under the same
   conditions (section 2). Why a full run's later samples are slower than a lone run's was not established.
-- **Next.** The spec amendment for the fourteen answered entries, which then become resolved in
-  `specs/GAPS.md`; review fixes as asked.
+- **Next.** Done: spec final v2 amended the spec for the fourteen answered entries, now resolved in
+  `specs/GAPS.md` (section 10). Left: the questions of section 10, and review fixes as asked.
 
-Open questions: none open in the code. All fourteen entries of `specs/GAPS.md` are answered by the code owner
-(the first, fourth, eighth, ninth and twelfth on 2026-12-03, the others on 2026-12-04, with the commits in
-section 6) and stay `Status: open` in the file until the spec is amended. Dependency changes: one crate added,
+## 10. Spec final v2
+
+**The sync.** PR #4 merged spec final v2 into `main` as `a548c3d`. `feat/01-launcher` took it as the merge
+commit `c11fcc2`, with `specs/GAPS.md` taken whole from `main`; the merge changed nothing outside `specs/`, and
+every existing test passed unchanged (the tests that read tables from the spec text read version 2 as they
+were). On `c11fcc2` the workspace tests, clippy, `cargo deny`, the marker search and the three cleanroom
+scripts passed, the gap gate with `0 open and 14 resolved entries`. PR #3 was then merged into `main` as
+`1cd74b1`, after both of its checks (`cleanroom-deps`, `cleanroom-diff`) had passed on `c11fcc2`. What follows
+was done on `fix/01-launcher-spec-v2` from `1cd74b1`.
+
+**The new vectors.** Section 4a: every vector of 4.12 and 4.13 has a test named by its id, and every one passed
+on the code as merged.
+
+**The requirements read against the code.**
+
+| Requirement | Finding |
+| --- | --- |
+| REQ-78 (remember-position mode before any drag) | as built: centred on the primary work area as it is at each summon, nothing written, also across a restart with the primary monitor changed (N-04) |
+| REQ-79 (merged shortcuts) | as built; the comparison within one source is written in design section 2 (`PathKey`, ascending), as REQ-79 asks |
+| REQ-80 (a removed user item added back) | as built, for a late failure and a late cancel as well as a late success (`late_failures_and_successes_of_a_removed_item_teach_the_item_added_back_nothing`) |
+| REQ-81 (English words) | as built |
+| REQ-82 (start of a match) | **differed**: a name that begins with white space had initials, readings and mixed matches (`wx` on " 微信"), and one that begins with a symbol a mixed match when the symbol was typed (`·qqyy` on ·QQ音乐). Fixed in `1e1ea28` |
+| REQ-83 (what a match passes over) | the set is exactly general categories P, S and Z and White_Space (every Unicode scalar value checked). **Differed** in the mixed form, which the paragraph before the 2.5 table counts among the initials and readings forms: it did not pass over punctuation, symbols and white space between its units (`officezs` on Office·助手), and it crossed other characters typed as written (`qq½yy` on QQ½音乐, `caféyy` on Café音乐). Fixed in `1e1ea28` |
+| REQ-84 (common reading) | as built; design section 3 now names the data and its version: pinyin-data 0.15.0, as the `pinyin` crate 0.11.0 ships it. X-30's premise holds: 行 is listed xíng first |
+| REQ-85 (ü) | as built: `lüse` (X-03) matches, `jvjia` (X-06) does not |
+| REQ-86 (exact level) | as built |
+| REQ-87 (local apps off) | as built (N-01) |
+| REQ-88 (executable entries) | as built; the extension is compared without case (N-03b) |
+| REQ-76 (protocol entries) | as built (N-03f) |
+| The sentence before the 2.5 table | the forms table of design section 3 lists every form; the two rows `1e1ea28` removed were not stated forms |
+
+**The fix.** `1e1ea28` makes initials, readings and the mixed form start at the first displayed character or not
+at all, and makes the mixed form pass over punctuation, symbols and white space between two of its units and
+stop at a character of the Other class between two units. It adds no stored data and nothing per keystroke;
+`tests/cost.rs` and `tests/no_rebuild.rs` pass unchanged. Its tests fail without it:
+`a_name_that_starts_with_white_space_or_a_symbol_has_no_initials_or_readings_match` and
+`the_mixed_form_passes_over_symbols_between_units_and_stops_at_anything_else` in `tests/answers.rs`.
+
+**Questions the amended text leaves open.** The code keeps its earlier behaviour on each, and no vector needs
+them.
+1. In the mixed form (REQ-46), may a punctuation mark or symbol of N also be typed as written (`office·zs` on
+   Office·助手), or is it only passed over (REQ-83)? The code accepts both.
+2. In the mixed form, must characters after the last English word or Han character of N (the `!` of QQ音乐!,
+   the `é` of QQ音乐é) be typed as written, or are they left out of Q? The code needs them typed as written.
+3. Does REQ-41's case-insensitivity follow Unicode case folding, under which `ſ` folds to `s` and so counts as
+   an English letter under REQ-81, or lower-case mapping, under which it does not? The code uses lower-case
+   mapping, so `ſ` is not an English letter and the Kelvin sign `K` (lower case `k`) is.
+
+**Windows side.** This machine's shell link object refuses to save a shortcut to any `.com` target (`E_FAIL`,
+whether the file exists or not), so N-03b runs in the core and as a person's check (section 5); the headless
+test checks the same rule on a real shortcut to `OLD.CMD`. N-04's desktop part needs LAYOUT-1's monitors and is
+a person's check.
+
+**Measured again.** `1e1ea28` changes the matcher, so the harness ran in full on the launcher built from the
+branch head (the commits after `1e1ea28` change only tests and `docs/`), with the same declared values and
+32 samples per timing (36 for PERF-02). A first attempt stopped itself before injecting anything because a
+person was using the machine; the second ran with no person's input recorded.
+
+| Budget | Spec limit | Measured: p50 / p95 / max | Result |
+| --- | --- | --- | --- |
+| PERF-01 | 0.1 s | in front and focused: 7.99 / 10.74 / 12.61 ms; first final frame: 36.38 / 47.03 / 48.99 ms | pass |
+| PERF-02 | 0.1 s | 29.75 / 35.81 / 37.71 ms | pass |
+| PERF-03 | 0.1 s | not visible: 1.23 / 2.11 / 2.24 ms; first frame without the window: 16.74 / 19.16 / 20.34 ms; opened 32 of 32 | pass |
+| PERF-04 | 1 s | 59.07 / 67.18 / 102.83 ms (warm starts) | pass |
+| PERF-05 | declared 10 s | watched folder alone: 878.30 / 996.53 / 1,003.19 ms; real sources: 863.07 / 993.29 / 1,011.50 ms | pass |
+| PERF-06 | declared 0.1 % | 0.016 s in 600.0 s: 0.0026 % | pass |
+| PERF-07 hidden | 30 MB | 13.8 MB never shown, 22.9 MB after use, 22.1 MB after the idle window | pass |
+| PERF-07 shown | 80 MB | max 30.07 MB (p50 27.97) | pass |
+| PERF-08 | every key, final view | 32 of 32 bursts; last character to the final view 40.09 / 57.05 / 58.05 ms | pass |
+
+Every figure is within a few milliseconds or a few hundred kilobytes of the run on `2e778e3` (section 2).
+
+**Final run.** On the head of `fix/01-launcher-spec-v2`, Rust 1.85.0:
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Workspace tests | `cargo +1.85.0 test --workspace`, three times in a row | 3 of 3 runs: 270 passed, 0 failed, 0 ignored. Core 239: vectors 171, session rules 24, units 14, answers 9, common reading 4, forms 4, reading data 4, start rule 4, cost 2, prefixes 2, no rebuild 1. Windows crate 31: failures 18, headless 11, unit 2 |
+| Desktop suite | `cargo +1.85.0 test --features desktop-tests --test desktop -- --test-threads=1`, once | 32 passed, 0 failed; no person's input recorded |
+| Clippy | `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings`, the same with `--all-features`, and `--release --features desktop-tests --test perf --test desktop` | clean |
+| Dependencies | `cargo deny --all-features check licenses sources bans` | bans ok, licenses ok, sources ok |
+| Markers | `git grep -n -w -E 'GAP-[0-9]+' -- . ':(exclude)specs/'` | no match outside `specs/` |
+| Open questions | `.github/cleanroom/gap-gate.sh HEAD` | passed: `specs/GAPS.md has 0 open and 14 resolved entries` |
+| Diff scan | `.github/cleanroom/diff-scan.sh <merge base> HEAD` | passed, no findings |
+| Lockfile delta | `.github/cleanroom/lock-delta.sh <merge base> HEAD` | no crate added, removed or changed |
+
+This machine has no `iconv`, which the three cleanroom scripts call only as `iconv -f UTF-8 -t UTF-8` to check
+that a file is UTF-8; they ran with a stand-in on the path that does exactly that check (strict UTF-8
+decoding) and nothing else.
+
+Open questions: no open GAP id. All fourteen entries of `specs/GAPS.md` are resolved on `main` by spec final v2
+(REQ-73, REQ-76, REQ-78 to REQ-88; section 6), and the gap gate passes. Three questions on details the amended
+text leaves open are in section 10; none needs a marker, since the code keeps its earlier behaviour there. Dependency changes: one crate added,
 `unicode-general-category` 1.1.0 (Apache-2.0, from the registry, no dependencies), a dependency of
 `ft-launcher-core`; it is the one change to `Cargo.lock`. The test feature `desktop-tests` of `ft-launcher-win` also turns on three features of
 the `windows` crate already in the lockfile (`Win32_System_Ole`, `Win32_System_Memory`,

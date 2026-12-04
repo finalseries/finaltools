@@ -9,22 +9,28 @@ on the third review, applying the answers and the code owner's principle that wh
 not match; those rulings are marked as the lead's below, and the code owner confirmed all of them on
 2026-12-04 ("三項都同意，維持現況": agrees with all three, keep them as they are).
 
-| Entry | Answer, as built | Answered | Commit |
-| --- | --- | --- | --- |
-| 1st | The common reading outside the word table is the first one the reading data lists (section 3) | 2026-12-03 | `9eb65be` |
-| 2nd | A reading's ü may be typed as `v`, `u` or `ü` (section 3) | 2026-12-04 | `b80b571` |
-| 3rd | Lower to upper case, and a letter-digit change either way, start an English word (section 3) | 2026-12-04 | `ee4ae38` |
-| 4th | Initials and readings match from the start of the name only (section 3) | 2026-12-03 | `fddfac0` |
-| 5th | With "search local apps" off, pinned and recent system entries are hidden and their records kept (section 4) | 2026-12-04 | `e089016` |
-| 6th | A whole-name match through removed spaces or readings is at the prefix level (section 3) | 2026-12-04 | `ddf529f` |
-| 7th | Disagreeing shortcuts: the first source's, then the one whose shortcut path sorts first (section 2) | 2026-12-04 | `a23e829`, `d3df718` |
-| 8th | `.com`, `.bat` and `.cmd` targets count for "run as administrator" (section 4) | 2026-12-03 | `e23c5b7` |
-| 9th | Remember-position mode before any drag centres on the primary work area as it is at each summon and writes nothing; the first drag writes the first position (section 4) | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `c9e6045`, `67e6f74` |
-| 10th | A protocol entry's menu has no "open location" (section 4) | 2026-12-04 | `883f82a` |
-| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry, which a launch of the old one does not teach (sections 2 and 4) | 2026-12-04; the late launch is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `f7cc145`, `b184941` |
-| 12th | A `.com`, `.bat` or `.cmd` user item starts in its own folder (section 4) | 2026-12-03 | `e23c5b7` |
-| 13th | A run of the digits 0 to 9 is an English word; English letters are A to Z (section 3) | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `55e3223`, `df075e8` |
-| 14th | Initials and readings pass over Unicode punctuation, symbols and white space between their units, and over nothing else (section 3) | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `904bf8e`, `df075e8` |
+**Spec final v2.** PR #4 (merged to `main` as `a548c3d` on 2026-12-04) amended the spec with REQ-78 to REQ-88
+and the vectors of sections 4.12 and 4.13, and marked all fourteen entries `Status: resolved`, each with the
+requirement that answers it (the last column below). The gap gate passes. Where this document says "the code
+owner's answer", the requirement now states it. Read against the amended text, the matcher differed in two
+points of REQ-82 and REQ-83, fixed in `1e1ea28` (section 3, "Spec final v2").
+
+| Entry | Answer, as built | Answered | Commit | Requirement (final v2) |
+| --- | --- | --- | --- | --- |
+| 1st | The common reading outside the word table is the first one the reading data lists (section 3) | 2026-12-03 | `9eb65be` | REQ-84 |
+| 2nd | A reading's ü may be typed as `v`, `u` or `ü` (section 3) | 2026-12-04 | `b80b571` | REQ-85 |
+| 3rd | Lower to upper case, and a letter-digit change either way, start an English word (section 3) | 2026-12-04 | `ee4ae38` | REQ-81 |
+| 4th | Initials and readings match from the start of the name only (section 3) | 2026-12-03 | `fddfac0` | REQ-82 |
+| 5th | With "search local apps" off, pinned and recent system entries are hidden and their records kept (section 4) | 2026-12-04 | `e089016` | REQ-87 |
+| 6th | A whole-name match through removed spaces or readings is at the prefix level (section 3) | 2026-12-04 | `ddf529f` | REQ-86 |
+| 7th | Disagreeing shortcuts: the first source's, then the one whose shortcut path sorts first (section 2) | 2026-12-04 | `a23e829`, `d3df718` | REQ-79 |
+| 8th | `.com`, `.bat` and `.cmd` targets count for "run as administrator" (section 4) | 2026-12-03 | `e23c5b7` | REQ-88 |
+| 9th | Remember-position mode before any drag centres on the primary work area as it is at each summon and writes nothing; the first drag writes the first position (section 4) | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `c9e6045`, `67e6f74` | REQ-78 |
+| 10th | A protocol entry's menu has no "open location" (section 4) | 2026-12-04 | `883f82a` | REQ-76 |
+| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry, which a launch of the old one does not teach (sections 2 and 4) | 2026-12-04; the late launch is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `f7cc145`, `b184941` | REQ-80 |
+| 12th | A `.com`, `.bat` or `.cmd` user item starts in its own folder (section 4) | 2026-12-03 | `e23c5b7` | REQ-73 |
+| 13th | A run of the digits 0 to 9 is an English word; English letters are A to Z (section 3) | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `55e3223`, `df075e8` | REQ-81 |
+| 14th | Initials and readings pass over Unicode punctuation, symbols and white space between their units, and over nothing else (section 3) | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `904bf8e`, `df075e8` | REQ-83 |
 
 `ad17a9e` then removed what only the stops needed: the unresolved view and the unresolved launch notice, their
 texts, and the example that measured unresolved shares. The lead's rulings on the third review about the 9th, 11th,
@@ -131,12 +137,15 @@ initial under REQ-43, so `vs2` matches Visual Studio 2022. In a REQ-46 mixed for
 written, so `wx2` matches 微信2.
 
 **Readings.** Each Han character holds its readings without tones and which one is common. As the code owner
-answered on 2026-12-03, the common reading is the first one the reading data lists, except inside a word of
-the word table. The word table holds exactly the two words the vectors fix: 银行 (yin, hang) and 音乐 (yin,
+answered on 2026-12-03, now REQ-84, the common reading is the first one the reading data lists, except inside a word of
+the word table. The reading data (REQ-84 asks for its name and version): pinyin-data 0.15.0
+(https://github.com/mozillazg/pinyin-data), as the `pinyin` crate 0.11.0 ships it in `pinyin-data/pinyin.txt`
+(its header reads `# version: 0.15.0`). It lists 行 as xíng, háng, héng, xìng, hàng, so X-30's premise holds:
+the first listed reading of 行 is xing. The word table holds exactly the two words the vectors fix: 银行 (yin, hang) and 音乐 (yin,
 yue). The per-character data lists 行 as xing first and 乐 as le first, which is why the word table exists
 (checked in `crates/ft-launcher-core/tests/reading_data.rs`). Every listed reading stays matchable (REQ-47);
 the rule only says which one is common. `tests/common_reading.rs` pins it. A reading written with ü may be
-typed with `v` or with `u`, and `ü` itself still matches (the second entry, answered on 2026-12-04). So `lv` and
+typed with `v` or with `u`, and `ü` itself still matches (the second entry, answered on 2026-12-04; REQ-85). So `lv` and
 `lu` match 绿, and `nv` and `nu` match 女, in full readings and in their prefixes. Readings that the standard
 spelling already writes with `u` (`ju`, `qu`, `xu`, `yu`) are unchanged: `jv` does not match 居. A reading
 initial is a consonant or a vowel and never ü, so reading initials are unchanged.
@@ -153,10 +162,14 @@ on its own; a combination of forms no requirement states is not a match.
 | The three forms above passing over punctuation, symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, 微信-网页版, 微信_网页版, 微信 网页版 and 微信，网页版; `fb` on Foo·Bar, Foo-Bar, Foo_Bar, Foo，Bar | REQ-43 to REQ-45 (fourteenth entry) | kept |
 | Literal text of the names the rows below remove: any character matches itself | `caf` and `é t` on Café Tools; `½ t` on Office ½ Tools; `ж音` on Ж音乐; `信½` on 微信½; `微` U+0301 on 微 U+0301 信 | REQ-42, REQ-48, REQ-49 | kept |
 | Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
+| The mixed form passing over punctuation, symbols and white space between two of its units | `officezs` on Office·助手, `qqyyplayer` on QQ音乐·Player, `wxpcb` on 微信（PC）版 | REQ-83, which counts REQ-46 among the initials and readings forms (spec final v2; `1e1ea28`) | kept |
+| Punctuation or a symbol of N typed as written inside the mixed form | `office·zs` on Office·助手 | not settled by REQ-46, REQ-49 and the sentence before the 2.5 table; asked, kept as before | kept |
 | Initials or readings passing over a character that is neither a word or Han character nor punctuation, a symbol or white space; a name starting with one | `wx`, `weixin` on 微 U+0301 信 and on 微 U+200B 信; `o½t` on Office ½ Tools; `ct` on Café Tools; `ét` on Ébène Tools | none (the lead's ruling on the third review, about the 13th and 14th entries; confirmed by the code owner on 2026-12-04) | removed |
 | A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text, and English letters are A to Z by the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | removed |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
 | A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code; `wx` on ·微信 | none (the fourth entry: from the start only) | removed |
+| Initials, readings or the mixed form on a name that begins with white space, punctuation or a symbol | `wx` on " 微信", `vsc` on " Visual Studio Code", `qqyy` on " QQ音乐", `·qqyy` on ·QQ音乐 | none (REQ-82; matched before `1e1ea28`) | removed |
+| The mixed form crossing a character that is neither a unit nor punctuation, a symbol or white space, typed as written | `qq½yy` on QQ½音乐, `caféyy` on Café音乐 | none (REQ-83; matched before `1e1ea28`) | removed |
 | Initials or readings passing over a letter, a digit or a Han character | `wxb` on 微信PC版; `qp` on QQ音乐 Player; `wp` on Win10Pro | none (the fourteenth entry) | removed |
 | Upper case after upper case as a word start | `xh` on XMLHttpRequest | none (the third entry) | removed |
 | More than the first digit of a digit word as its initial | `vs20` on Visual Studio 2022 | none (the thirteenth entry) | removed |
@@ -176,6 +189,21 @@ It does not change the fourth entry: such a match still starts at the beginning 
 begins with a symbol (`·微信`) is not reached by skipping that symbol. The answers left no case at the start
 that needed another decision. A symbol typed in the query is still literal (REQ-49): `wx·w` matches 微信·网页版
 through no form, and `微信·网` matches it literally.
+
+**Spec final v2 (`1e1ea28`).** Read against REQ-82 and REQ-83, the matcher differed in two points, and no
+vector of sections 4.12 and 4.13 showed either. First, a name was checked from its first character that is not
+white space, so a name that begins with white space (" 微信") had initials and readings matches, and one that
+begins with a symbol had a mixed match when the symbol was typed (`·qqyy` on ·QQ音乐). REQ-82 counts white
+space, punctuation and symbols among the characters a name may not begin with; now every form but the literal
+one starts at the first displayed character or not at all. Second, the mixed form gave every character that
+is not Han as written: it did not pass over punctuation, symbols and white space between its units, and it
+crossed any other character typed as written. REQ-83 applies to all initials and readings forms, which the
+paragraph before the 2.5 table defines to include the mixed form; now punctuation, symbols and white space
+between two units are passed over, and a character of the Other class between two units ends the match.
+Typing such a symbol as written stays possible, as before, and so does text after the last unit, which must
+be typed as written: neither is settled by the amended text, and both are asked (report, section 10). The
+passed-over set is exactly general categories P, S and Z and the White_Space property:
+`exactly_punctuation_symbols_separators_and_white_space_are_passed_over` checks every Unicode scalar value.
 
 **Prefix holes.** `tests/prefixes.rs` types every prefix of every M, H, R and L query. Prefixes that are not a
 stated form find nothing: `qqy` (M-20, H-05) and `qqy`, `qqyi`, `qqyin`, `qqyiny`, `qqyinyu` (M-21) on QQ音乐,
@@ -468,10 +496,14 @@ as it is.
   and 4, among them the fifth, seventh, ninth, tenth and eleventh entries. `tests/cost.rs` counts the matcher's
   steps (the bounds of section 3) and `tests/no_rebuild.rs`, alone in its binary with a counting allocator,
   checks that a miss allocates nothing.
+  Spec final v2: `tests/vectors.rs` also reads CAT-C and the three tables of 4.12 from the spec text and has
+  one test per X vector, and runs N-01 to N-06 step by step (N-04 carries the stored state across a restart
+  with the primary monitor changed in between; N-06 holds all K launches outstanding at once, with its control
+  run). Every id of 4.12 and 4.13 has a test, which two tests check against the spec text.
 - **Headless Windows** (`crates/ft-launcher-win/tests/headless.rs`). Real folder scans over temporary trees with
   shortcut and internet-shortcut files created at test time (SRC-01 to SRC-14), the packaged Calculator's name
   and icon (SRC-13), a missing icon, an unreadable folder, shortcut arguments and start directory, launch
-  failures, setting aside an unparsable stored file, and the indexer: a new and a removed shortcut seen within
+  failures, setting aside an unparsable stored file, N-02 and N-03 on real shortcut files, and the indexer: a new and a removed shortcut seen within
   the bound (U-01, U-02), a folder that cannot be read (U-04), and a failed rescan keeping the old items.
   `crates/ft-launcher-win/tests/failures.rs` drives the indexer through a fake scanner (hung scans, slow
   existence checks, bursts of changes, an unwatched source while shown) and the storage, log, icon cache,
@@ -511,6 +543,7 @@ as it is.
   moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). They are not
   automated; the phase report gives the steps for each, and their decision logic is covered by core tests.
   D-02 to D-05 and D-11 need more than one monitor; this machine has one, so they are reported as not run.
+  So does N-04's desktop part (LAYOUT-1 and a change of primary monitor between runs); its core test runs.
 
 ## 7. Declared values
 

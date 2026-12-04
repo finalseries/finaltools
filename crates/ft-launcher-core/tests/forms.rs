@@ -50,6 +50,10 @@ fn stated_forms_match() {
         ("微信 PC版", "weixinpcban", Mixed, Prefix),
         ("微信2", "wx2", Mixed, Prefix),
         ("微信2", "weixin2", Mixed, Prefix),
+        // REQ-83 in the mixed form: punctuation, symbols and white space between two units passed over; a
+        // symbol typed as written is kept as before (an open question).
+        ("Office·助手", "officezs", Mixed, Prefix),
+        ("Office·助手", "office·zs", Mixed, Prefix),
     ];
     for (name, q, form, tier) in kept {
         assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name}");
@@ -91,6 +95,12 @@ fn combinations_no_requirement_states_do_not_match() {
         ("Visual Studio Code", "sc"),
         // Reordered input (REQ-50).
         ("微信", "xw"),
+        // A name that begins with white space or a symbol (REQ-82); the mixed form crossing a character that
+        // is neither a unit nor punctuation, a symbol or white space (REQ-83).
+        (" 微信", "wx"),
+        ("·QQ音乐", "·qqyy"),
+        ("QQ½音乐", "qq½yy"),
+        ("Café音乐", "caféyy"),
     ];
     for (name, q) in removed {
         assert_eq!(found(name, q), None, "{q} must not match {name}");
