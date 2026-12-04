@@ -8,16 +8,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ft_launcher_core::persist::{
     decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError, SETTINGS_FILE, USER_DATA_FILE,
 };
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
+use ft_win_common::files::write_replace;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use crate::util::{guarded, log, take_co_string};
+
+pub use ft_win_common::files::set_aside;
 
 /// `%LOCALAPPDATA%\FinalTools\launcher`.
 pub fn default_data_dir() -> PathBuf {
@@ -207,12 +210,6 @@ fn writer(dir: &Path, shared: &Shared) {
     }
 }
 
-fn write_replace(path: &Path, text: &str) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// The stored value, and whether the file exists but could neither be used nor set aside, so the first save
 /// must set it aside first.
 fn load<T: Default>(path: &Path, decode: fn(&str) -> Result<T, LoadError>) -> (T, bool) {
@@ -235,24 +232,5 @@ fn load<T: Default>(path: &Path, decode: fn(&str) -> Result<T, LoadError>) -> (T
             log(&format!("{} could not be used ({why:?}); kept as {}; starting from defaults", path.display(), aside.display()));
             (T::default(), false)
         }
-    }
-}
-
-/// Renames `path` to `<name>.unreadable-<seconds>[-n]` and returns the new path; returns `path` itself when
-/// it could not be renamed.
-pub fn set_aside(path: &Path) -> PathBuf {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut n = 0;
-    loop {
-        let suffix = if n == 0 { format!("{name}.unreadable-{secs}") } else { format!("{name}.unreadable-{secs}-{n}") };
-        let target = path.with_file_name(suffix);
-        if !target.exists() {
-            return match std::fs::rename(path, &target) {
-                Ok(()) => target,
-                Err(_) => path.to_path_buf(),
-            };
-        }
-        n += 1;
     }
 }
