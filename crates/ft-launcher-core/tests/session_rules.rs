@@ -573,3 +573,35 @@ fn local_apps_off_hides_their_pins_and_recents_and_keeps_them() {
     assert_eq!(h.empty_view(), all, "shown again where they were");
     assert_eq!(h.s.user(), &user);
 }
+
+/// REQ-80: launches of a removed user item that end after it was removed and its path added back teach the
+/// new entry nothing, whether they fail, are cancelled or succeed, even when all of them are outstanding at
+/// once.
+#[test]
+fn late_failures_and_successes_of_a_removed_item_teach_the_item_added_back_nothing() {
+    for outcomes in [
+        vec![LaunchOutcome::Failed, LaunchOutcome::Failed],
+        vec![LaunchOutcome::Failed, LaunchOutcome::Started],
+        vec![LaunchOutcome::Started, LaunchOutcome::Cancelled, LaunchOutcome::Failed],
+    ] {
+        let mut h = with_items(&[A]);
+        let key = EntryKey::for_user_item(A);
+        let tickets: Vec<u64> = outcomes
+            .iter()
+            .map(|_| {
+                h.type_text("报表甲");
+                launch_of(&h.enter_on("报表甲.txt")).0
+            })
+            .collect();
+        h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
+        h.ev(Event::Command(Command::AddUserItem { path: A.into(), is_dir: false }));
+        for (t, o) in tickets.into_iter().zip(&outcomes) {
+            h.finish(t, *o);
+        }
+        let u = h.s.user();
+        assert!(u.recents.is_empty(), "{outcomes:?}: {:?}", u.recents);
+        assert_eq!(u.history.total(&key), 0, "{outcomes:?}");
+        assert!(u.history.by_query.values().all(|m| !m.contains_key(&key)), "{outcomes:?}");
+        assert!(h.empty_view().1.is_empty(), "{outcomes:?}");
+    }
+}

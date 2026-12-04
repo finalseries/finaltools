@@ -10,10 +10,12 @@
 //!   may be typed as `ü`, `v` or `u` (the code owner's answer of 2026-12-04);
 //! - reading initials: the same with the first letter of each reading (REQ-45);
 //! - mixed: N has Han text and English letters or digits, and Q is the whole of N with each Han run given as
-//!   its full readings or as its reading initials and the other text as written (REQ-46).
+//!   its full readings or as its reading initials and the English letters and digits as written (REQ-46).
 //!
-//! Character classes are those of [`crate::name::Class`]: initials and readings pass over punctuation,
-//! symbols and white space only, and stop at anything that is neither those nor a word or Han character.
+//! Character classes are those of [`crate::name::Class`]: initials and readings, the mixed form included,
+//! pass over punctuation, symbols and white space between the units they use, and stop at anything that is
+//! neither those nor a word or Han character (REQ-83). They start at the first character of N only: a name
+//! that begins with white space, punctuation, a symbol or any other character has none of them (REQ-82).
 //!
 //! Nothing else matches: no mixing of full readings and initials inside one Han run, no literal text after
 //! word initials, no prefix of a mixed form, no symbol as a word initial, no start after the beginning of
@@ -149,8 +151,15 @@ fn common_len(q: &[char], syl: &str, steps: &mut u64) -> (usize, usize) {
 /// the lead's ruling on the third review for which characters are passed over, confirmed by the code owner on
 /// 2026-12-04).
 fn han_sequence(name: &IndexedName) -> impl Iterator<Item = &Ch> {
-    let starts = name.chars.first().is_some_and(Ch::is_han);
+    let starts = first_unit(name).is_some_and(Ch::is_han);
     name.chars.iter().take(if starts { usize::MAX } else { 0 }).filter(|c| c.class != Class::Skip).take_while(|c| c.is_han())
+}
+
+/// The first character of N when it is a unit, an English letter, a digit or a Han character, and the first
+/// displayed character: initials and readings start there or nowhere (REQ-82). A name that begins with white
+/// space has a first indexed character that is not its first displayed one.
+fn first_unit(name: &IndexedName) -> Option<&Ch> {
+    name.chars.first().filter(|c| c.src == 0 && (c.is_han() || c.is_word()))
 }
 
 impl Matcher {
@@ -183,7 +192,7 @@ impl Matcher {
     /// initial is its first digit (the code owner's answer of 2026-12-04). Punctuation and symbols between
     /// the words are passed over; a Han character or any other character ends the initials.
     fn word_initials(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
-        let first = name.chars.first()?;
+        let first = first_unit(name)?;
         if !(first.is_word() && first.word_start) {
             return None;
         }
@@ -293,7 +302,7 @@ impl Matcher {
     /// two sets, one for full readings and one for initials, so a run is never read half one way and half
     /// the other.
     fn mixed(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
-        if !name.mixed {
+        if !name.mixed || first_unit(name).is_none() {
             return None;
         }
         let qc = &q.chars;
@@ -342,7 +351,7 @@ impl Matcher {
                 next.reset(size);
                 next.merge(full);
                 next.merge(init);
-            } else {
+            } else if c.is_word() {
                 next.reset(size);
                 for &p in &cur.keys {
                     let Some(st) = cur.slot[p] else { continue };
@@ -353,6 +362,43 @@ impl Matcher {
                     }
                 }
                 i += 1;
+            } else {
+                // A run of characters that are neither units nor white space, up to the next unit.
+                let mut j = i;
+                let mut other = false;
+                while let Some(c) = chars.get(j).filter(|c| !c.is_han() && !c.is_word()) {
+                    steps += 1;
+                    other |= c.class == Class::Other;
+                    j += 1;
+                }
+                let between = j < chars.len();
+                // Between two units, any character other than punctuation, a symbol or white space stops the
+                // match (REQ-83), and the mixed form needs the units after it.
+                if between && other {
+                    self.steps += steps;
+                    return None;
+                }
+                next.reset(size);
+                for &p in &cur.keys {
+                    let Some(st) = cur.slot[p] else { continue };
+                    // Between two units, punctuation and symbols are passed over (REQ-83).
+                    if between {
+                        next.relax(p, st);
+                    }
+                    // Or given as written, as before; what REQ-46 says of them is an open question.
+                    let mut end = p;
+                    let typed = chars[i..j].iter().all(|c| {
+                        steps += 1;
+                        let e = end + c.folded.len();
+                        let ok = e <= m && qc[end..e] == c.folded[..];
+                        end = e;
+                        ok
+                    });
+                    if typed {
+                        next.relax(end, st);
+                    }
+                }
+                i = j;
             }
             std::mem::swap(cur, next);
             if cur.keys.is_empty() {
