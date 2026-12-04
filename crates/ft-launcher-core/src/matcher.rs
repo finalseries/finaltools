@@ -9,8 +9,11 @@
 //!   written together (REQ-44), one reading per character, any of its readings (REQ-47); a `ü` in a reading
 //!   may be typed as `ü`, `v` or `u` (the code owner's answer of 2026-12-04);
 //! - reading initials: the same with the first letter of each reading (REQ-45);
-//! - mixed: N has Han and English text and Q is the whole of N with each Han run given as its full
-//!   readings or as its reading initials and the other text as written (REQ-46).
+//! - mixed: N has Han text and English letters or digits, and Q is the whole of N with each Han run given as
+//!   its full readings or as its reading initials and the other text as written (REQ-46).
+//!
+//! Character classes are those of [`crate::name::Class`]: initials and readings pass over punctuation,
+//! symbols and white space only, and stop at anything that is neither those nor a word or Han character.
 //!
 //! Nothing else matches: no mixing of full readings and initials inside one Han run, no literal text after
 //! word initials, no prefix of a mixed form, no symbol as a word initial, no start after the beginning of
@@ -284,18 +287,18 @@ fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
 }
 
 /// The initials of N's English words, when N starts with one (REQ-43). A symbol is never an initial. A run
-/// of digits is a word whose initial is its first digit. Symbols and white space between the words are
-/// passed over; a Han character ends the sequence, because a match never passes over a letter, a digit or a
-/// Han character (both the code owner's answers of 2026-12-04).
+/// of digits is a word whose initial is its first digit. Punctuation, symbols and white space between the
+/// words are passed over; a Han character or any other character ends the sequence (the code owner's
+/// answers of 2026-12-04 and the ruling on the third review).
 pub fn word_initials_of(name: &IndexedName) -> Vec<(char, u32)> {
     let starts = |c: &Ch| c.word_start;
-    let has_initial = |c: &Ch| matches!(c.class, Class::Letter | Class::Digit);
+    let has_initial = |c: &Ch| c.is_word();
     let mut out = Vec::new();
     if !name.chars.first().is_some_and(|c| starts(c) && has_initial(c)) {
         return out;
     }
     for c in name.chars.iter() {
-        if c.is_han() {
+        if matches!(c.class, Class::Han(_) | Class::Other) {
             break;
         }
         if starts(c) && has_initial(c) {
@@ -321,9 +324,9 @@ fn word_initials(q: &Query, name: &IndexedName) -> Option<Match> {
     })
 }
 
-/// The Han characters a reading match uses, when N starts with one (REQ-44, REQ-45). Symbols and white space
-/// between them are passed over; a letter or a digit ends the sequence (the code owner's answer of
-/// 2026-12-04).
+/// The Han characters a reading match uses, when N starts with one (REQ-44, REQ-45). Punctuation, symbols and
+/// white space between them are passed over; anything else ends the sequence (the code owner's answer of
+/// 2026-12-04 and the ruling on the third review).
 fn han_sequence(name: &IndexedName) -> Vec<&Ch> {
     let mut out = Vec::new();
     if !name.chars.first().is_some_and(Ch::is_han) {
@@ -332,8 +335,8 @@ fn han_sequence(name: &IndexedName) -> Vec<&Ch> {
     for c in name.chars.iter() {
         match c.class {
             Class::Han(_) => out.push(c),
-            Class::Symbol => {}
-            Class::Letter | Class::Digit => break,
+            Class::Skip => {}
+            Class::English | Class::Digit | Class::Other => break,
         }
     }
     out
@@ -379,11 +382,11 @@ enum Part<'a> {
     Han(Vec<&'a Ch>),
 }
 
-/// The runs of a mixed name (REQ-46): Han text and English text both present. Digits are English text,
-/// given as written (the code owner's answer of 2026-12-04).
+/// The runs of a mixed name (REQ-46): Han text and English letters or digits both present. Digits are
+/// English text, given as written (the code owner's answer of 2026-12-04); a letter of another script is not
+/// (the ruling on the third review).
 fn mixed_parts(name: &IndexedName) -> Option<Vec<Part<'_>>> {
-    let english = |c: &Ch| matches!(c.class, Class::Letter | Class::Digit);
-    if !name.has_han() || !name.chars.iter().any(english) {
+    if !name.has_han() || !name.chars.iter().any(Ch::is_word) {
         return None;
     }
     let mut parts: Vec<Part> = Vec::new();

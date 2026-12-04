@@ -2,16 +2,25 @@
 
 use crate::reading::{analyse, HanReadings};
 use crate::text::fold_into;
+use unicode_general_category::get_general_category;
 
+/// The class of a displayed character after REQ-41 folding, as the code owner ruled on the third review.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
     /// A Han character; `readings` is `None` when the reading data has none for it.
     Han(Option<HanReadings>),
-    /// A letter that is not Han.
-    Letter,
+    /// An English letter: `a` to `z` once folded. A letter of another script, or a Latin letter with a
+    /// diacritic, is not one.
+    English,
+    /// `0` to `9` once folded. Other numeric characters (fractions, circled numbers, other scripts' numerals)
+    /// are not digits.
     Digit,
-    /// Punctuation and symbols.
-    Symbol,
+    /// Unicode punctuation or a Unicode symbol: passed over by initials and readings. (White space is passed
+    /// over too, and is not kept as a character.)
+    Skip,
+    /// Anything else: other letters and numbers, combining marks, format and control characters, unassigned
+    /// code points. Neither a word character nor passed over: initials and readings stop at it.
+    Other,
 }
 
 /// One displayed character that is not white space.
@@ -22,16 +31,20 @@ pub struct Ch {
     /// The folded form (REQ-41); several characters for some letters.
     pub folded: Box<[char]>,
     pub class: Class,
-    /// A letter or digit that starts an English word: its previous displayed character is not a letter or
-    /// digit outside Han text (white space, a symbol, a Han character or nothing), or, inside one run of
-    /// letters and digits, it is an upper-case letter after a lower-case one, or a letter after a digit or a
-    /// digit after a letter (the code owner's answer of 2026-12-04). Upper case after upper case is not.
+    /// An English letter or a digit that starts a word: its previous displayed character is not an English
+    /// letter or a digit, or, inside one run of them, it is an upper-case letter after a lower-case one, or a
+    /// letter after a digit or a digit after a letter (the code owner's answer of 2026-12-04). Upper case after
+    /// upper case is not.
     pub word_start: bool,
 }
 
 impl Ch {
     pub fn is_han(&self) -> bool {
         matches!(self.class, Class::Han(_))
+    }
+    /// An English letter or a digit.
+    pub fn is_word(&self) -> bool {
+        matches!(self.class, Class::English | Class::Digit)
     }
     pub fn readings(&self) -> Option<&HanReadings> {
         match &self.class {
@@ -59,21 +72,38 @@ fn is_han_char(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F)
 }
 
+/// The class of `c`, whose folded form is `folded` and whose reading is `han`.
+fn class_of(c: char, folded: &[char], han: Option<HanReadings>) -> Class {
+    if han.is_some() || is_han_char(c) {
+        return Class::Han(han);
+    }
+    match folded {
+        [f] if f.is_ascii_lowercase() => Class::English,
+        [f] if f.is_ascii_digit() => Class::Digit,
+        _ => match get_general_category(c).abbreviation().as_bytes()[0] {
+            b'P' | b'S' => Class::Skip,
+            _ => Class::Other,
+        },
+    }
+}
+
 impl IndexedName {
     pub fn new(display: &str) -> IndexedName {
         let chars: Vec<char> = display.chars().collect();
-        let han = analyse(&chars);
+        let mut han = analyse(&chars);
         let mut folded = Vec::with_capacity(chars.len());
         let mut flat = String::with_capacity(display.len());
         let mut flat_src = Vec::with_capacity(chars.len());
-        let mut out = Vec::with_capacity(chars.len());
+        let mut out: Vec<Ch> = Vec::with_capacity(chars.len());
         let mut buf = Vec::new();
-        let is_alnum = |i: usize| !is_han_char(chars[i]) && han[i].is_none() && chars[i].is_alphanumeric();
+        // The previous displayed character, when it was an English letter or a digit.
+        let mut prev_word: Option<(char, bool)> = None;
         for (i, &c) in chars.iter().enumerate() {
             buf.clear();
             fold_into(c, &mut buf);
             folded.extend_from_slice(&buf);
             if c.is_whitespace() {
+                prev_word = None;
                 continue;
             }
             let src = i as u32;
@@ -81,22 +111,15 @@ impl IndexedName {
                 flat.push(f);
                 flat_src.push(src);
             }
-            let class = if han[i].is_some() || is_han_char(c) {
-                Class::Han(han[i].clone())
-            } else if c.is_alphabetic() {
-                Class::Letter
-            } else if c.is_numeric() {
-                Class::Digit
-            } else {
-                Class::Symbol
-            };
-            let alnum = matches!(class, Class::Letter | Class::Digit);
-            let prev_alnum = i > 0 && is_alnum(i - 1);
-            let word_start = alnum
-                && (!prev_alnum || {
-                    let p = chars[i - 1];
-                    (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() != c.is_alphabetic())
-                });
+            let class = class_of(c, &buf, han[i].take());
+            let digit = class == Class::Digit;
+            let word = matches!(class, Class::English | Class::Digit);
+            let word_start = word
+                && match prev_word {
+                    None => true,
+                    Some((p, p_digit)) => (p.is_lowercase() && c.is_uppercase()) || p_digit != digit,
+                };
+            prev_word = word.then_some((c, digit));
             out.push(Ch { src, folded: buf.as_slice().into(), class, word_start });
         }
         IndexedName {

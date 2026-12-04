@@ -107,3 +107,68 @@ fn highlights_are_the_characters_used() {
     assert_eq!(hl("网易云音乐", "wangyiy"), vec![0, 1, 2]);
     assert_eq!(hl("QQ音乐 Player", "qqyyplayer"), (0..11).filter(|i| *i != 4).collect::<Vec<u32>>());
 }
+
+/// Character classes after REQ-41 folding, as the code owner ruled on the third review: English letters are
+/// `a` to `z`, digits `0` to `9`; initials and readings pass over punctuation, symbols and white space only;
+/// anything else stops them, and a name that begins with it has no initials or reading match. Literal
+/// matching is untouched.
+#[test]
+fn character_classes_after_folding() {
+    let removed: &[(&str, &str)] = &[
+        // A combining mark or a format character between two Han characters is not passed over.
+        ("微\u{301}信", "wx"),
+        ("微\u{301}信", "weixin"),
+        ("微\u{200B}信", "wx"),
+        ("微\u{200B}信", "weixin"),
+        // A fraction is not a digit: it makes no word and is not passed over.
+        ("Office ½ Tools", "o½t"),
+        ("Office ½ Tools", "ot"),
+        ("微信½", "wx½"),
+        // Other numerals are not digits either.
+        ("Tool ٣ Box", "t٣b"),
+        ("Tool ① Box", "t①b"),
+        // A letter of another script is not English: no mixed form for a name without English or digits.
+        ("Ж音乐", "жyy"),
+        ("Ж音乐", "жyinyue"),
+        // A Latin letter with a diacritic is not English: it ends the initials.
+        ("Café Tools", "ct"),
+        // A name that begins with such a character has no initials or reading match.
+        ("\u{200B}微信", "wx"),
+        ("Ébène Tools", "ét"),
+        ("½ Tools Box", "½tb"),
+    ];
+    for (name, q) in removed {
+        assert_eq!(found(name, q), None, "{q} must not match {name:?}");
+    }
+    use Form::*;
+    use Tier::*;
+    let kept: &[(&str, &str, Form, Tier)] = &[
+        // The same names still match their literal parts.
+        ("微\u{301}信", "微\u{301}", Literal, Prefix),
+        ("微\u{200B}信", "\u{200B}信", Literal, Inner),
+        ("Office ½ Tools", "½ t", Literal, Inner),
+        ("Office ½ Tools", "office", Literal, Prefix),
+        ("微信½", "信½", Literal, Inner),
+        ("Ж音乐", "ж音", Literal, Prefix),
+        ("Café Tools", "caf", Literal, Prefix),
+        ("Café Tools", "é t", Literal, Inner),
+        // Punctuation, symbols and white space are still passed over: a middle dot, a hyphen, a low line, a
+        // space and a full-width comma.
+        ("微信·网页版", "wxw", ReadingInitials, Prefix),
+        ("微信-网页版", "wxw", ReadingInitials, Prefix),
+        ("微信_网页版", "wxw", ReadingInitials, Prefix),
+        ("微信 网页版", "wxw", ReadingInitials, Prefix),
+        ("微信，网页版", "wxw", ReadingInitials, Prefix),
+        ("微信，网页版", "weixinwang", Readings, Prefix),
+        ("Foo·Bar", "fb", WordInitials, InitialsFromStart),
+        ("Foo-Bar", "fb", WordInitials, InitialsFromStart),
+        ("Foo_Bar", "fb", WordInitials, InitialsFromStart),
+        ("Foo Bar", "fb", WordInitials, InitialsFromStart),
+        ("Foo，Bar", "fb", WordInitials, InitialsFromStart),
+        // Full-width letters and digits fold to English letters and digits.
+        ("Ｆｏｏ Ｂａｒ ２", "fb2", WordInitials, InitialsFromStart),
+    ];
+    for (name, q, form, tier) in kept {
+        assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name:?}");
+    }
+}
