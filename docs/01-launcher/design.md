@@ -16,15 +16,17 @@ The code owner answered all fourteen. The code follows every answer and has no s
 | 6th | A whole-name match through removed spaces or readings is at the prefix level (section 3) | 2026-12-04 | `ddf529f` |
 | 7th | Disagreeing shortcuts: the first source's, then the one whose shortcut path sorts first (section 2) | 2026-12-04 | `a23e829`, `d3df718` |
 | 8th | `.com`, `.bat` and `.cmd` targets count for "run as administrator" (section 4) | 2026-12-03 | `e23c5b7` |
-| 9th | Remember-position mode before any drag uses the WIN-07 fallback (section 4) | 2026-12-03 | `c9e6045` |
+| 9th | Remember-position mode before any drag centres on the primary work area as it is at each summon and writes nothing; the first drag writes the first position (section 4) | 2026-12-03, ruled on the third review | `c9e6045`, `67e6f74` |
 | 10th | A protocol entry's menu has no "open location" (section 4) | 2026-12-04 | `883f82a` |
-| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry (section 2) | 2026-12-04 | `f7cc145` |
+| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry, which a launch of the old one does not teach (sections 2 and 4) | 2026-12-04, ruled on the third review | `f7cc145`, `b184941` |
 | 12th | A `.com`, `.bat` or `.cmd` user item starts in its own folder (section 4) | 2026-12-03 | `e23c5b7` |
-| 13th | A run of digits is an English word (section 3) | 2026-12-04 | `55e3223` |
-| 14th | Initials and readings pass over symbols and white space between their units, never over text (section 3) | 2026-12-04 | `904bf8e` |
+| 13th | A run of the digits 0 to 9 is an English word; English letters are A to Z (section 3) | 2026-12-04, ruled on the third review | `55e3223`, `df075e8` |
+| 14th | Initials and readings pass over Unicode punctuation, symbols and white space between their units, and over nothing else (section 3) | 2026-12-04, ruled on the third review | `904bf8e`, `df075e8` |
 
 `ad17a9e` then removed what only the stops needed: the unresolved view and the unresolved launch notice, their
-texts, and the example that measured unresolved shares.
+texts, and the example that measured unresolved shares. The third review's rulings on the 9th, 11th, 13th and
+14th entries are built in the later commits listed; `4b7582d` changed how the matcher works, not what it
+matches (section 3, cost), and `817dee5` added one flag to the index there.
 
 Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation for the Windows API
 and for those crates.
@@ -36,7 +38,7 @@ One Cargo workspace, three packages, four direct dependencies.
 | Package | What it holds | Depends on |
 | --- | --- | --- |
 | `finaltools` (root, the executable) | single-instance check, wiring, thread start-up, the message loop | the two crates below |
-| `crates/ft-launcher-core` | every decision that needs no operating-system call: text folding, readings, name analysis, the matcher, ranking and learning, catalog building and dedupe, source filters, user items and aliases, settings, pinned and recent lists, placement geometry, layout, the session state machine, file formats. `#![forbid(unsafe_code)]`. Builds and tests on any OS | `pinyin`, `serde`, `serde_json` |
+| `crates/ft-launcher-core` | every decision that needs no operating-system call: text folding, readings, name analysis, the matcher, ranking and learning, catalog building and dedupe, source filters, user items and aliases, settings, pinned and recent lists, placement geometry, layout, the session state machine, file formats. `#![forbid(unsafe_code)]`. Builds and tests on any OS | `pinyin`, `serde`, `serde_json`, `unicode-general-category` |
 | `crates/ft-launcher-win` | everything that calls Windows: window, input box, drawing, hotkey, monitors, shortcut and packaged-app sources, change watching, icons, launching, menus and prompt, storage, single instance | `ft-launcher-core`, `windows` |
 
 Internal path dependencies carry `version = "0.0.0"`, because `deny.toml` denies wildcard versions. The
@@ -105,9 +107,19 @@ query also drops all white space (REQ-48), and leading and trailing white space 
 match.
 
 **Names.** A name is analysed once: its folded text with white space removed (with a map back to the displayed
-characters), and its characters that are not white space, each classed as Han (with its readings), letter,
-digit or symbol. An English word starts at a letter or digit whose previous character is not a letter or
-digit. Inside one run of letters and digits, a change from lower to upper case starts a word, and so does a
+characters), and its characters that are not white space, each in one class, as the code owner ruled on the
+third review, after REQ-41 folding:
+
+| Class | Characters | Initials and readings |
+| --- | --- | --- |
+| Han | the characters the reading data gives a reading for, and CJK ideographs without one | read (one without a reading ends a reading match) |
+| English letter | `a` to `z` once folded (so also `A` to `Z` and their full-width forms) | start and continue words |
+| Digit | `0` to `9` once folded (also full-width) | start and continue words |
+| Skippable | Unicode punctuation (`P*`), Unicode symbols (`S*`); white space, which is not kept as a character | passed over |
+| Other | everything else: letters of other scripts, Latin letters with a diacritic, other numbers (fractions, circled numbers, other scripts' numerals), combining marks, format characters such as U+200B, controls, unassigned code points | not passed over: the match stops there |
+
+The general categories come from the `unicode-general-category` crate (Unicode 16.0). An English word starts at
+an English letter or digit whose previous displayed character is not an English letter or digit. Inside one run of letters and digits, a change from lower to upper case starts a word, and so does a
 change between a letter and a digit in either direction; upper case after upper case does not (the third
 entry, answered on 2026-12-04). So `CodeBlocks` has the words C and B, `Win10Pro` has W, 1 and P, and
 `XMLHttpRequest` has X and R. A run of digits is a word (the thirteenth entry). Its first digit is its
@@ -134,8 +146,11 @@ on its own; a combination of forms no requirement states is not a match.
 | Q is a prefix of the initials of N's English words, N starting with an English word; a word starts after a non-letter-or-digit, at a lower-to-upper change and at a letter-digit change; a digit run is a word | `vsc`, `vs` on Visual Studio Code; `fbb` on Foo (Beta) Bar; `cb` on CodeBlocks; `vs2` on Visual Studio 2022; `2g` on 2048 Game | REQ-43 (third and thirteenth entries) | kept |
 | Q is a prefix of the full readings of N's Han characters written together, N starting with a Han character, any reading per character, ü typed as `v`, `u` or `ü` | `weix`, `weixin` on 微信; `wangyiyunyinle`; `lvse`, `luse` on 绿色 | REQ-44, REQ-47 (second entry) | kept |
 | Q is a prefix of the reading initials of N's Han characters, N starting with a Han character | `wx` on 微信, `wyy` on 网易云音乐 | REQ-45 | kept |
-| The three forms above passing over symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, `weixinwang` on 微信·网页版 | REQ-43 to REQ-45 (fourteenth entry) | kept |
+| The three forms above passing over punctuation, symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, 微信-网页版, 微信_网页版, 微信 网页版 and 微信，网页版; `fb` on Foo·Bar, Foo-Bar, Foo_Bar, Foo，Bar | REQ-43 to REQ-45 (fourteenth entry) | kept |
+| Literal text of the names the rows below remove: any character matches itself | `caf` and `é t` on Café Tools; `½ t` on Office ½ Tools; `ж音` on Ж音乐; `信½` on 微信½; `微` U+0301 on 微 U+0301 信 | REQ-42, REQ-48, REQ-49 | kept |
 | Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
+| Initials or readings passing over a character that is neither a word or Han character nor punctuation, a symbol or white space; a name starting with one | `wx`, `weixin` on 微 U+0301 信 and on 微 U+200B 信; `o½t` on Office ½ Tools; `ct` on Café Tools; `ét` on Ébène Tools | none (the ruling on the 13th and 14th entries) | removed |
+| A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text | removed |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
 | A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code; `wx` on ·微信 | none (the fourth entry: from the start only) | removed |
 | Initials or readings passing over a letter, a digit or a Han character | `wxb` on 微信PC版; `qp` on QQ音乐 Player; `wp` on Win10Pro | none (the fourteenth entry) | removed |
@@ -147,9 +162,11 @@ on its own; a combination of forms no requirement states is not a match.
 | English word initials inside a mixed form | `vsdm` on Visual Studio 代码 | none: REQ-46 gives English text as written | removed |
 | Reordered input | `xw` on 微信 | REQ-50 | never matched |
 
-**Passing over symbols (the fourteenth entry, answered on 2026-12-04).** A match through initials or readings
-may pass over punctuation, white space and symbols that stand between the words or Han characters it uses,
-and never over a letter, a digit or a Han character. White space is never a unit of a name, so it is passed
+**Passing over symbols (the fourteenth entry, answered on 2026-12-04, ruled on the third review).** A match
+through initials or readings may pass over Unicode punctuation, Unicode white space and Unicode symbols that
+stand between the words or Han characters it uses, and over nothing else: not a letter, a digit or a Han
+character, and not a character of the Other class above. So `ct` does not find Café Tools (é ends the
+initials), while `caf` finds it literally. White space is never a unit of a name, so it is passed
 over in any case. The passed-over characters are not highlighted. This concerns text between the units used.
 It does not change the fourth entry: such a match still starts at the beginning of the name, so a name that
 begins with a symbol (`·微信`) is not reached by skipping that symbol. The answers left no case at the start
@@ -161,12 +178,34 @@ stated form find nothing: `qqy` (M-20, H-05) and `qqy`, `qqyi`, `qqyin`, `qqyiny
 because REQ-46 has no prefix clause. The answers of 2026-12-04 close none of these holes: they are about other
 forms. The test lists them and fails if any other prefix finds nothing.
 
-There is no length limit on names or queries. The literal form is one substring search (linear in name and
-query); the initials forms read one character per query character; the readings forms keep, per Han
-character, only the query positions some path can reach. Measured in a release build
-(`crates/ft-launcher-core/examples/bounds.rs`, i7-12700K, on `ad17a9e`): 2,000 names of 64 letters searched
-with `ab` take at most 0.78 ms, with `a` at most 2.15 ms, with 64 letters at most 2.44 ms; one name of 4,096
-characters against a query of 4,096 characters takes at most 0.054 ms in either script.
+**Cost.** Nothing that depends only on the name is rebuilt for a query. The index holds each name's folded
+text and its classed characters, built once; the word starts are flags on the characters. The matcher walks
+those characters in place for every form and allocates only the highlights of a match it returns: there is
+no list of initials, Han sequence or mixed runs to build. The only thing added to the index is one flag per
+name, set when it is indexed: whether it has both Han text and an English letter or digit, so the mixed form
+does not walk a name it cannot match. The flag sits in the struct's padding: an indexed name takes 88 bytes
+before and after, plus its characters at 56 bytes each as before, so stored data does not grow (the PERF-07
+hidden figure, measured again, is in the report). Each form stops at the
+first character it cannot use, so a one-letter query that matches nothing costs a handful of steps per name
+whatever the name's length (`tests/cost.rs` counts them over 4,000 names; `tests/no_rebuild.rs` counts zero
+allocations for 15,000 misses, where the earlier code made eleven per name). The literal form stays one
+substring search of the folded text.
+
+The readings form and the mixed form keep one set of reachable query positions, each with its fewest
+uncommon readings, shared by every way of reaching it. In the mixed form a Han run is crossed with two such
+sets, one reading every character in full and one taking one initial per character, so a run is never read
+half one way and half the other; they are merged after the run. The work is bounded by the name's length
+times the query's length times the longest syllable (times the most readings one character has, a constant
+of the data). `tests/cost.rs` checks it on the reviewer's input, built through the public indexed form
+because no real character reads as both `a` and `aa`: two runs of k Han characters around a literal `a`, a
+query of 3k letters `a`. Doubling k takes 3.9 times the steps (3,721, 14,441, 56,881, 225,761 for k = 20, 40,
+80, 160); the earlier search from every start of the second run took 7.0 to 7.7 times (13,176 to 5,310,601).
+
+There is no length limit on names or queries. Measured in a release build
+(`crates/ft-launcher-core/examples/bounds.rs`, i7-12700K, on `2e778e3`, worst of each of four runs): 2,000
+names of 64 letters searched with `ab` take at most 0.64 to 0.92 ms, with `a` at most 1.31 to 1.76 ms, with
+64 letters at most 2.54 to 3.26 ms; one name of 4,096 characters against a query of up to 4,096 characters takes
+at most 0.013 ms in Latin and 0.045 ms in Han (one run).
 
 **Highlights (REQ-51).** The literal form marks the characters of the substring, the initials forms the
 characters whose initials were used, the readings form the Han characters it read (the last one partly read
@@ -186,7 +225,8 @@ the exact level (the sixth entry, answered on 2026-12-04). Each name of each ent
 exact folded query, more first, then more recent); then the level; then fewer word jumps, earlier start, more
 successful opens in total, shorter display name; then fewer uncommon readings (REQ-47); then folded name and
 key. The reading count comes after everything R-09 names as "other conditions" (same level, same name length),
-right before the final name and key tie-break. The key is total, so the same input, catalog and history give
+right before the final name and key tie-break. R-09's own vector would pass without that comparison, since its
+names fall in the same order; `tests/common_reading.rs` adds 行 and 颃 for `hang`, where they do not. The key is total, so the same input, catalog and history give
 the same order (R-03).
 
 **Learning.** Only a successful open is recorded (REQ-57). Clearing history empties recents and all counts
@@ -209,14 +249,18 @@ view scrolls so the highlighted row, and the section header right above it, stay
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
 monitor it is on, in every mode; the remember-position mode uses the last drop. Before any drop, as the code
-owner answered on 2026-12-03, that mode centres the window in the primary monitor's work area (the WIN-07
-fallback position, computed by the same function) and that position becomes the remembered one.
+owner answered on 2026-12-03 and ruled on the third review, that mode centres the window in the primary
+monitor's work area as it is at that summon, and writes nothing: the first drag release writes the first
+remembered position. WIN-07 applies to a remembered position that is no longer fully visible: the window is
+centred on the primary monitor and that position replaces the remembered one.
 
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
 never to a row number: the menu shown is remembered with its entry, a choice counts only when it was offered
 for that entry in that menu, and it does nothing once the entry is gone. The alias prompt's answer and the
 in-process commands name the entry by key too; a command about an entry that is not there does nothing. A
-launch outcome for an entry removed since the launch records nothing.
+launch belongs to the entry that was opened, not to its path: removing a user item tells its unfinished
+launches that they record nothing, so an outcome that arrives after the item was removed, even after the
+same path was added back, gives the new entry no recent, no total and no learning.
 
 **Monitors.** A monitor change while the window is shown places it again: on the monitor that holds most of
 it, sized for that monitor and moved inside its work area; placed afresh by the summon mode when no monitor
@@ -417,7 +461,9 @@ as it is.
   full query; prefixes that are not a stated form are listed in the test and must find nothing.
   `tests/forms.rs` holds the forms table; `tests/answers.rs` pins the answers about the forms and the levels
   (the second, third, sixth, thirteenth and fourteenth entries); `tests/session_rules.rs` the rules of sections 2
-  and 4, among them the fifth, seventh, tenth and eleventh entries.
+  and 4, among them the fifth, seventh, ninth, tenth and eleventh entries. `tests/cost.rs` counts the matcher's
+  steps (the bounds of section 3) and `tests/no_rebuild.rs`, alone in its binary with a counting allocator,
+  checks that a miss allocates nothing.
 - **Headless Windows** (`crates/ft-launcher-win/tests/headless.rs`). Real folder scans over temporary trees with
   shortcut and internet-shortcut files created at test time (SRC-01 to SRC-14), the packaged Calculator's name
   and icon (SRC-13), a missing icon, an unreadable folder, shortcut arguments and start directory, launch
@@ -444,6 +490,19 @@ as it is.
   listed through the shell before a test, and only new ones whose folder is the test's own folder, matched by
   full path, are closed. Shown and hidden are read from the real window; the state file is used only for what
   the window holds, and a state that cannot be read fails the test.
+
+  **A person at the same desk.** The tests share the keyboard, the pointer and the foreground with whoever uses
+  the machine, and a person's input cannot be told apart from the test's by the launcher. So the kit watches
+  the desk from its own thread (a foreground-change hook and low-level keyboard and mouse hooks, which only
+  observe) and keeps a timeline per test: every foreground change, every key and button event marked injected
+  or physical, and its own steps. Before it injects anything it waits until nobody has used the keyboard or
+  mouse for 1.5 s and no key or button is held, for at most five minutes; a click is one input batch that moves
+  the pointer to the exact pixel and presses there, so a person's pointer move cannot come between the two
+  (`the_kits_clicks_land_on_the_exact_pixel` checks the pixel). Every failure message says whether a person's
+  input arrived during the test and carries the timeline. Which physical key was pressed is never recorded,
+  titles of windows the test does not drive are not printed, and the launcher's text is withheld from a
+  failure message when a person typed during the test. In test builds the launcher also logs what each hotkey
+  found, what showing and hiding achieved and where an activation went; the measured release build does not.
 - **Needs a person.** The consent prompt (O-06, O-07), unplugging a monitor (D-07), changing scale (D-09),
   moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). They are not
   automated; the phase report gives the steps for each, and their decision logic is covered by core tests.
