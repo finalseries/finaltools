@@ -921,3 +921,70 @@ text leaves open are in section 10; none needs a marker, since the code keeps it
 `ft-launcher-core`; it is the one change to `Cargo.lock`. The test feature `desktop-tests` of `ft-launcher-win` also turns on three features of
 the `windows` crate already in the lockfile (`Win32_System_Ole`, `Win32_System_Memory`,
 `Win32_System_Diagnostics_ToolHelp`) for the memory probe; the release build does not use them.
+
+**After the review of the description.** Three commits on `fix/01-launcher-spec-v2`:
+
+- `b836cc6` (harness only). The lead's full run on `91b80dd`, with a fresh release build, stopped in PERF-04 before
+  its first sample at `tests\perf.rs:386:68` ("the launcher window"). Cause: the launcher writes
+  `registered: true` when it registers its hotkey and names its window three statements later (after handing
+  the indexer its first job and attaching the settings link). The harness looked for the named window once,
+  right after the log line, so a slow start could fall into that gap. Reproduced with a 300 ms delay put there
+  under the test feature (a local patch, not committed). The old harness stopped at the same line. The fixed
+  harness passed 3 of 3, and its summon time included the delay (p50 395 ms against 63 ms without it). The
+  hotkey is still pressed right after the log line; the window is now looked up inside the 5 s wait for the
+  summon. So both PERF-04 timings keep the definitions of section 2. The desktop kit had no such single lookup:
+  its start, the desk's editor probe and the start-order test all wait until their deadline. The launcher's
+  order is unchanged: naming the window last is what makes a second start find only a launcher whose hotkey is
+  registered (`the_window_is_found_only_once_its_hotkey_is_registered`).
+- `bf132ec` (REQ-51). Since `1e1ea28` the mixed form passes over punctuation and symbols between two units, but
+  it still marked every character of the name. It now marks every unit and only the mark runs Q typed as
+  written: `officezs` on Office·助手 marks all but the dot, and `office·zs` marks all of it. Initials and
+  readings already did this (H-03). The test `mixed_marks_only_what_the_query_used` in `tests/forms.rs` fails
+  without the fix. Each reachable query position now carries a link to the last mark run typed on the way
+  there, in a list the matcher keeps and reuses, so stored data does not grow and nothing is allocated per
+  name once warm.
+- `9368db6` (harness only). PERF-06 now records each second in which the hidden launcher used processor time,
+  read from outside the process, with the launcher's own log lines written in the window.
+
+**Measured again on `bf132ec`.** Two full runs on the release launcher built from `bf132ec` (`9368db6` changes
+only the harness). Run 2 used the harness of `9368db6`. No person's input was recorded in either run.
+
+| Budget | Spec limit | Run 1: p50 / p95 / max | Run 2: p50 / p95 / max | Result |
+| --- | --- | --- | --- | --- |
+| PERF-01 in front and focused | 0.1 s | 7.58 / 9.71 / 10.27 ms | 8.81 / 11.87 / 51.11 ms | pass |
+| PERF-01 first final frame | 0.1 s | 43.57 / 45.67 / 47.47 ms | 45.92 / 53.35 / 76.57 ms | pass |
+| PERF-02 | 0.1 s | 32.14 / 38.40 / 39.04 ms | 30.45 / 33.81 / 38.47 ms | pass |
+| PERF-03 not visible | 0.1 s | 1.38 / 2.03 / 2.31 ms | 1.21 / 1.77 / 1.85 ms | pass |
+| PERF-03 first frame without the window | 0.1 s | 19.75 / 23.59 / 28.42 ms | 15.83 / 19.19 / 21.25 ms | pass |
+| PERF-04 start to summoned (warm starts) | 1 s | 61.46 / 161.98 / 224.45 ms | 64.02 / 72.85 / 76.14 ms | pass |
+| PERF-05 watched folder alone | declared 10 s | 916.60 / 1,023.51 / 1,026.14 ms | 883.57 / 989.80 / 1,033.38 ms | pass |
+| PERF-05 real sources | declared 10 s | 893.89 / 1,017.19 / 1,025.93 ms | 887.76 / 1,031.56 / 1,054.61 ms | pass |
+| PERF-06 | declared 0.1 % | 0.156 s in 600.0 s: 0.0260 % | 0.016 s in 600.0 s: 0.0026 % | pass |
+| PERF-07 hidden (never shown / after use / after idle) | 30 MB | 13.8 / 23.3 / 22.0 MB | 13.4 / 22.4 / 21.7 MB | pass |
+| PERF-07 shown | 80 MB | max 29.94 MB | max 30.22 MB | pass |
+| PERF-08 | every key, final view | 32 of 32; 52.53 / 67.42 / 71.78 ms | 32 of 32; 41.27 / 56.32 / 57.02 ms | pass |
+
+PERF-04 in run 1: the p95 and maximum come from two starts (the first of the run, and the 17th) that were slow
+before the log line: start to `registered: true` took 130.52 and 199.55 ms against about 35 ms for the others.
+From the log line to summoned took 31.5 and 24.9 ms, as for the other starts. The time before the log line is
+the launcher's own start, which these commits do not change. Run 2 had no such start (log line p95 49.85 ms).
+
+PERF-06. The lead's run on `91b80dd` gave 0.141 s (0.0234 %) and run 1 here gave 0.156 s (0.0260 %), against
+0.000 to 0.047 s before. Run 1 had only the total, so what the launcher did in that window is not known. Run 2,
+on the same launcher with the per-second record, gave 0.016 s: one 15.6 ms counter step, at 102 s, and no
+launcher log line in the window (no scan, display, settings or notice event). The higher figure did not come
+back. It is within the declared 0.1 % either way. From now on, a run that shows it again also shows the seconds
+and the log lines.
+
+**Final run on `9368db6`.** Rust 1.85.0:
+
+| Check | Result |
+| --- | --- |
+| `cargo +1.85.0 test --workspace`, three times in a row (on `bf132ec`; `9368db6` changes only the harness, which `cargo test` does not build) | 3 of 3 runs: 271 passed, 0 failed, 0 ignored (core 240, with forms 5) |
+| Desktop suite, once | 32 passed, 0 failed |
+| Clippy, the three variants of the table above | clean |
+| `cargo deny --all-features check licenses sources bans` | bans ok, licenses ok, sources ok |
+| Marker search outside `specs/` | no match |
+| `.github/cleanroom/gap-gate.sh HEAD` | passed: 0 open and 14 resolved entries |
+| `.github/cleanroom/diff-scan.sh 1cd74b1 HEAD` | passed, no findings |
+| `.github/cleanroom/lock-delta.sh 1cd74b1 HEAD` | no crate added, removed or changed |
