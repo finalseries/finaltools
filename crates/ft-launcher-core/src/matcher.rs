@@ -43,9 +43,6 @@ pub enum Form {
 pub struct Match {
     pub tier: Tier,
     pub form: Form,
-    /// Q stands for the whole of N, but only after removing spaces or through readings. Its tier is reported
-    /// as `Prefix`; which REQ-55 level it belongs to is an open question.
-    pub whole_non_literal: bool,
     /// Steps through a reading that is not the character's common reading (REQ-47).
     pub alt: u16,
     /// Word-initial steps after the first.
@@ -135,22 +132,20 @@ impl Matcher {
         let seq = han_sequence(name);
         let qc = &q.chars;
         let m = qc.len();
-        let covers_name = seq.len() == name.chars.len();
         let (cur, next) = (&mut self.a, &mut self.b);
         cur.reset(m + 1);
         next.reset(m + 1);
         cur.relax(0, 0);
-        // (uncommon readings, last character index, consumed every reading in full up to the last character of N)
-        let mut best: Option<(u16, usize, bool)> = None;
-        let offer = |st: u16, end: usize, whole: bool, best: &mut Option<(u16, usize, bool)>| match best {
-            Some((b, e, w)) => {
-                if (whole && !*w) || (whole == *w && st < *b) {
+        // (uncommon readings, last character index)
+        let mut best: Option<(u16, usize)> = None;
+        let offer = |st: u16, end: usize, best: &mut Option<(u16, usize)>| match best {
+            Some((b, e)) => {
+                if st < *b {
                     *b = st;
                     *e = end;
-                    *w = whole;
                 }
             }
-            None => *best = Some((st, end, whole)),
+            None => *best = Some((st, end)),
         };
         for (ci, ch) in seq.iter().enumerate() {
             let Some(r) = ch.readings() else { break };
@@ -163,12 +158,12 @@ impl Matcher {
                     let st2 = st.saturating_add(reading_cost(r, k));
                     if common == sl {
                         if i + sl == m {
-                            offer(st2, ci, covers_name && ci + 1 == seq.len(), &mut best);
+                            offer(st2, ci, &mut best);
                         } else {
                             next.relax(i + sl, st2);
                         }
                     } else if common >= 1 && i + common == m {
-                        offer(st2, ci, false, &mut best);
+                        offer(st2, ci, &mut best);
                     }
                 }
             }
@@ -177,11 +172,10 @@ impl Matcher {
                 break;
             }
         }
-        let (st, end, whole) = best?;
+        let (st, end) = best?;
         Some(Match {
             tier: Tier::Prefix,
             form: Form::Readings,
-            whole_non_literal: whole,
             alt: st,
             jumps: 0,
             start: seq[0].src,
@@ -195,33 +189,31 @@ impl Matcher {
         let parts = mixed_parts(name)?;
         let qc = &q.chars;
         let m = qc.len();
-        // State index: query position * 2 + 1 when every Han run so far used full readings.
-        let size = (m + 1) * 2;
+        // State index: the query position reached.
+        let size = m + 1;
         let (cur, next) = (&mut self.a, &mut self.b);
         cur.reset(size);
         next.reset(size);
-        cur.relax(1, 0);
+        cur.relax(0, 0);
         let mut inner = Sparse::default();
         let mut inner2 = Sparse::default();
         for part in &parts {
             next.reset(size);
             match part {
                 Part::Text(text) => {
-                    for &k in &cur.keys {
-                        let Some(st) = cur.slot[k] else { continue };
-                        let i = k / 2;
+                    for &i in &cur.keys {
+                        let Some(st) = cur.slot[i] else { continue };
                         if qc.len() - i >= text.len() && qc[i..i + text.len()] == text[..] {
-                            next.relax((i + text.len()) * 2 + k % 2, st);
+                            next.relax(i + text.len(), st);
                         }
                     }
                 }
                 Part::Han(run) => {
-                    for &k in &cur.keys {
-                        let Some(st) = cur.slot[k] else { continue };
-                        let i = k / 2;
+                    for &i in &cur.keys {
+                        let Some(st) = cur.slot[i] else { continue };
                         // Initials: one letter per character.
                         if let Some(c) = initials_cost(&qc[i..], run) {
-                            next.relax((i + run.len()) * 2, st.saturating_add(c));
+                            next.relax(i + run.len(), st.saturating_add(c));
                         }
                         // Full readings: every character in full.
                         inner.reset(m + 1);
@@ -242,7 +234,7 @@ impl Matcher {
                         }
                         for &p in &inner.keys {
                             if let Some(s) = inner.slot[p] {
-                                next.relax(p * 2 + k % 2, s);
+                                next.relax(p, s);
                             }
                         }
                     }
@@ -253,17 +245,10 @@ impl Matcher {
                 return None;
             }
         }
-        let full = cur.slot.get(m * 2 + 1).copied().flatten();
-        let some = cur.slot.get(m * 2).copied().flatten();
-        let (st, whole) = match (full, some) {
-            (Some(f), _) => (f, true),
-            (None, Some(s)) => (s, false),
-            (None, None) => return None,
-        };
+        let st = cur.slot.get(m).copied().flatten()?;
         Some(Match {
             tier: Tier::Prefix,
             form: Form::Mixed,
-            whole_non_literal: whole,
             alt: st,
             jumps: 0,
             start: name.chars[0].src,
@@ -279,17 +264,18 @@ fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
     let len = q.chars.len();
     let mut highlights = name.flat_src[first..first + len].to_vec();
     highlights.dedup();
-    let (tier, whole_non_literal) = if first > 0 {
-        (Tier::Inner, false)
+    // A query equal to the whole name only once white space is removed is at the prefix level, as the code
+    // owner answered on 2026-12-04; so is one that stands for the whole name through readings.
+    let tier = if first > 0 {
+        Tier::Inner
     } else if name.folded == q.trimmed {
-        (Tier::Exact, false)
+        Tier::Exact
     } else {
-        (Tier::Prefix, len == name.flat_src.len())
+        Tier::Prefix
     };
     Some(Match {
         tier,
         form: Form::Literal,
-        whole_non_literal,
         alt: 0,
         jumps: 0,
         start: name.flat_src[first],
@@ -328,7 +314,6 @@ fn word_initials(q: &Query, name: &IndexedName) -> Option<Match> {
     Some(Match {
         tier: Tier::InitialsFromStart,
         form: Form::WordInitials,
-        whole_non_literal: false,
         alt: 0,
         jumps: (m - 1) as u16,
         start: seq[0].1,
@@ -382,7 +367,6 @@ fn reading_initials(q: &Query, name: &IndexedName) -> Option<Match> {
     Some(Match {
         tier: Tier::Prefix,
         form: Form::ReadingInitials,
-        whole_non_literal: false,
         alt: st,
         jumps: 0,
         start: seq[0].src,

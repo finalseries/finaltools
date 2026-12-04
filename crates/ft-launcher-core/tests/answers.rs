@@ -1,9 +1,14 @@
 //! Rules the code owner gave on 2026-12-04 for terms the spec uses without defining. Each test pins one rule
 //! through the matcher, and through the search where the order is part of the rule.
 
+use std::collections::HashSet;
+
+use ft_launcher_core::catalog::{CatalogBuilder, RawItem, RawTarget, ScanOutcome, SourceId};
 use ft_launcher_core::matcher::{Form, Matcher};
 use ft_launcher_core::name::IndexedName;
+use ft_launcher_core::search::{search, SearchSet};
 use ft_launcher_core::text::Query;
+use ft_launcher_core::user::UserData;
 
 /// The form and the uncommon-reading count of the best match of `q` on `name`.
 fn form(q: &str, name: &str) -> Option<(Form, u16)> {
@@ -101,6 +106,43 @@ fn initials_and_readings_pass_over_symbols_only() {
     // A symbol in the query is literal.
     assert_eq!(form("微信·网", "微信·网页版"), Some((Form::Literal, 0)));
     assert_eq!(form("wx·w", "微信·网页版"), None);
+}
+
+/// The REQ-55 level each name reaches for `q`, and the order of the names, through the search.
+fn ranked(names: &[&str], q: &str) -> Vec<(String, u8)> {
+    let items = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| RawItem {
+            source: SourceId::StartMenuUser,
+            file: Some(format!("C:\\Menu\\{i}.lnk")),
+            display_name: n.to_string(),
+            target: RawTarget::File { path: format!("C:\\Apps\\{i}\\a.exe"), arguments: String::new(), working_dir: String::new() },
+        })
+        .collect();
+    let mut b = CatalogBuilder::new();
+    b.apply(SourceId::StartMenuUser, ScanOutcome::Ok(items));
+    let set = SearchSet::new(&b.build(), &UserData::default(), &HashSet::new());
+    search(&Query::parse(q).unwrap(), &set, &Default::default(), true, &mut Matcher::new())
+        .into_iter()
+        .map(|h| (h.entry.name.display.to_string(), h.class))
+        .collect()
+}
+
+/// A query that equals the whole name only after removing spaces, or only through readings, is at the
+/// prefix level (1), not the exact level (0).
+#[test]
+fn a_whole_name_through_removed_spaces_or_readings_is_a_prefix_match() {
+    assert_eq!(ranked(&["Goo gle Chrome"], "googlechrome"), vec![("Goo gle Chrome".into(), 1)]);
+    assert_eq!(ranked(&["微信"], "weixin"), vec![("微信".into(), 1)]);
+    assert_eq!(ranked(&["QQ音乐"], "qqyinyue"), vec![("QQ音乐".into(), 1)]);
+    // Only the name typed as written is exact, and it comes first.
+    assert_eq!(ranked(&["微信", "weixin"], "weixin"), vec![("weixin".into(), 0), ("微信".into(), 1)]);
+    // Two prefix matches are ordered by the later keys: the shorter name first.
+    assert_eq!(
+        ranked(&["Goo gle Chrome", "googlechromes"], "googlechrome"),
+        vec![("googlechromes".into(), 1), ("Goo gle Chrome".into(), 1)]
+    );
 }
 
 /// Readings the standard spelling writes with `u` (ju, qu, xu, yu) match `u` as before and nothing else.

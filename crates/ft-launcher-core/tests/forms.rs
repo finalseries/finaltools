@@ -5,44 +5,44 @@ use ft_launcher_core::matcher::{Form, Matcher, Tier};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::text::Query;
 
-fn found(name: &str, q: &str) -> Option<(Form, Tier, bool)> {
+fn found(name: &str, q: &str) -> Option<(Form, Tier)> {
     Matcher::new()
         .match_name(&Query::parse(q).unwrap(), &IndexedName::new(name))
-        .map(|m| (m.form, m.tier, m.whole_non_literal))
+        .map(|m| (m.form, m.tier))
 }
 
 #[test]
 fn stated_forms_match() {
     use Form::*;
     use Tier::*;
-    let kept: &[(&str, &str, Form, Tier, bool)] = &[
+    let kept: &[(&str, &str, Form, Tier)] = &[
         // REQ-42, REQ-41, REQ-48, REQ-49
-        ("Edge", "edge", Literal, Exact, false),
-        ("Google Chrome", "chrome", Literal, Inner, false),
-        ("Google Chrome", "googlechrome", Literal, Prefix, true),
-        ("Visual Studio Code", "studio c", Literal, Inner, false),
-        ("Notepad++", "notepad++", Literal, Exact, false),
-        ("网易云音乐", "易云", Literal, Inner, false),
+        ("Edge", "edge", Literal, Exact),
+        ("Google Chrome", "chrome", Literal, Inner),
+        ("Google Chrome", "googlechrome", Literal, Prefix),
+        ("Visual Studio Code", "studio c", Literal, Inner),
+        ("Notepad++", "notepad++", Literal, Exact),
+        ("网易云音乐", "易云", Literal, Inner),
         // REQ-43
-        ("Visual Studio Code", "vsc", WordInitials, InitialsFromStart, false),
-        ("Visual Studio Code", "vs", WordInitials, InitialsFromStart, false),
-        ("Foo (Beta) Bar", "fbb", WordInitials, InitialsFromStart, false),
+        ("Visual Studio Code", "vsc", WordInitials, InitialsFromStart),
+        ("Visual Studio Code", "vs", WordInitials, InitialsFromStart),
+        ("Foo (Beta) Bar", "fbb", WordInitials, InitialsFromStart),
         // REQ-44, REQ-47
-        ("微信", "weixin", Readings, Prefix, true),
-        ("微信", "weix", Readings, Prefix, false),
-        ("网易云音乐", "wangyiyunyinle", Readings, Prefix, true),
-        ("腾讯 会议", "tengxunhuiyi", Readings, Prefix, true),
+        ("微信", "weixin", Readings, Prefix),
+        ("微信", "weix", Readings, Prefix),
+        ("网易云音乐", "wangyiyunyinle", Readings, Prefix),
+        ("腾讯 会议", "tengxunhuiyi", Readings, Prefix),
         // REQ-45
-        ("微信", "wx", ReadingInitials, Prefix, false),
-        ("网易云音乐", "wyy", ReadingInitials, Prefix, false),
+        ("微信", "wx", ReadingInitials, Prefix),
+        ("网易云音乐", "wyy", ReadingInitials, Prefix),
         // REQ-46
-        ("QQ音乐", "qqyy", Mixed, Prefix, false),
-        ("QQ音乐", "qqyinyue", Mixed, Prefix, true),
-        ("QQ音乐 Player", "qqyyplayer", Mixed, Prefix, false),
-        ("微信 PC版", "weixinpcban", Mixed, Prefix, true),
+        ("QQ音乐", "qqyy", Mixed, Prefix),
+        ("QQ音乐", "qqyinyue", Mixed, Prefix),
+        ("QQ音乐 Player", "qqyyplayer", Mixed, Prefix),
+        ("微信 PC版", "weixinpcban", Mixed, Prefix),
     ];
-    for (name, q, form, tier, whole) in kept {
-        assert_eq!(found(name, q), Some((*form, *tier, *whole)), "{q} on {name}");
+    for (name, q, form, tier) in kept {
+        assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name}");
     }
 }
 
