@@ -259,10 +259,13 @@ fn indexer_refreshes_within_the_bound_and_keeps_a_failed_source() {
     let dirs = SourceDirs { start_menu_user: Folder::Path(user.clone()), desktop_user: Folder::Path(desk.clone()), ..SourceDirs::none() };
     let (ix, rx) = indexer::spawn(dirs, 0, 0);
 
-    // U-05: entries come in as they are ready.
+    // U-05: entries come in as they are ready. The two sources scan in parallel, so when the desktop finishes
+    // first, the catalog that brings Old is already the one with every source scanned, and no other follows.
     let first = wait_catalog(&rx, Duration::from_secs(5), "first snapshot", |c| c.entries.iter().any(|e| &*e.name.display == "Old"));
     assert!(names(&first).contains(&"Old".to_string()));
-    wait_catalog(&rx, Duration::from_secs(5), "all sources scanned", |c| c.all_scanned());
+    if !first.all_scanned() {
+        wait_catalog(&rx, Duration::from_secs(5), "all sources scanned", |c| c.all_scanned());
+    }
 
     // U-01.
     let t0 = Instant::now();
