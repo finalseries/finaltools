@@ -141,19 +141,7 @@ pub fn h_rows() -> Vec<HRow> {
                 while let (Some(a), Some(b)) = (text.find('（'), text.find('）')) {
                     text.replace_range(a..b + '）'.len_utf8(), "");
                 }
-                let mut pieces = Vec::new();
-                let mut rest = text.as_str();
-                loop {
-                    let next = [rest.find('`').map(|i| (i, '`', '`')), rest.find('「').map(|i| (i, '「', '」'))]
-                        .into_iter()
-                        .flatten()
-                        .min_by_key(|t| t.0);
-                    let Some((i, open, close)) = next else { break };
-                    let after = &rest[i + open.len_utf8()..];
-                    let end = after.find(close).expect("quote is closed");
-                    pieces.push(after[..end].to_string());
-                    rest = &after[end + close.len_utf8()..];
-                }
+                let pieces = quoted(&text);
                 assert!(!pieces.is_empty(), "H row names marked characters: {c:?}");
                 Marked::Pieces(pieces)
             };
@@ -166,6 +154,21 @@ pub fn h_rows() -> Vec<HRow> {
 
 pub fn h_row(id: &str) -> HRow {
     h_rows().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("{id} is not in the spec"))
+}
+
+/// The code spans and 「」 quotes of `text`, in order.
+fn quoted(text: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    loop {
+        let next = [rest.find('`').map(|i| (i, '`', '`')), rest.find('「').map(|i| (i, '「', '」'))].into_iter().flatten().min_by_key(|t| t.0);
+        let Some((i, open, close)) = next else { break };
+        let after = &rest[i + open.len_utf8()..];
+        let end = after.find(close).expect("quote is closed");
+        pieces.push(after[..end].to_string());
+        rest = &after[end + close.len_utf8()..];
+    }
+    pieces
 }
 
 /// Character indices of the marked pieces in `name`.
@@ -221,10 +224,21 @@ pub fn cat_c() -> Vec<CatRow> {
     rows.into_iter().map(|r| CatRow { target: format!(r"C:\Apps\{}\{}.exe", r.id, r.id), id: r.id, name: r.name }).collect()
 }
 
-/// Catalog ids of CAT-A or CAT-C in a cell, in order: "C06, C12", "C13 在 C14 之前", "A02, A10".
+/// The 4.14 catalog CAT-E, names only like CAT-C. Its names hold the Kelvin sign and the long s written as
+/// JSON escapes, which the JSON parse turns into those characters.
+pub fn cat_e() -> Vec<CatRow> {
+    let block = json_block(section("### 4.14 "));
+    let rows: Vec<CatName> = serde_json::from_str(block).expect("CAT-E parses");
+    let raw = block.lines().filter(|l| l.contains("\"id\":")).count();
+    assert_eq!(rows.len(), raw, "CAT-E rows parsed vs rows in the spec");
+    assert!(!rows.is_empty());
+    rows.into_iter().map(|r| CatRow { target: format!(r"C:\Apps\{}\{}.exe", r.id, r.id), id: r.id, name: r.name }).collect()
+}
+
+/// Catalog ids of CAT-A, CAT-C or CAT-E in a cell, in order: "C06, C12", "C13 在 C14 之前", "A02, A10".
 fn cat_ids(cell: &str) -> Vec<String> {
     cell.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() > 1 && (w.starts_with('A') || w.starts_with('C')) && w[1..].bytes().all(|b| b.is_ascii_digit()))
+        .filter(|w| w.len() > 1 && (w.starts_with('A') || w.starts_with('C') || w.starts_with('E')) && w[1..].bytes().all(|b| b.is_ascii_digit()))
         .map(str::to_string)
         .collect()
 }
@@ -286,6 +300,56 @@ pub fn x_rows() -> Vec<XRow> {
 
 pub fn x_row(id: &str) -> XRow {
     x_rows().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("{id} is not in the spec"))
+}
+
+#[derive(Clone, Debug)]
+pub enum YExpect {
+    /// The rows that must and must not be among the results.
+    Members { must: Vec<String>, must_not: Vec<String> },
+    /// `first` comes before `then`.
+    Order { first: String, then: String },
+    /// The result row of `row` marks the `marked` pieces and none of the `unmarked` ones.
+    Marks { row: String, marked: Vec<String>, unmarked: Vec<String> },
+}
+
+#[derive(Clone, Debug)]
+pub struct YRow {
+    pub id: String,
+    pub query: String,
+    pub expect: YExpect,
+}
+
+/// The two 4.14 tables, on CAT-E: membership rows have five cells; order and highlight rows four. Every row
+/// must parse; the count must equal the rows in the section.
+pub fn y_rows() -> Vec<YRow> {
+    let rows: Vec<YRow> = table_rows(section("### 4.14 "), "| Y-")
+        .into_iter()
+        .map(|c| {
+            let query = code(c[1]);
+            let expect = match c.len() {
+                5 => YExpect::Members { must: cat_ids(c[2]), must_not: cat_ids(c[3]) },
+                4 if c[2].contains("之前") => {
+                    let ids = cat_ids(c[2]);
+                    assert_eq!(ids.len(), 2, "order cell {:?}", c[2]);
+                    YExpect::Order { first: ids[0].clone(), then: ids[1].clone() }
+                }
+                4 if c[2].contains("标出") => {
+                    let ids = cat_ids(c[2]);
+                    assert_eq!(ids.len(), 1, "highlight cell {:?}", c[2]);
+                    let (yes, no) = c[2].split_once("不标出").unwrap_or((c[2], ""));
+                    YExpect::Marks { row: ids[0].clone(), marked: quoted(yes), unmarked: quoted(no) }
+                }
+                n => panic!("Y row has {n} cells: {c:?}"),
+            };
+            YRow { id: c[0].to_string(), query, expect }
+        })
+        .collect();
+    assert!(rows.len() >= 20, "4.14 has at least Y-01 to Y-20");
+    rows
+}
+
+pub fn y_row(id: &str) -> YRow {
+    y_rows().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("{id} is not in the spec"))
 }
 
 /// LAYOUT-1 from 4.8.

@@ -12,8 +12,8 @@
 //! - mixed: N has Han text and English letters or digits, and Q is the whole of N with each Han run given as
 //!   its full readings or as its reading initials and the English letters and digits as written (REQ-46).
 //!   A run of punctuation and symbols between two units is passed over or typed whole as written (REQ-83,
-//!   the fifteenth entry); the characters after the last unit, whatever they are, are left out whole or
-//!   typed whole as written (the sixteenth entry); a part of a run is neither.
+//!   REQ-89); the characters after the last unit, whatever they are, are left out whole or typed whole as
+//!   written (REQ-90); a part of a run is neither.
 //!
 //! Character classes are those of [`crate::name::Class`]: initials and readings, the mixed form included,
 //! pass over punctuation, symbols and white space between the units they use, and stop at anything that is
@@ -389,11 +389,9 @@ impl Matcher {
                     self.steps += steps;
                     return None;
                 }
-                // The run is left out of Q whole or typed whole as written, never in part (the present behaviour,
-                // which the code owner's answer of 2026-12-04 to the fifteenth entry keeps). Between two units it
-                // holds only punctuation, symbols and white space, which are passed over (REQ-83); after the last
-                // unit it may hold anything, and may be left out (the code owner's answer of 2026-12-04 to the
-                // sixteenth entry).
+                // The run is left out of Q whole or typed whole as written, never in part (REQ-89, REQ-90).
+                // Between two units it holds only punctuation, symbols and white space, which are passed over
+                // (REQ-83); after the last unit it may hold anything, and may be left out (REQ-90).
                 next.reset(size);
                 for &p in &cur.keys {
                     let Some((st, node)) = cur.slot[p] else { continue };

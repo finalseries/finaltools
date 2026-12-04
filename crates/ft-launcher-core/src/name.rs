@@ -12,7 +12,7 @@ pub enum Class {
     /// A Han character; `readings` is `None` when the reading data has none for it.
     Han(Option<HanReadings>),
     /// An English letter: `A` to `Z`, `a` to `z` or one of their full-width forms, judged on the character as
-    /// written in N (the code owner's answer of 2026-12-04 to the seventeenth entry). A letter of another
+    /// written in N (REQ-81, REQ-91). A letter of another
     /// script, a Latin letter with a diacritic, or a character that only folds to `a` to `z`, such as the Kelvin
     /// sign (U+212A), is not one; nor is the long s (U+017F).
     English,
