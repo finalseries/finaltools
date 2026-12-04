@@ -131,8 +131,4 @@ impl IndexedName {
             chars: out.into(),
         }
     }
-
-    pub fn has_han(&self) -> bool {
-        self.chars.iter().any(Ch::is_han)
-    }
 }
