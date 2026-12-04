@@ -4,7 +4,9 @@ This is how the launcher module is built from `specs/01-launcher.md`. It names r
 and vectors (M-01, R-04 and so on) by the ids the spec gives them. Questions the spec does not answer are in
 `specs/GAPS.md`; this document refers to them by their position in that file and does not repeat their ids.
 The code owner answered all fourteen. The code follows every answer and has no stop left. The entries stay
-`Status: open` in the file until the spec is amended.
+`Status: open` in the file until the spec is amended. Where an answer left a detail open, the lead ruled on it
+on the third review, applying the answers and the code owner's principle that what no requirement states does
+not match; those rulings are marked as the lead's below, and the code owner has not ruled on or confirmed them.
 
 | Entry | Answer, as built | Answered | Commit |
 | --- | --- | --- | --- |
@@ -16,16 +18,16 @@ The code owner answered all fourteen. The code follows every answer and has no s
 | 6th | A whole-name match through removed spaces or readings is at the prefix level (section 3) | 2026-12-04 | `ddf529f` |
 | 7th | Disagreeing shortcuts: the first source's, then the one whose shortcut path sorts first (section 2) | 2026-12-04 | `a23e829`, `d3df718` |
 | 8th | `.com`, `.bat` and `.cmd` targets count for "run as administrator" (section 4) | 2026-12-03 | `e23c5b7` |
-| 9th | Remember-position mode before any drag centres on the primary work area as it is at each summon and writes nothing; the first drag writes the first position (section 4) | 2026-12-03, ruled on the third review | `c9e6045`, `67e6f74` |
+| 9th | Remember-position mode before any drag centres on the primary work area as it is at each summon and writes nothing; the first drag writes the first position (section 4) | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review | `c9e6045`, `67e6f74` |
 | 10th | A protocol entry's menu has no "open location" (section 4) | 2026-12-04 | `883f82a` |
-| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry, which a launch of the old one does not teach (sections 2 and 4) | 2026-12-04, ruled on the third review | `f7cc145`, `b184941` |
+| 11th | Removing a user item deletes its aliases and history; adding it back is a new entry, which a launch of the old one does not teach (sections 2 and 4) | 2026-12-04; the late launch is the lead's ruling on the third review | `f7cc145`, `b184941` |
 | 12th | A `.com`, `.bat` or `.cmd` user item starts in its own folder (section 4) | 2026-12-03 | `e23c5b7` |
-| 13th | A run of the digits 0 to 9 is an English word; English letters are A to Z (section 3) | 2026-12-04, ruled on the third review | `55e3223`, `df075e8` |
-| 14th | Initials and readings pass over Unicode punctuation, symbols and white space between their units, and over nothing else (section 3) | 2026-12-04, ruled on the third review | `904bf8e`, `df075e8` |
+| 13th | A run of the digits 0 to 9 is an English word; English letters are A to Z (section 3) | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review | `55e3223`, `df075e8` |
+| 14th | Initials and readings pass over Unicode punctuation, symbols and white space between their units, and over nothing else (section 3) | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review | `904bf8e`, `df075e8` |
 
 `ad17a9e` then removed what only the stops needed: the unresolved view and the unresolved launch notice, their
-texts, and the example that measured unresolved shares. The third review's rulings on the 9th, 11th, 13th and
-14th entries are built in the later commits listed; `4b7582d` changed how the matcher works, not what it
+texts, and the example that measured unresolved shares. The lead's rulings on the third review about the 9th, 11th,
+13th and 14th entries are built in the later commits listed; `4b7582d` changed how the matcher works, not what it
 matches (section 3, cost), and `817dee5` added one flag to the index there.
 
 Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation for the Windows API
@@ -107,8 +109,9 @@ query also drops all white space (REQ-48), and leading and trailing white space 
 match.
 
 **Names.** A name is analysed once: its folded text with white space removed (with a map back to the displayed
-characters), and its characters that are not white space, each in one class, as the code owner ruled on the
-third review, after REQ-41 folding:
+characters), and its characters that are not white space, each in one class after REQ-41 folding. The classes are the
+lead's ruling on the third review, applying the answers and the principle that what no requirement states does
+not match; the code owner has been told and has not confirmed them:
 
 | Class | Characters | Initials and readings |
 | --- | --- | --- |
@@ -149,8 +152,8 @@ on its own; a combination of forms no requirement states is not a match.
 | The three forms above passing over punctuation, symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, 微信-网页版, 微信_网页版, 微信 网页版 and 微信，网页版; `fb` on Foo·Bar, Foo-Bar, Foo_Bar, Foo，Bar | REQ-43 to REQ-45 (fourteenth entry) | kept |
 | Literal text of the names the rows below remove: any character matches itself | `caf` and `é t` on Café Tools; `½ t` on Office ½ Tools; `ж音` on Ж音乐; `信½` on 微信½; `微` U+0301 on 微 U+0301 信 | REQ-42, REQ-48, REQ-49 | kept |
 | Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
-| Initials or readings passing over a character that is neither a word or Han character nor punctuation, a symbol or white space; a name starting with one | `wx`, `weixin` on 微 U+0301 信 and on 微 U+200B 信; `o½t` on Office ½ Tools; `ct` on Café Tools; `ét` on Ébène Tools | none (the ruling on the 13th and 14th entries) | removed |
-| A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text | removed |
+| Initials or readings passing over a character that is neither a word or Han character nor punctuation, a symbol or white space; a name starting with one | `wx`, `weixin` on 微 U+0301 信 and on 微 U+200B 信; `o½t` on Office ½ Tools; `ct` on Café Tools; `ét` on Ébène Tools | none (the lead's ruling on the third review, about the 13th and 14th entries; not confirmed by the code owner) | removed |
+| A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text, and English letters are A to Z by the lead's ruling on the third review | removed |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
 | A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code; `wx` on ·微信 | none (the fourth entry: from the start only) | removed |
 | Initials or readings passing over a letter, a digit or a Han character | `wxb` on 微信PC版; `qp` on QQ音乐 Player; `wp` on Win10Pro | none (the fourteenth entry) | removed |
@@ -162,7 +165,7 @@ on its own; a combination of forms no requirement states is not a match.
 | English word initials inside a mixed form | `vsdm` on Visual Studio 代码 | none: REQ-46 gives English text as written | removed |
 | Reordered input | `xw` on 微信 | REQ-50 | never matched |
 
-**Passing over symbols (the fourteenth entry, answered on 2026-12-04, ruled on the third review).** A match
+**Passing over symbols (the fourteenth entry, answered on 2026-12-04; which characters, the lead's ruling on the third review).** A match
 through initials or readings may pass over Unicode punctuation, Unicode white space and Unicode symbols that
 stand between the words or Han characters it uses, and over nothing else: not a letter, a digit or a Han
 character, and not a character of the Other class above. So `ct` does not find Café Tools (é ends the
@@ -248,10 +251,10 @@ view scrolls so the highlighted row, and the section header right above it, stay
 
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
-monitor it is on, in every mode; the remember-position mode uses the last drop. Before any drop, as the code
-owner answered on 2026-12-03 and ruled on the third review, that mode centres the window in the primary
-monitor's work area as it is at that summon, and writes nothing: the first drag release writes the first
-remembered position. WIN-07 applies to a remembered position that is no longer fully visible: the window is
+monitor it is on, in every mode; the remember-position mode uses the last drop. Before any drop, that mode centres
+the window in the primary monitor's work area as it is at that summon (the code owner's answer of 2026-12-03),
+and writes nothing: the first drag release writes the first remembered position. Writing nothing before the
+first drag is the lead's ruling on the third review; the code owner has not confirmed it. WIN-07 applies to a remembered position that is no longer fully visible: the window is
 centred on the primary monitor and that position replaces the remembered one.
 
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
@@ -536,6 +539,9 @@ Declared before any measurement. A change needs a measurement that forces it.
 | Broken user item mark (REQ-32) | （已失效） |
 | Alias prompt title | 添加别名 |
 | Notice display time | 8 seconds |
+| Character classes after folding (the lead's ruling on the third review; the code owner has been told and has not confirmed it) | English letters A to Z, digits 0 to 9; initials and readings pass over Unicode punctuation, white space and symbols and stop at anything else; literal matching unchanged, so `ct` does not find Café Tools while `caf` does (section 3) |
+| Remember-position mode before any drag (the lead's ruling on the third review, not confirmed by the code owner) | centred on the primary work area at each summon, nothing written until the first drag (section 4) |
+| A late launch of a removed user item (the lead's ruling on the third review, not confirmed by the code owner) | teaches nothing to the same path added back (section 4) |
 
 ## 8. Spike results
 
