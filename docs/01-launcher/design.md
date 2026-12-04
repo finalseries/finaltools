@@ -213,7 +213,9 @@ forms. The test lists them and fails if any other prefix finds nothing.
 **Cost.** Nothing that depends only on the name is rebuilt for a query. The index holds each name's folded
 text and its classed characters, built once; the word starts are flags on the characters. The matcher walks
 those characters in place for every form and allocates only the highlights of a match it returns: there is
-no list of initials, Han sequence or mixed runs to build. The only thing added to the index is one flag per
+no list of initials, Han sequence or mixed runs to build. To know which mark runs a mixed match typed, each
+reachable query position carries a link to the last run typed on the way there, in a list the matcher keeps
+and reuses, so this allocates nothing per name once warm. The only thing added to the index is one flag per
 name, set when it is indexed: whether it has both Han text and an English letter or digit, so the mixed form
 does not walk a name it cannot match. The flag sits in the struct's padding: an indexed name takes 88 bytes
 before and after, plus its characters at 56 bytes each as before, so stored data does not grow (the PERF-07
@@ -241,7 +243,8 @@ at most 0.013 ms in Latin and 0.045 ms in Han (one run).
 
 **Highlights (REQ-51).** The literal form marks the characters of the substring, the initials forms the
 characters whose initials were used, the readings form the Han characters it read (the last one partly read
-included), the mixed form the whole name. An alias hit shows the alias on the second line with its own
+included), the mixed form every unit and each mark run that Q typed as written, not a mark run it passed
+over (`officezs` on Office·助手 marks all but the dot; `office·zs` marks all of it). An alias hit shows the alias on the second line with its own
 highlights (REQ-34). One entry gives one row however many of its names match (REQ-33); its shown name is the
 one with the lowest level, then fewest word jumps, earliest start, fewest uncommon readings, display name
 before aliases.

@@ -182,3 +182,32 @@ fn character_classes_after_folding() {
         assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name:?}");
     }
 }
+
+/// REQ-51 in the mixed form: the row marks what Q used, every unit and each mark run typed as written; a mark
+/// run passed over between two units is not marked, as initials and readings do not mark what they pass over.
+#[test]
+fn mixed_marks_only_what_the_query_used() {
+    let marked = |name: &str, q: &str| -> Vec<u32> {
+        let m = Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name)).unwrap_or_else(|| panic!("{q} on {name}"));
+        assert_eq!(m.form, Form::Mixed, "{q} on {name}");
+        m.highlights
+    };
+    let all_but = |name: &str, skip: &[u32]| -> Vec<u32> { (0..name.chars().count() as u32).filter(|i| !skip.contains(i)).collect() };
+    let cases: &[(&str, &str, &[u32])] = &[
+        ("Office·助手", "officezs", &[6]),
+        ("Office·助手", "office·zs", &[]),
+        ("Office·助手", "officezhushou", &[6]),
+        ("Office··助手", "officezs", &[6, 7]),
+        ("Office··助手", "office··zs", &[]),
+        ("微信·PC", "wxpc", &[2]),
+        ("微信·PC", "weixin·pc", &[]),
+        // Two gaps, each typed or passed over on its own.
+        ("Office·助手·Pro", "officezspro", &[6, 9]),
+        ("Office·助手·Pro", "office·zspro", &[9]),
+        ("Office·助手·Pro", "officezs·pro", &[6]),
+        ("Office·助手·Pro", "office·zs·pro", &[]),
+    ];
+    for (name, q, skip) in cases {
+        assert_eq!(marked(name, q), all_but(name, skip), "{q} on {name}");
+    }
+}

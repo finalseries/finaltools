@@ -64,11 +64,12 @@ pub struct Match {
     pub highlights: Vec<u32>,
 }
 
-/// Reachable query positions, each with the fewest uncommon readings that reach it; reset in time
+/// Reachable query positions, each with the fewest uncommon readings that reach it and, for the mixed form,
+/// the last mark run typed on the way there (a node of [`Matcher::typed`], 0 for none); reset in time
 /// proportional to what was touched.
 #[derive(Default)]
 struct Sparse {
-    slot: Vec<Option<u16>>,
+    slot: Vec<Option<(u16, u32)>>,
     keys: Vec<usize>,
 }
 
@@ -84,11 +85,15 @@ impl Sparse {
             self.slot.resize(size, None);
         }
     }
-    fn relax(&mut self, k: usize, st: u16) {
+    fn relax(&mut self, k: usize, st: u16, node: u32) {
         match &mut self.slot[k] {
-            Some(old) => *old = (*old).min(st),
+            Some(old) => {
+                if st < old.0 {
+                    *old = (st, node);
+                }
+            }
             s @ None => {
-                *s = Some(st);
+                *s = Some((st, node));
                 self.keys.push(k);
             }
         }
@@ -96,8 +101,8 @@ impl Sparse {
     /// Every position of `other` with its cost, merged into this set.
     fn merge(&mut self, other: &Sparse) {
         for &k in &other.keys {
-            if let Some(st) = other.slot[k] {
-                self.relax(k, st);
+            if let Some((st, node)) = other.slot[k] {
+                self.relax(k, st, node);
             }
         }
     }
@@ -112,6 +117,9 @@ pub struct Matcher {
     full_next: Sparse,
     init: Sparse,
     init_next: Sparse,
+    /// The mixed form's typed mark runs: (first character, end character, previous node), linked from the
+    /// reachable positions; node `n` is `typed[n - 1]`.
+    typed: Vec<(u32, u32, u32)>,
     steps: u64,
 }
 
@@ -238,7 +246,7 @@ impl Matcher {
         let (cur, next) = (&mut self.a, &mut self.b);
         cur.reset(m + 1);
         next.reset(m + 1);
-        cur.relax(0, 0);
+        cur.relax(0, 0, 0);
         // (uncommon readings, last character's position in the sequence)
         let mut best: Option<(u16, usize)> = None;
         let offer = |st: u16, end: usize, best: &mut Option<(u16, usize)>| match best {
@@ -249,7 +257,7 @@ impl Matcher {
             let Some(r) = ch.readings() else { break };
             next.reset(m + 1);
             for &i in &cur.keys {
-                let Some(st) = cur.slot[i] else { continue };
+                let Some((st, _)) = cur.slot[i] else { continue };
                 for (k, syl) in r.syllables.iter().enumerate() {
                     let (common, sl) = common_len(&qc[i..], syl, &mut steps);
                     let st2 = st.saturating_add(reading_cost(r, k));
@@ -257,7 +265,7 @@ impl Matcher {
                         if i + sl == m {
                             offer(st2, ci, &mut best);
                         } else {
-                            next.relax(i + sl, st2);
+                            next.relax(i + sl, st2, 0);
                         }
                     } else if common >= 1 && i + common == m {
                         offer(st2, ci, &mut best);
@@ -309,9 +317,10 @@ impl Matcher {
         let m = qc.len();
         let size = m + 1;
         let mut steps = 0u64;
-        let Matcher { a: cur, b: next, full, full_next, init, init_next, .. } = self;
+        let Matcher { a: cur, b: next, full, full_next, init, init_next, typed, .. } = self;
+        typed.clear();
         cur.reset(size);
-        cur.relax(0, 0);
+        cur.relax(0, 0, 0);
         let chars = &name.chars;
         let mut i = 0;
         let result = loop {
@@ -329,19 +338,19 @@ impl Matcher {
                     full_next.reset(size);
                     init_next.reset(size);
                     for &p in &full.keys {
-                        let Some(s) = full.slot[p] else { continue };
+                        let Some((s, node)) = full.slot[p] else { continue };
                         for (k, syl) in r.syllables.iter().enumerate() {
                             let (common, sl) = common_len(&qc[p..], syl, &mut steps);
                             if common == sl {
-                                full_next.relax(p + sl, s.saturating_add(reading_cost(r, k)));
+                                full_next.relax(p + sl, s.saturating_add(reading_cost(r, k)), node);
                             }
                         }
                     }
                     for &p in &init.keys {
-                        let Some(s) = init.slot[p] else { continue };
+                        let Some((s, node)) = init.slot[p] else { continue };
                         steps += r.syllables.len() as u64;
                         if let Some(c) = qc.get(p).and_then(|&qch| initial_cost(qch, r)) {
-                            init_next.relax(p + 1, s.saturating_add(c));
+                            init_next.relax(p + 1, s.saturating_add(c), node);
                         }
                     }
                     std::mem::swap(full, full_next);
@@ -354,11 +363,11 @@ impl Matcher {
             } else if c.is_word() {
                 next.reset(size);
                 for &p in &cur.keys {
-                    let Some(st) = cur.slot[p] else { continue };
+                    let Some((st, node)) = cur.slot[p] else { continue };
                     steps += 1;
                     let end = p + c.folded.len();
                     if end <= m && qc[p..end] == c.folded[..] {
-                        next.relax(end, st);
+                        next.relax(end, st, node);
                     }
                 }
                 i += 1;
@@ -380,22 +389,26 @@ impl Matcher {
                 }
                 next.reset(size);
                 for &p in &cur.keys {
-                    let Some(st) = cur.slot[p] else { continue };
+                    let Some((st, node)) = cur.slot[p] else { continue };
                     // Between two units, punctuation and symbols are passed over (REQ-83).
                     if between {
-                        next.relax(p, st);
+                        next.relax(p, st, node);
                     }
                     // Or given as written, as before; what REQ-46 says of them is an open question.
                     let mut end = p;
-                    let typed = chars[i..j].iter().all(|c| {
+                    let ok_typed = chars[i..j].iter().all(|c| {
                         steps += 1;
                         let e = end + c.folded.len();
                         let ok = e <= m && qc[end..e] == c.folded[..];
                         end = e;
                         ok
                     });
-                    if typed {
-                        next.relax(end, st);
+                    if ok_typed {
+                        // Recorded only when it is kept: a position already reached as cheaply keeps its way.
+                        if next.slot[end].is_none_or(|(old, _)| st < old) {
+                            typed.push((i as u32, j as u32, node));
+                            next.relax(end, st, typed.len() as u32);
+                        }
                     }
                 }
                 i = j;
@@ -406,15 +419,24 @@ impl Matcher {
             }
         };
         self.steps += steps;
-        let st = result?;
-        Some(Match {
-            tier: Tier::Prefix,
-            form: Form::Mixed,
-            alt: st,
-            jumps: 0,
-            start: name.chars[0].src,
-            highlights: name.chars.iter().map(|c| c.src).collect(),
-        })
+        let (st, mut node) = result?;
+        // REQ-51: the characters Q used, that is every unit and the mark runs typed as written; a mark that was
+        // passed over is not marked.
+        let mut runs = Vec::new();
+        while node != 0 {
+            let (from, to, prev) = self.typed[node as usize - 1];
+            runs.push(from..to);
+            node = prev;
+        }
+        let mut runs = runs.into_iter().rev().peekable();
+        let mut highlights = Vec::with_capacity(name.chars.len());
+        for (k, c) in name.chars.iter().enumerate() {
+            while runs.next_if(|r| r.end as usize <= k).is_some() {}
+            if c.is_han() || c.is_word() || runs.peek().is_some_and(|r| r.start as usize <= k) {
+                highlights.push(c.src);
+            }
+        }
+        Some(Match { tier: Tier::Prefix, form: Form::Mixed, alt: st, jumps: 0, start: name.chars[0].src, highlights })
     }
 }
 
