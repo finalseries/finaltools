@@ -35,7 +35,6 @@ fn initials_and_readings_do_not_start_later_through_the_session() {
         let mut h = Harness::cat_a();
         let got = h.search(q);
         assert!(!got.contains(&id.to_string()), "{q} must not find {name}: {got:?}");
-        assert!(!h.unresolved(), "{q}");
     }
 }
 

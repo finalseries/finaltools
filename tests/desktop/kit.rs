@@ -899,7 +899,7 @@ launcher log:
     /// Types a query into a shown launcher and waits for the view of exactly that text.
     pub fn search(&self, q: &str) -> State {
         type_text(q);
-        self.wait(&format!("results for {q:?}"), |s| s.text == q && s.status.as_deref().is_none_or(|t| !t.starts_with("Unresolved")))
+        self.wait(&format!("results for {q:?}"), |s| s.text == q)
     }
 
     pub fn clear(&self) {

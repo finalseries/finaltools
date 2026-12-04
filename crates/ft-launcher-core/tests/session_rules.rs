@@ -514,7 +514,6 @@ fn local_apps_off_hides_their_pins_and_recents_and_keeps_them() {
 
     h.set(|s| s.search_local_apps = false);
     assert_eq!(h.empty_view(), (vec!["报表甲.txt".to_string()], vec!["报表乙.txt".to_string()]));
-    assert!(!h.unresolved());
     assert_eq!(h.s.user(), &user, "the records are kept");
     h.set(|s| {
         s.pinned_limit = 1;

@@ -29,7 +29,6 @@ fn check_m(id: &str) {
     if let Some(f) = &row.first {
         assert_eq!(got.first(), Some(f), "{id}: first of {got:?}");
     }
-    assert!(!h.unresolved(), "{id}");
     if row.query.trim().is_empty() {
         // M-27: the pinned and recent areas, which are empty in a fresh state: the guide, no rows.
         assert_eq!(h.s.view().lines, vec![Line::Status(Status::Guide { loading: false })], "{id}");
@@ -321,9 +320,9 @@ macro_rules! vectors {
             $( pub fn $name() $body )*
         }
         $( #[test] fn $name() { run::$name() } )*
-        /// Every vector above in one run. Probes are always active; no vector query reaches a stop.
+        /// Every vector above in one run.
         #[test]
-        fn all_spec_vectors_with_probes_active_reach_no_marker() { $( run::$name(); )* }
+        fn all_spec_vectors_in_one_run() { $( run::$name(); )* }
     };
 }
 

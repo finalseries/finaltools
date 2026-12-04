@@ -330,8 +330,7 @@ impl Harness {
     }
 
     /// Types `q` into an emptied input one character at a time, the way a user does. After every character
-    /// the view is the empty view, results for exactly that text, or the unresolved state; never rows of an
-    /// earlier text and never an escaped panic.
+    /// the view is the empty view or results for exactly that text; never rows of an earlier text.
     pub fn type_text(&mut self, q: &str) -> Vec<Effect> {
         self.ensure_visible();
         let mut fx = self.ev(Event::TextChanged(String::new()));
@@ -352,11 +351,6 @@ impl Harness {
             assert!(v.rows.iter().all(|r| r.section != Section::Results), "{text:?}: results for an empty input");
             return;
         };
-        if v.lines.contains(&Line::Status(Status::Unresolved)) {
-            assert!(v.rows.is_empty(), "{text:?}: rows kept in the unresolved state");
-            assert_eq!(v.selected, None);
-            return;
-        }
         let mut m = Matcher::new();
         for r in &v.rows {
             assert_eq!(r.section, Section::Results, "{text:?}");
@@ -370,10 +364,6 @@ impl Harness {
         if v.rows.is_empty() {
             assert!(matches!(v.lines[..], [Line::Status(Status::NoMatch { .. })]), "{text:?}: {:?}", v.lines);
         }
-    }
-
-    pub fn unresolved(&self) -> bool {
-        self.s.view().lines.contains(&Line::Status(Status::Unresolved))
     }
 
     /// The catalog id of a row, or its display name when it is not a catalog row.

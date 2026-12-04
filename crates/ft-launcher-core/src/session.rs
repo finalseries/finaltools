@@ -3,7 +3,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
@@ -59,8 +58,6 @@ pub enum Status {
     NoMatch { loading: bool },
     /// Empty input, nothing pinned or recent (REQ-61).
     Guide { loading: bool },
-    /// The result for this input depends on an open question in the specification, so none is shown.
-    Unresolved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +142,6 @@ pub enum LaunchOutcome {
 pub enum Notice {
     HotkeyUnavailable(Hotkey),
     LaunchFailed { name: String },
-    /// How this entry launches depends on an open question in the specification; nothing was launched.
-    LaunchUnresolved { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,7 +323,6 @@ impl Session {
             }
             Event::RowMenu(row) => {
                 if self.visible && row < self.view.rows.len() {
-                    // Built before anything changes: the builder can reach an open question.
                     let items = self.menu_items(row);
                     let key = self.view.rows[row].entry.key.clone();
                     self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query: self.row_query(row) });
@@ -456,7 +450,6 @@ impl Session {
                 return;
             }
         }
-        // Placed before anything changes: placing can reach an open question.
         let placement = place(self.settings.summon_position, at, self.user.remembered_position, &self.monitors);
         // REQ-08: hidden for longer than the retention time clears the text; up to it keeps it.
         let keep = match self.settings.input_retention {
@@ -529,23 +522,14 @@ impl Session {
         self.launch(now, entry, query, action, out);
     }
 
-    /// Builds the launch request before anything changes. A marker reached while building it is contained here:
-    /// nothing is launched or recorded, the window stays, and a notice says why. Any other panic goes on.
+    /// Builds the launch request before anything changes.
     fn launch(&mut self, now: u64, entry: Arc<Entry>, query: Option<Box<str>>, action: Action, out: &mut Vec<Effect>) {
-        let built = catch_unwind(AssertUnwindSafe(|| match action {
+        let built = match action {
             Action::Open => Some((LaunchRequest::Open(entry.launch_target().clone()), true)),
             Action::RunAsAdmin => Some((LaunchRequest::RunAsAdmin(entry.launch_target().clone()), true)),
             Action::OpenLocation => entry.location.as_ref().map(|path| (LaunchRequest::OpenLocation { path: path.clone() }, false)),
-        }));
-        let (request, learns) = match built {
-            Ok(Some(r)) => r,
-            Ok(None) => return,
-            Err(payload) if is_marker(payload.as_ref()) => {
-                out.push(Effect::Notify(Notice::LaunchUnresolved { name: entry.name.display.to_string() }));
-                return;
-            }
-            Err(payload) => resume_unwind(payload),
         };
+        let Some((request, learns)) = built else { return };
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.pending.insert(ticket, Pending { key: entry.key.clone(), query, learns });
@@ -662,19 +646,9 @@ impl Session {
     }
 
     /// Results for the current text, or the pinned and recent areas when it is empty. The first row is
-    /// selected (REQ-67). A marker reached while the view is built ends in the unresolved state, here and
-    /// nowhere else, so the event that asked for the view still completes; the next input builds it again.
-    /// Any other panic goes on.
+    /// selected (REQ-67).
     fn rebuild_view(&mut self) {
-        let built = catch_unwind(AssertUnwindSafe(|| self.build_view()));
-        let mut view = match built {
-            Ok(view) => view,
-            Err(payload) if is_marker(payload.as_ref()) => {
-                self.matcher = Matcher::new();
-                View { lines: vec![Line::Status(Status::Unresolved)], ..View::default() }
-            }
-            Err(payload) => resume_unwind(payload),
-        };
+        let mut view = self.build_view();
         view.selected = if view.rows.is_empty() { None } else { Some(0) };
         self.view = view;
     }
@@ -733,12 +707,6 @@ pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings) -> (Ve
         Vec::new()
     };
     (pinned, recent)
-}
-
-/// A panic from an open question's marker, as opposed to any other panic.
-fn is_marker(payload: &(dyn std::any::Any + Send)) -> bool {
-    let text = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
-    text.is_some_and(|t| t.starts_with("not yet implemented"))
 }
 
 #[derive(Clone, Copy)]

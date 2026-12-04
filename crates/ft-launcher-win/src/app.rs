@@ -1,8 +1,8 @@
 //! The launcher window and its message loop. Window messages become session events; session effects become
 //! calls. The app state lives in a thread-local cell that is borrowed only for short, non-reentrant work: no
 //! borrow is held across a call that can send a message to one of our windows (showing, hiding, focusing,
-//! moving, menus, dialogs). A stop at an open question outside the search is caught here, logged, and costs
-//! that one action, not the process.
+//! moving, menus, dialogs). A panic while handling one action is caught here, logged, and costs that one
+//! action, not the process.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -442,8 +442,8 @@ fn user_item_paths() -> Vec<(EntryKey, String)> {
         .unwrap_or_default()
 }
 
-/// One event through the session, then its effects, in order. A stop at an open question while the session
-/// handles the event is caught and logged; the session was left as it was.
+/// One event through the session, then its effects, in order. A panic while the session handles the event,
+/// or while an effect is applied, is caught and logged.
 fn dispatch(event: Event) {
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
@@ -663,7 +663,6 @@ fn notice_text(n: &Notice) -> String {
             hotkey_text(*hk)
         ),
         Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
-        Notice::LaunchUnresolved { name } => format!("暂不打开「{name}」：它的几个快捷方式参数或起始目录不同，用哪一个取决于规格中尚未确定的问题。"),
     }
 }
 
@@ -899,7 +898,6 @@ pub fn status_text(s: Status) -> String {
     match s {
         Status::NoMatch { loading: l } => format!("没有匹配的条目{}", loading(l)),
         Status::Guide { loading: l } => format!("输入名称、拼音或首字母来搜索{}", loading(l)),
-        Status::Unresolved => "这个输入的结果取决于规格中尚未确定的规则，暂不显示结果".into(),
     }
 }
 
