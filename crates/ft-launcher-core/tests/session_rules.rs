@@ -77,21 +77,65 @@ fn a_launch_outcome_for_a_removed_entry_records_nothing() {
     h.finish(ticket, LaunchOutcome::Started);
     assert!(h.s.user().recents.is_empty());
     assert!(h.s.user().history.totals.is_empty());
-    assert!(h.s.user().removed.is_empty());
 }
 
+/// Removing a user item deletes its aliases and its usage history, and adding the same path again gives a
+/// new entry with none (the code owner's answer of 2026-12-04). Another item's data is untouched.
 #[test]
-fn removal_sets_aliases_and_history_aside_where_nothing_reads_them() {
-    let mut h = with_items(&[A]);
+fn removal_deletes_aliases_and_history_and_adding_back_is_a_new_entry() {
+    let mut h = with_items(&[A, B]);
     let key = EntryKey::for_user_item(A);
-    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "周报".into() }));
-    h.open("周报", "报表甲.txt");
+    let other = EntryKey::for_user_item(B);
+    for k in [&key, &other] {
+        h.ev(Event::Command(Command::AddAlias { key: k.clone(), alias: "周报".into() }));
+        h.ev(Event::Command(Command::Pin(k.clone())));
+    }
+    for _ in 0..2 {
+        h.open("周报", "报表甲.txt");
+        h.open("报表", "报表乙.txt");
+    }
+    let qk = |q: &str| ft_launcher_core::text::Query::parse(q).unwrap().key.to_string();
+    assert_eq!(h.s.user().history.learned(&qk("周报"), &key).0, 2);
+    let others = |u: &UserData| {
+        (u.aliases.get(&other).cloned(), u.history.total(&other), u.history.learned(&qk("报表"), &other), u.pinned.contains(&other))
+    };
+    let before = others(h.s.user());
+
     h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
     let u = h.s.user();
-    assert!(!u.aliases.contains_key(&key) && !u.history.totals.contains_key(&key) && !u.recents.contains(&key));
+    assert!(!u.aliases.contains_key(&key) && !u.history.totals.contains_key(&key));
     assert!(u.history.by_query.values().all(|m| !m.contains_key(&key)));
-    assert_eq!(u.removed[&key].aliases, vec!["周报".to_string()]);
-    assert!(h.search("周报").is_empty());
+    assert!(!u.recents.contains(&key) && !u.pinned.contains(&key));
+    assert_eq!(others(u), before, "another item keeps its data");
+
+    h.ev(Event::Command(Command::AddUserItem { path: A.into(), is_dir: false }));
+    let u = h.s.user().clone();
+    assert!(u.user_items.iter().any(|i| i.path == A), "added again");
+    assert!(!u.aliases.contains_key(&key), "no aliases");
+    assert_eq!(u.history.total(&key), 0, "no usage history");
+    assert_eq!(u.history.learned(&qk("周报"), &key), (0, 0));
+    assert!(!u.recents.contains(&key) && !u.pinned.contains(&key));
+    let labels: Vec<String> = h.search("周报");
+    assert_eq!(labels, vec!["报表乙.txt".to_string()], "the alias reaches only the other item");
+}
+
+/// A stored user data file written while removed items' data was set aside still loads: the field is
+/// dropped, and the next save does not write it.
+#[test]
+fn an_old_file_with_set_aside_data_loads_and_drops_it() {
+    let mut u = UserData::default();
+    u.user_items.push(ft_launcher_core::user::UserItem { path: B.into(), is_dir: false });
+    u.record_open(Some("报表"), &EntryKey::for_user_item(B));
+    let current = encode_user_data(&u);
+    let key = serde_json::to_string(&EntryKey::for_user_item(A)).unwrap();
+    let field = format!(
+        r#""removed": {{ {key}: {{ "aliases": ["周报"], "by_query": {{ "周报": {{ "count": 2, "last": 1 }} }}, "total": 2 }} }},"#
+    );
+    let old = current.replacen("\"user_items\":", &format!("{field}\n    \"user_items\":"), 1);
+    assert!(old.contains("\"removed\"") && old != current, "{old}");
+    let loaded = decode_user_data(&old).expect("loads");
+    assert_eq!(loaded, u);
+    assert!(!encode_user_data(&loaded).contains("removed"));
 }
 
 #[test]
