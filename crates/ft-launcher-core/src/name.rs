@@ -112,9 +112,4 @@ impl IndexedName {
     pub fn has_han(&self) -> bool {
         self.chars.iter().any(Ch::is_han)
     }
-
-    /// Han text together with other text that is not white space.
-    pub fn has_mixed_scripts(&self) -> bool {
-        self.has_han() && self.chars.iter().any(|c| !c.is_han())
-    }
 }

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::catalog::{user_entry, CatalogSnapshot, Entry, EntryKey};
-use crate::matcher::{Match, Matcher, Rules, Tier};
+use crate::matcher::{Match, Matcher, Tier};
 use crate::name::IndexedName;
 use crate::text::Query;
 use crate::user::{History, UserData};
@@ -85,18 +85,9 @@ pub struct Hit {
     pub total: u32,
 }
 
-/// One combination of answers: bit 2 whole matches at the exact level, bit 4 passing over other text.
-/// Gap-list order.
+/// One combination of answers: bit 2 whole matches at the exact level. Gap-list order.
 type Combo = u8;
 const WHOLE_EXACT: Combo = 4;
-const PASS_OVER: Combo = 16;
-const RULE_BITS: Combo = PASS_OVER;
-
-fn rules_of(c: Combo) -> Rules {
-    Rules {
-        pass_over: c & PASS_OVER != 0,
-    }
-}
 
 fn class(m: &Match, c: Combo) -> u8 {
     match m.tier {
@@ -108,45 +99,9 @@ fn class(m: &Match, c: Combo) -> u8 {
     }
 }
 
-/// The matches of one item's names under each combination of the rule answers that can matter for it.
-struct Found {
-    /// Rule bits whose answers change some match of this item.
-    bits: Combo,
-    /// One row per combination of `bits`, the determined answers first.
-    rows: Vec<(Combo, Vec<Option<Match>>)>,
-}
-
-impl Found {
-    fn row(&self, c: Combo) -> &[Option<Match>] {
-        let c = c & self.bits;
-        self.rows.iter().find(|(k, _)| *k == c).map_or(&self.rows[0].1[..], |(_, r)| &r[..])
-    }
-}
-
-fn find(q: &Query, item: &SearchItem, matcher: &mut Matcher) -> Found {
-    let mut may = 0;
-    for n in item.names() {
-        if n.has_mixed_scripts() {
-            may |= PASS_OVER;
-        }
-    }
-    let run = |c: Combo, matcher: &mut Matcher| -> Vec<Option<Match>> {
-        item.names().map(|n| matcher.match_name(q, n, rules_of(c))).collect()
-    };
-    let mut rows = vec![(0, run(0, matcher))];
-    let mut bits = 0;
-    let mut sub = may;
-    while sub != 0 {
-        let got = run(sub, matcher);
-        if got != rows[0].1 {
-            bits |= sub;
-        }
-        rows.push((sub, got));
-        sub = (sub - 1) & may;
-    }
-    // Keep exactly the combinations of the bits that matter.
-    rows.retain(|(k, _)| k & !bits == 0);
-    Found { bits, rows }
+/// The match of each of one item's names: the display name first, then its aliases.
+fn find(q: &Query, item: &SearchItem, matcher: &mut Matcher) -> Vec<Option<Match>> {
+    item.names().map(|n| matcher.match_name(q, n)).collect()
 }
 
 /// The entry's winning name under one combination: lowest level, then fewest word jumps, earliest start,
@@ -164,16 +119,12 @@ fn winner(found: &[Option<Match>], c: Combo) -> Option<(usize, Match, u8)> {
 /// that would depend on an open question panics at that question's marker; the session contains it.
 pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool, matcher: &mut Matcher) -> Vec<Hit> {
     let items: Vec<&SearchItem> = set.items.iter().filter(|i| include_apps || !i.entry.is_system()).collect();
-    let found: Vec<Found> = items.iter().map(|i| find(q, i, matcher)).collect();
-    let mut active = found.iter().fold(0, |a, f| a | f.bits);
-    let whole = found.iter().any(|f| f.rows.iter().flat_map(|(_, r)| r.iter().flatten()).any(|m| m.whole_non_literal));
-    if whole {
-        active |= WHOLE_EXACT;
-    }
+    let found: Vec<Vec<Option<Match>>> = items.iter().map(|i| find(q, i, matcher)).collect();
+    let whole = found.iter().flatten().flatten().any(|m| m.whole_non_literal);
     let ranked = |c: Combo| -> Vec<Hit> {
         let mut hits = Vec::new();
         for (item, f) in items.iter().zip(&found) {
-            if let Some((w, m, class)) = winner(f.row(c & RULE_BITS), c) {
+            if let Some((w, m, class)) = winner(f, c) {
                 hits.push(Hit {
                     entry: item.entry.clone(),
                     alias: (w > 0).then(|| item.aliases[w - 1].text.clone()),
@@ -187,22 +138,9 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
         hits.sort_by(compare);
         hits
     };
-    if active != 0 {
-        let mut outcomes: HashMap<Combo, Vec<Seen>> = HashMap::new();
-        let mut sub = active;
-        loop {
-            let seen = ranked(sub).into_iter().map(|h| (h.entry.key.clone(), h.alias, h.m.highlights)).collect();
-            outcomes.insert(sub, seen);
-            if sub == 0 {
-                break;
-            }
-            sub = (sub - 1) & active;
-        }
-        for bit in [WHOLE_EXACT, PASS_OVER] {
-            if active & bit != 0 && outcomes.iter().any(|(c, o)| c & bit == 0 && outcomes[&(c | bit)] != *o) {
-                stop_for(bit);
-            }
-        }
+    let seen = |hits: Vec<Hit>| -> Vec<Seen> { hits.into_iter().map(|h| (h.entry.key.clone(), h.alias, h.m.highlights)).collect() };
+    if whole && seen(ranked(0)) != seen(ranked(WHOLE_EXACT)) {
+        stop_whole_name_level();
     }
     ranked(0)
 }
@@ -218,19 +156,7 @@ pub fn compare(a: &Hit, b: &Hit) -> Ordering {
     key(a).cmp(&key(b)).then_with(|| (&a.entry.name.folded, &a.entry.key).cmp(&(&b.entry.name.folded, &b.entry.key)))
 }
 
-fn stop_for(bit: Combo) {
-    match bit {
-        WHOLE_EXACT => stop_whole_name_level(),
-        _ => stop_pass_over(),
-    }
-}
-
 /// Open question: the REQ-55 level of a whole-name match that needs space removal or readings.
 fn stop_whole_name_level() {
     todo!("GAP-06")
-}
-
-/// Open question: whether a match through initials or readings passes over other text.
-fn stop_pass_over() {
-    todo!("GAP-14")
 }

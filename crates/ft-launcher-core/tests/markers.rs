@@ -24,7 +24,6 @@ fn rows_of(rows: &[(&str, &str)]) -> Vec<CatRow> {
 
 /// The first is the whole query only without its spaces and is longer than the second.
 const WHOLE_WITHOUT_SPACES: &[(&str, &str)] = &[("Goo gle Chrome", "C:\\A\\a.exe"), ("googlechromes", "C:\\B\\b.exe")];
-const OTHER_TEXT_BETWEEN: &[(&str, &str)] = &[("微信·网页版", "C:\\A\\a.exe")];
 
 /// The search function itself, outside the session that contains its stops.
 fn search_in(rows: &[(&str, &str)], q: &str) -> usize {
@@ -157,18 +156,6 @@ fn stops_when_a_removed_user_item_with_an_alias_is_added_back() {
     h.ev(Event::Command(Command::AddUserItem { path: path.into(), is_dir: false }));
 }
 
-#[test]
-#[should_panic(expected = "GAP-14")]
-fn stops_when_passing_over_other_text_would_match() {
-    search_in(OTHER_TEXT_BETWEEN, "wxw");
-}
-
-#[test]
-#[should_panic(expected = "GAP-14")]
-fn stops_when_passing_over_han_text_between_words_would_match() {
-    search_in(&[("QQ音乐 Player", "C:\\A\\a.exe")], "qp");
-}
-
 /// That input shows the unresolved state with no rows; the next input searches normally.
 fn unresolved_in_session(rows: &[(&str, &str)], q: &str, next: &str) {
     let mut h = Harness::with_rows(rows_of(rows));
@@ -187,7 +174,6 @@ fn unresolved_in_session(rows: &[(&str, &str)], q: &str, next: &str) {
 #[test]
 fn search_stops_end_in_the_unresolved_state() {
     unresolved_in_session(WHOLE_WITHOUT_SPACES, "googlechrome", "googlechromes");
-    unresolved_in_session(OTHER_TEXT_BETWEEN, "wxw", "wx");
 }
 
 /// A stop reached while the empty view is built is contained there: the summon still shows the window.
@@ -219,7 +205,6 @@ fn stops_outside_the_view_change_nothing() {
 #[test]
 fn the_same_states_without_the_trigger_do_not_stop() {
     assert_eq!(search_in(&[("Goo gle Chrome", "C:\\A\\a.exe")], "googlechrome"), 1);
-    assert_eq!(search_in(OTHER_TEXT_BETWEEN, "wx"), 1);
     let mut h = Harness::cat_a();
     let key = h.key_of("A08");
     h.ev(Event::Command(Command::Pin(key)));

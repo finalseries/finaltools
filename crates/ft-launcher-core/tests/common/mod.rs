@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, RawItem, RawTarget, ScanOutcome, SourceId, SOURCES};
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
-use ft_launcher_core::matcher::{Matcher, DETERMINED};
+use ft_launcher_core::matcher::Matcher;
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::session::{Effect, Event, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Row, Section, Session, Status};
 use ft_launcher_core::text::Query;
@@ -364,7 +364,7 @@ impl Harness {
                 Some(a) => IndexedName::new(a),
                 None => r.entry.name.clone(),
             };
-            assert!(m.match_name(&q, &name, DETERMINED).is_some(), "{text:?}: row {} is not a match", r.entry.name.display);
+            assert!(m.match_name(&q, &name).is_some(), "{text:?}: row {} is not a match", r.entry.name.display);
         }
         assert_eq!(v.selected, if v.rows.is_empty() { None } else { Some(0) }, "{text:?}");
         if v.rows.is_empty() {

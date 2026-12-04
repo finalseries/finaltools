@@ -21,16 +21,6 @@ use crate::name::{Ch, Class, IndexedName};
 use crate::reading::HanReadings;
 use crate::text::Query;
 
-/// Answers to open questions. The determined rules have every field `false`; the search tries the other
-/// answer of each question that could matter for a name and stops when the visible result would change.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Rules {
-    /// A match through initials or readings passes over text between the words or Han characters it uses.
-    pub pass_over: bool,
-}
-
-pub const DETERMINED: Rules = Rules { pass_over: false };
-
 /// REQ-55 levels, best first. `InitialsFromStart` sits between the spec's prefix and inner levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
@@ -125,24 +115,24 @@ impl Matcher {
         Matcher::default()
     }
 
-    /// The best match of `q` on `name` under `rules`: the lowest tier, then the fewest uncommon readings.
-    pub fn match_name(&mut self, q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
+    /// The best match of `q` on `name`: the lowest tier, then the fewest uncommon readings.
+    pub fn match_name(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
         if q.chars.is_empty() || name.chars.is_empty() {
             return None;
         }
         let candidates = [
             literal(q, name),
-            word_initials(q, name, rules),
-            self.readings(q, name, rules),
-            reading_initials(q, name, rules),
+            word_initials(q, name),
+            self.readings(q, name),
+            reading_initials(q, name),
             self.mixed(q, name),
         ];
         candidates.into_iter().flatten().min_by_key(|m| (m.tier, m.alt, m.jumps, m.start))
     }
 
     /// REQ-44: a prefix of the full readings of the Han characters from the start of N.
-    fn readings(&mut self, q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
-        let seq = han_sequence(name, rules);
+    fn readings(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
+        let seq = han_sequence(name);
         let qc = &q.chars;
         let m = qc.len();
         let covers_name = seq.len() == name.chars.len();
@@ -308,8 +298,10 @@ fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
 }
 
 /// The initials of N's English words, when N starts with one (REQ-43). A symbol is never an initial. A run
-/// of digits is a word whose initial is its first digit (the code owner's answer of 2026-12-04).
-pub fn word_initials_of(name: &IndexedName, rules: Rules) -> Vec<(char, u32)> {
+/// of digits is a word whose initial is its first digit. Symbols and white space between the words are
+/// passed over; a Han character ends the sequence, because a match never passes over a letter, a digit or a
+/// Han character (both the code owner's answers of 2026-12-04).
+pub fn word_initials_of(name: &IndexedName) -> Vec<(char, u32)> {
     let starts = |c: &Ch| c.word_start;
     let has_initial = |c: &Ch| matches!(c.class, Class::Letter | Class::Digit);
     let mut out = Vec::new();
@@ -318,9 +310,6 @@ pub fn word_initials_of(name: &IndexedName, rules: Rules) -> Vec<(char, u32)> {
     }
     for c in name.chars.iter() {
         if c.is_han() {
-            if rules.pass_over {
-                continue;
-            }
             break;
         }
         if starts(c) && has_initial(c) {
@@ -330,8 +319,8 @@ pub fn word_initials_of(name: &IndexedName, rules: Rules) -> Vec<(char, u32)> {
     out
 }
 
-fn word_initials(q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
-    let seq = word_initials_of(name, rules);
+fn word_initials(q: &Query, name: &IndexedName) -> Option<Match> {
+    let seq = word_initials_of(name);
     let m = q.chars.len();
     if m > seq.len() || q.chars.iter().zip(&seq).any(|(a, (b, _))| a != b) {
         return None;
@@ -347,17 +336,19 @@ fn word_initials(q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
     })
 }
 
-/// The Han characters a reading match uses, when N starts with one (REQ-44, REQ-45).
-fn han_sequence(name: &IndexedName, rules: Rules) -> Vec<&Ch> {
+/// The Han characters a reading match uses, when N starts with one (REQ-44, REQ-45). Symbols and white space
+/// between them are passed over; a letter or a digit ends the sequence (the code owner's answer of
+/// 2026-12-04).
+fn han_sequence(name: &IndexedName) -> Vec<&Ch> {
     let mut out = Vec::new();
     if !name.chars.first().is_some_and(Ch::is_han) {
         return out;
     }
     for c in name.chars.iter() {
-        if c.is_han() {
-            out.push(c);
-        } else if !rules.pass_over {
-            break;
+        match c.class {
+            Class::Han(_) => out.push(c),
+            Class::Symbol => {}
+            Class::Letter | Class::Digit => break,
         }
     }
     out
@@ -384,8 +375,8 @@ fn initials_cost(q: &[char], run: &[&Ch]) -> Option<u16> {
 }
 
 /// REQ-45: a prefix of the reading initials of the Han characters from the start of N.
-fn reading_initials(q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
-    let seq = han_sequence(name, rules);
+fn reading_initials(q: &Query, name: &IndexedName) -> Option<Match> {
+    let seq = han_sequence(name);
     let m = q.chars.len();
     let st = initials_cost(&q.chars, &seq[..m.min(seq.len())]).filter(|_| m <= seq.len())?;
     Some(Match {

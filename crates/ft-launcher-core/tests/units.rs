@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::filter::{keep_shortcut, keep_url};
-use ft_launcher_core::matcher::{ranges, Matcher, DETERMINED};
+use ft_launcher_core::matcher::{ranges, Matcher};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::pathkey::{extension, file_name, parent, PathKey};
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError};
@@ -76,7 +76,7 @@ fn no_length_limit() {
     let long: String = "网易云音乐".repeat(50);
     let name = IndexedName::new(&long);
     let q: String = "wangyiyunyinyue".repeat(50);
-    let m = Matcher::new().match_name(&Query::parse(&q).unwrap(), &name, DETERMINED).expect("matches");
+    let m = Matcher::new().match_name(&Query::parse(&q).unwrap(), &name).expect("matches");
     assert_eq!(m.highlights.len(), 250);
 }
 

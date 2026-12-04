@@ -1,13 +1,13 @@
 //! The forms through which a query matches a name, one per requirement, and the combinations no
 //! requirement states, which do not match. design.md holds the same table.
 
-use ft_launcher_core::matcher::{Form, Matcher, Tier, DETERMINED};
+use ft_launcher_core::matcher::{Form, Matcher, Tier};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::text::Query;
 
 fn found(name: &str, q: &str) -> Option<(Form, Tier, bool)> {
     Matcher::new()
-        .match_name(&Query::parse(q).unwrap(), &IndexedName::new(name), DETERMINED)
+        .match_name(&Query::parse(q).unwrap(), &IndexedName::new(name))
         .map(|m| (m.form, m.tier, m.whole_non_literal))
 }
 
@@ -82,7 +82,7 @@ fn combinations_no_requirement_states_do_not_match() {
 #[test]
 fn highlights_are_the_characters_used() {
     let hl = |name: &str, q: &str| {
-        Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name), DETERMINED).unwrap().highlights
+        Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name)).unwrap().highlights
     };
     assert_eq!(hl("Google Chrome", "e c"), vec![5, 7]);
     assert_eq!(hl("Foo (Beta) Bar", "fbb"), vec![0, 5, 11]);

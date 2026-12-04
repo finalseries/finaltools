@@ -4,12 +4,12 @@
 mod common;
 
 use common::*;
-use ft_launcher_core::matcher::{Matcher, Tier, DETERMINED};
+use ft_launcher_core::matcher::{Matcher, Tier};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::text::Query;
 
 fn matches(name: &str, q: &str) -> Option<Tier> {
-    Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name), DETERMINED).map(|m| m.tier)
+    Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name)).map(|m| m.tier)
 }
 
 const NOT_FROM_THE_START: &[(&str, &str, &str)] = &[

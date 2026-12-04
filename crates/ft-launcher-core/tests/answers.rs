@@ -1,13 +1,13 @@
 //! Rules the code owner gave on 2026-12-04 for terms the spec uses without defining. Each test pins one rule
 //! through the matcher, and through the search where the order is part of the rule.
 
-use ft_launcher_core::matcher::{Form, Matcher, DETERMINED};
+use ft_launcher_core::matcher::{Form, Matcher};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::text::Query;
 
 /// The form and the uncommon-reading count of the best match of `q` on `name`.
 fn form(q: &str, name: &str) -> Option<(Form, u16)> {
-    Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name), DETERMINED).map(|m| (m.form, m.alt))
+    Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name)).map(|m| (m.form, m.alt))
 }
 
 /// A `ü` in a reading may be typed as `v`, as `u` or as `ü`, in full readings and in their prefixes.
@@ -72,6 +72,35 @@ fn a_digit_run_is_a_word() {
     assert_eq!(form("wx2", "微信 2"), Some((Form::Mixed, 0)));
     assert_eq!(form("qq2026yy", "QQ2026音乐"), Some((Form::Mixed, 0)));
     assert_eq!(form("wx", "微信2"), Some((Form::ReadingInitials, 0)), "reading initials stop at the digits");
+}
+
+/// A match through initials or readings passes over symbols and white space between the units it uses, and
+/// never over a letter, a digit or a Han character. It still starts at the beginning of the name, and a
+/// symbol typed in the query is literal.
+#[test]
+fn initials_and_readings_pass_over_symbols_only() {
+    assert_eq!(form("wxw", "微信·网页版"), Some((Form::ReadingInitials, 0)));
+    assert_eq!(form("wxwyb", "微信·网页版"), Some((Form::ReadingInitials, 0)));
+    assert_eq!(form("weixinwang", "微信·网页版"), Some((Form::Readings, 0)));
+    assert_eq!(form("wxw", "微信-网页版"), Some((Form::ReadingInitials, 0)));
+    assert_eq!(form("wxw", "微信_网页版"), Some((Form::ReadingInitials, 0)));
+    assert_eq!(form("wxw", "微信 · 网页版"), Some((Form::ReadingInitials, 0)));
+    let m = Matcher::new().match_name(&Query::parse("wxw").unwrap(), &IndexedName::new("微信·网页版")).unwrap();
+    assert_eq!(m.highlights, vec![0, 1, 3], "the symbol passed over is not marked");
+    // Never over a letter, a digit or a Han character.
+    assert_eq!(form("wxb", "微信PC版"), None);
+    assert_eq!(form("wxh", "微信2号"), None);
+    assert_eq!(form("qp", "QQ音乐 Player"), None);
+    assert_eq!(form("vsc", "Visual Studio 代码 Code"), None);
+    // Words separated by symbols, as before.
+    assert_eq!(form("fb", "Foo-Bar"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("fbb", "Foo (Beta) Bar"), Some((Form::WordInitials, 0)));
+    // The start rule is unchanged: a name that begins with a symbol is not reached by skipping it.
+    assert_eq!(form("wx", "·微信"), None);
+    assert_eq!(form("fb", "+foo Bar"), None);
+    // A symbol in the query is literal.
+    assert_eq!(form("微信·网", "微信·网页版"), Some((Form::Literal, 0)));
+    assert_eq!(form("wx·w", "微信·网页版"), None);
 }
 
 /// Readings the standard spelling writes with `u` (ju, qu, xu, yu) match `u` as before and nothing else.
