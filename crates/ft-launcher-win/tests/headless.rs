@@ -316,3 +316,133 @@ fn a_failed_scan_keeps_the_last_good_items() {
     assert_eq!(b.health(SourceId::StartMenuUser), SourceHealth::Stale);
     assert_eq!(names(&b.build()), vec!["Keep".to_string()]);
 }
+
+/// The four source folders of N-02 under a temporary root, with a target that exists.
+struct FourSources {
+    t: Temp,
+    user_menu: PathBuf,
+    common_menu: PathBuf,
+    user_desk: PathBuf,
+    public_desk: PathBuf,
+    target: String,
+}
+
+impl FourSources {
+    fn new(name: &str) -> FourSources {
+        let t = Temp::new(name);
+        let exe = t.dir("Apps/Foo").join("foo.exe");
+        std::fs::write(&exe, b"").unwrap();
+        FourSources {
+            user_menu: t.dir("menu-user"),
+            common_menu: t.dir("menu-common"),
+            user_desk: t.dir("desktop-user"),
+            public_desk: t.dir("desktop-public"),
+            target: exe.display().to_string(),
+            t,
+        }
+    }
+
+    fn dirs(&self) -> SourceDirs {
+        SourceDirs {
+            start_menu_user: Folder::Path(self.user_menu.clone()),
+            start_menu_common: Folder::Path(self.common_menu.clone()),
+            desktop_user: Folder::Path(self.user_desk.clone()),
+            desktop_common: Folder::Path(self.public_desk.clone()),
+            packaged: false,
+        }
+    }
+
+    /// A fresh scan of every source: the entries as a newly started program has them.
+    fn scanned(&self) -> CatalogSnapshot {
+        let mut b = CatalogBuilder::new();
+        for s in SOURCES.into_iter().filter(|s| *s != SourceId::PackagedApps) {
+            b.apply(s, scan(s, &self.dirs()));
+        }
+        b.build()
+    }
+}
+
+/// N-02 on real shortcut files in the four sources: the two Foo shortcuts are one entry, and it launches the
+/// shortcut of the first source, whose own arguments and start directory the shell then applies (REQ-79,
+/// REQ-73). In one source, the one whose path sorts first, the same on every scan and after a restart.
+#[test]
+fn n02_merged_shortcuts_on_real_files() {
+    let _com = Apartment::enter();
+    type Pick = fn(&FourSources) -> PathBuf;
+    let cases: [(&str, Pick, Pick, bool); 4] = [
+        ("N-02a", |f| f.user_menu.join("Foo.lnk"), |f| f.public_desk.join("Foo.lnk"), true),
+        ("N-02b", |f| f.common_menu.join("Foo.lnk"), |f| f.user_desk.join("Foo.lnk"), false),
+        ("N-02c", |f| f.user_desk.join("Foo.lnk"), |f| f.public_desk.join("Foo.lnk"), false),
+        ("N-02d", |f| f.user_menu.join("甲").join("Foo.lnk"), |f| f.user_menu.join("乙").join("Foo.lnk"), false),
+    ];
+    for (case, jia, yi, with_dirs) in cases {
+        let f = FourSources::new(&case.to_lowercase());
+        let (jia, yi) = (jia(&f), yi(&f));
+        let (dir_a, dir_b) = (f.t.dir("A"), f.t.dir("B"));
+        let dir = |d: &Path| if with_dirs { d.display().to_string() } else { String::new() };
+        for p in [&jia, &yi] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        make_lnk(&jia, &f.target, "--a", &dir(&dir_a));
+        make_lnk(&yi, &f.target, "--b", &dir(&dir_b));
+        // N-02d: the implementation notes' order, the paths compared as the catalog compares them for
+        // identity, ascending: 乙 (U+4E59) before 甲 (U+7532).
+        let (chosen, args, start) = if case == "N-02d" { (&yi, "--b", &dir_b) } else { (&jia, "--a", &dir_a) };
+        for run in 0..3 {
+            let snap = f.scanned();
+            let foo: Vec<_> = snap.entries.iter().filter(|e| &*e.name.display == "Foo").collect();
+            assert_eq!(foo.len(), 1, "{case} run {run}: {:?}", names(&snap));
+            let LaunchTarget::ShellFile { file, working_dir: None } = &foo[0].launch else { panic!("{case}: {:?}", foo[0].launch) };
+            assert_eq!(Path::new(file), chosen.as_path(), "{case} run {run}");
+            let link = sources::read_link(file).unwrap();
+            assert_eq!(link.arguments, args, "{case}");
+            if with_dirs {
+                assert_eq!(Path::new(&link.working_dir), start.as_path(), "{case}");
+            }
+        }
+    }
+}
+
+/// N-03 on real files: the Windows crate reads the shortcut's target, and that target's extension, compared
+/// without case, makes the entry executable (REQ-88). A folder and a protocol entry are not.
+#[test]
+fn n03_executable_entries_from_real_shortcuts() {
+    let _com = Apartment::enter();
+    let t = Temp::new("n03");
+    let menu = t.dir("menu-user");
+    let desk = t.dir("desktop-user");
+    let tools = t.dir("Tools");
+    let file = |n: &str| {
+        let p = tools.join(n);
+        std::fs::write(&p, b"").unwrap();
+        p.display().to_string()
+    };
+    make_lnk(&menu.join("run.lnk"), &file("run.bat"), "", "");
+    // N-03b names `OLD.COM`, but this machine's shell link object refuses to save any shortcut to a `.com`
+    // target (E_FAIL, whether the file exists or not); the core decides `OLD.COM` (vector n_03b), and here an
+    // upper-case `.CMD` target checks that the extension read from a real shortcut is compared without case.
+    make_lnk(&menu.join("OLD.lnk"), &file("OLD.CMD"), "", "");
+    make_lnk(&menu.join("job.lnk"), &file("job.cmd"), "", "");
+    make_lnk(&menu.join("Tools folder.lnk"), &tools.display().to_string(), "", "");
+    make_url(&desk.join("某游戏.url"), "ms-calculator:");
+    let dirs = SourceDirs {
+        start_menu_user: Folder::Path(menu),
+        start_menu_common: Folder::Off,
+        desktop_user: Folder::Path(desk),
+        desktop_common: Folder::Off,
+        packaged: false,
+    };
+    let mut b = CatalogBuilder::new();
+    for s in SOURCES.into_iter().filter(|s| *s != SourceId::PackagedApps) {
+        b.apply(s, scan(s, &dirs));
+    }
+    let snap = b.build();
+    let class = |n: &str| snap.entries.iter().find(|e| &*e.name.display == n).unwrap_or_else(|| panic!("{n} in {:?}", names(&snap))).target_class;
+    use ft_launcher_core::catalog::TargetClass::{Exe, Other};
+    assert_eq!(class("run"), Exe, "N-03a");
+    assert_eq!(class("OLD"), Exe, "N-03b");
+    assert_eq!(class("job"), Exe);
+    assert_eq!(class("Tools folder"), Other);
+    let game = snap.entries.iter().find(|e| &*e.name.display == "某游戏").expect("N-03f: the protocol entry");
+    assert_eq!((game.target_class, game.location.as_deref()), (Other, None), "N-03f");
+}
