@@ -80,6 +80,27 @@ fn stops_when_the_launch_of_shortcuts_differing_only_in_white_space_is_built() {
     duplicates("--safe", "--safe ").launch_target();
 }
 
+/// The code owner's answer of 2026-12-04 orders sources, not shortcuts within one source: two disagreeing
+/// shortcuts in the first source still stop, even when a later source has a shortcut of its own.
+#[test]
+#[should_panic(expected = "GAP-07")]
+fn stops_when_shortcuts_of_the_first_source_disagree_beside_a_later_source() {
+    let mut items = duplicate_items("", "--safe");
+    items.push(RawItem {
+        source: SourceId::DesktopUser,
+        file: Some(r"C:\Desk\Foo.lnk".into()),
+        display_name: "Foo".into(),
+        target: RawTarget::File { path: r"C:\Apps\Foo\foo.exe".into(), arguments: String::new(), working_dir: String::new() },
+    });
+    let mut b = CatalogBuilder::new();
+    for s in ft_launcher_core::catalog::SOURCES {
+        b.apply(s, ScanOutcome::Ok(items.iter().filter(|i| i.source == s).cloned().collect()));
+    }
+    let c = b.build();
+    assert_eq!(c.entries.len(), 1, "one entry");
+    c.entries[0].launch_target();
+}
+
 fn duplicate_items(a: &str, b: &str) -> Vec<RawItem> {
     let item = |file: &str, args: &str| RawItem {
         source: SourceId::StartMenuUser,

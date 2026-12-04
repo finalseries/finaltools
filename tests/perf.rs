@@ -608,14 +608,30 @@ fn main() {
 /// Each real source scanned once by the launcher's scanner, then the launcher's indexer on all of them until
 /// every source is scanned. Returns how long the indexer took. Nothing is written to any source.
 fn real_sources(out: &mut Out) -> Duration {
-    use ft_launcher_core::catalog::{ScanOutcome, SourceHealth, SOURCES};
+    use ft_launcher_core::catalog::{RawTarget, ScanOutcome, SourceHealth, SOURCES};
+    use ft_launcher_core::filter::keep_shortcut;
+    use ft_launcher_core::pathkey::PathKey;
     use ft_launcher_win::indexer::{FromIndexer, Scanner, SystemScanner};
     use ft_launcher_win::sources::SourceDirs;
     let _com = Apartment::enter();
     let scanner = SystemScanner(SourceDirs::system());
+    // (display name, target) to (source, arguments, start directory) per shortcut.
+    type Shortcuts = BTreeMap<(String, String), Vec<(SourceId, String, String)>>;
+    let mut shortcuts = Shortcuts::new();
     for s in SOURCES {
         let t = Instant::now();
         let done = scanner.scan(s, false);
+        if let ScanOutcome::Ok(items) | ScanOutcome::Partial { items, .. } = &done.outcome {
+            for it in items {
+                if let RawTarget::File { path, arguments, working_dir } = &it.target {
+                    if keep_shortcut(path, arguments) {
+                        let key = (it.display_name.clone(), PathKey::from_windows_path(path).as_str().to_string());
+                        let dir = PathKey::from_windows_path(working_dir).as_str().to_string();
+                        shortcuts.entry(key).or_default().push((s, arguments.clone(), dir));
+                    }
+                }
+            }
+        }
         let what = match &done.outcome {
             ScanOutcome::Ok(items) => format!("ok, {} items", items.len()),
             ScanOutcome::Partial { items, unreadable } => format!("partial, {} items, {} unreadable", items.len(), unreadable.len()),
@@ -623,6 +639,22 @@ fn real_sources(out: &mut Out) -> Duration {
         };
         out.line(&format!("real source {s:?}: {what} ({:.1} ms)", ms(t.elapsed())));
     }
+    // Shortcuts with one display name and target whose arguments or start directories differ anywhere, and those
+    // that differ within the first source they appear in (the only ones the source order does not decide).
+    let differ = |v: &[&(SourceId, String, String)]| v.iter().any(|x| (&x.1, &x.2) != (&v[0].1, &v[0].2));
+    let mut anywhere = 0;
+    let mut first_source = 0;
+    for list in shortcuts.values() {
+        let all: Vec<_> = list.iter().collect();
+        let first = list.iter().map(|x| x.0).min().expect("a non-empty group");
+        let in_first: Vec<_> = list.iter().filter(|x| x.0 == first).collect();
+        anywhere += usize::from(differ(&all));
+        first_source += usize::from(differ(&in_first));
+    }
+    out.line(&format!(
+        "real sources, scanned once: {anywhere} names with one target whose shortcuts disagree on arguments or start directory; {} decided by the source order, {first_source} within one source",
+        anywhere - first_source
+    ));
     let t0 = Instant::now();
     let (ix, rx) = ft_launcher_win::indexer::spawn(SourceDirs::system(), 0, 0);
     let catalog = loop {
@@ -641,7 +673,7 @@ fn real_sources(out: &mut Out) -> Duration {
         out.line(&format!("  catalog entries from {s:?}: {n} ({health:?})"));
     }
     let disagree = catalog.entries.iter().filter(|e| e.launch_settings_disagree).count();
-    out.line(&format!("  entries whose shortcuts disagree on arguments or start directory: {disagree} (built, shown and searchable; only their launch stops)"));
+    out.line(&format!("  entries whose launch still stops (shortcuts of the first source disagree on arguments or start directory): {disagree}"));
     let start_menu = catalog.entries.iter().filter(|e| matches!(e.source, Some(SourceId::StartMenuUser | SourceId::StartMenuCommon))).count();
     assert!(start_menu > 0, "the Start menu entries are in the catalog");
     took
@@ -672,7 +704,7 @@ fn perf05(out: &mut Out, root: &Temp, target: &Path, samples: usize, real: bool)
     };
     if real {
         let disagree = first.entries.iter().filter(|e| e.launch_settings_disagree).count();
-        out.line(&format!("PERF-05 on the real sources: {} entries at the start, {disagree} of them with disagreeing shortcuts", first.entries.len()));
+        out.line(&format!("PERF-05 on the real sources: {} entries at the start, {disagree} of them still stopping at launch", first.entries.len()));
     }
     let mut times = Vec::new();
     for i in 0..samples {

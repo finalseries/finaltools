@@ -290,3 +290,78 @@ fn com_bat_and_cmd_are_handled_as_executables() {
     let req = fx.iter().find_map(|e| if let Effect::Launch { request, .. } = e { Some(request.clone()) } else { None }).unwrap();
     assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: A.into(), working_dir: None }));
 }
+
+/// One shortcut named Foo to the same program, in `source`, with its own arguments and start directory.
+fn foo_shortcut(source: SourceId, file: &str, arguments: &str, working_dir: &str) -> RawItem {
+    RawItem {
+        source,
+        file: Some(file.into()),
+        display_name: "Foo".into(),
+        target: RawTarget::File {
+            path: r"C:\Apps\Foo\foo.exe".into(),
+            arguments: arguments.into(),
+            working_dir: working_dir.into(),
+        },
+    }
+}
+
+fn foo_harness(items: Vec<RawItem>) -> Harness {
+    let rows = vec![CatRow { id: "X00".into(), name: "Foo".into(), target: r"C:\Apps\Foo\foo.exe".into() }];
+    Harness::new(rows, snapshot(items), Settings::default(), UserData::default(), one_monitor())
+}
+
+fn launched(fx: &[Effect]) -> LaunchRequest {
+    fx.iter()
+        .find_map(|e| if let Effect::Launch { request, .. } = e { Some(request.clone()) } else { None })
+        .unwrap_or_else(|| panic!("a launch: {fx:?}"))
+}
+
+/// Shortcuts with one display name and target that disagree on arguments or start directory are one entry
+/// (REQ-24), launched through the shortcut of the first source in the order the code owner gave on 2026-12-04:
+/// user Start menu, common Start menu, user desktop, public desktop. Every pair of sources, with the
+/// shortcuts differing in arguments and then in start directory, by Enter and by run as administrator.
+#[test]
+fn disagreeing_shortcuts_launch_the_one_of_the_first_source() {
+    let order = [SourceId::StartMenuUser, SourceId::StartMenuCommon, SourceId::DesktopUser, SourceId::DesktopCommon];
+    let file = |s: SourceId| format!(r"C:\{s:?}\Foo.lnk");
+    for (i, &first) in order.iter().enumerate() {
+        for &later in &order[i + 1..] {
+            for (args, dirs) in [(("--a", "--b"), (r"C:\W", r"C:\W")), (("--a", "--a"), (r"C:\W1", r"C:\W2"))] {
+                // The later source's shortcut is listed first, so only the source order can decide.
+                let items = vec![
+                    foo_shortcut(later, &file(later), args.1, dirs.1),
+                    foo_shortcut(first, &file(first), args.0, dirs.0),
+                ];
+                let case = format!("{first:?} before {later:?}, arguments {args:?}, start directories {dirs:?}");
+                let chosen = LaunchTarget::ShellFile { file: file(first), working_dir: None };
+
+                let mut h = foo_harness(items.clone());
+                assert_eq!(h.catalog.entries.len(), 1, "{case}: one entry");
+                assert_eq!(h.entry("X00").launch_target(), &chosen, "{case}");
+                h.type_text("foo");
+                assert_eq!(launched(&h.enter_on("X00")), LaunchRequest::Open(chosen.clone()), "{case}");
+
+                let mut h = foo_harness(items);
+                h.type_text("foo");
+                assert!(h.menu("X00").contains(&MenuItem::RunAsAdmin), "{case}");
+                assert_eq!(launched(&h.choose("X00", MenuItem::RunAsAdmin)), LaunchRequest::RunAsAdmin(chosen), "{case}");
+            }
+        }
+    }
+}
+
+/// Shortcuts of later sources that disagree among themselves do not matter when the first source has one
+/// shortcut: that one is launched.
+#[test]
+fn disagreement_after_the_first_source_does_not_stop_the_launch() {
+    let items = vec![
+        foo_shortcut(SourceId::StartMenuCommon, r"C:\Common\Foo.lnk", "", ""),
+        foo_shortcut(SourceId::DesktopUser, r"C:\Desk\Foo.lnk", "--a", ""),
+        foo_shortcut(SourceId::DesktopUser, r"C:\Desk\Sub\Foo.lnk", "--b", ""),
+        foo_shortcut(SourceId::DesktopCommon, r"C:\Public\Foo.lnk", "--c", r"C:\W"),
+    ];
+    let mut h = foo_harness(items);
+    h.type_text("foo");
+    let chosen = LaunchTarget::ShellFile { file: r"C:\Common\Foo.lnk".into(), working_dir: None };
+    assert_eq!(launched(&h.enter_on("X00")), LaunchRequest::Open(chosen));
+}

@@ -83,7 +83,8 @@ pub struct Entry {
     pub target_class: TargetClass,
     /// A user item whose path is gone (REQ-32).
     pub broken: bool,
-    /// The shortcuts this one entry stands for (REQ-24) disagree on their arguments or start directory.
+    /// Two or more shortcuts of the source this entry launches from disagree on their arguments or start
+    /// directory. Shortcuts of later sources never count: the first source's shortcut is the one launched.
     pub launch_settings_disagree: bool,
 }
 
@@ -99,9 +100,12 @@ impl Entry {
     }
 }
 
-/// Open question: two shortcuts share display name and target, so they are one entry (REQ-24), but not their
-/// arguments or start directory. Which ones a launch of that entry uses is not determined, so building its
-/// launch request stops here. Arguments are compared as written; start directories as paths.
+/// Shortcuts that share display name and target are one entry (REQ-24). When they disagree on arguments or
+/// start directory, the code owner's answer of 2026-12-04 decides by source: the shortcut of the first source
+/// in the order user Start menu, common Start menu, user desktop, public desktop is launched, by "open" and by
+/// "run as administrator" alike (`CatalogBuilder::build` picks it). That answer does not say which one wins
+/// when the disagreeing shortcuts come from that same first source, so building the launch request stops here
+/// in that case only. Arguments are compared as written; start directories as paths.
 fn stop_if_launch_settings_disagree(e: &Entry) {
     if e.launch_settings_disagree {
         todo!("GAP-07");
@@ -231,8 +235,11 @@ impl CatalogBuilder {
         let mut entries: Vec<Entry> = Vec::new();
         for ((display, identity), mut group) in groups {
             group.sort_by(|a, b| (a.source, &a.file).cmp(&(b.source, &b.file)));
+            // `group[0]` is a shortcut of the first source in `SourceId` order, which is the order the code
+            // owner gave on 2026-12-04 for shortcuts that disagree; the entry launches that shortcut file.
             let mut entry = entry_from(group[0], &display, &identity);
-            entry.launch_settings_disagree = group.len() > 1 && launch_settings_differ(&group);
+            let first_source: Vec<&RawItem> = group.iter().copied().filter(|it| it.source == group[0].source).collect();
+            entry.launch_settings_disagree = launch_settings_differ(&first_source);
             entries.push(entry);
         }
         // Same name, other target: show where each one points (REQ-24, SRC-11).
@@ -263,8 +270,9 @@ fn launch_settings_differ(group: &[&RawItem]) -> bool {
         }
         _ => (String::new(), PathKey::from_windows_path("")),
     };
-    let first = settings(group[0]);
-    group[1..].iter().any(|it| settings(it) != first)
+    let Some((head, rest)) = group.split_first() else { return false };
+    let first = settings(head);
+    rest.iter().any(|it| settings(it) != first)
 }
 
 /// The target identity of a kept item, or `None` when the filter drops it.
