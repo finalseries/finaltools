@@ -91,13 +91,16 @@ Question: Under REQ-43 to REQ-45, may a match through word initials or readings 
 Spec: REQ-83
 
 ## GAP-15
-Status: open
+Status: resolved
 Question: Under REQ-46 and REQ-83, may a punctuation mark or symbol of N between two units of the mixed form also be given in Q as written, or is it only passed over?
+Spec: REQ-89
 
 ## GAP-16
-Status: open
+Status: resolved
 Question: Under REQ-46, must the characters of N after its last English word, digit run or Han character be given in Q for the mixed form to match, or may they be left out of Q?
+Spec: REQ-90
 
 ## GAP-17
-Status: open
+Status: resolved
 Question: Under REQ-41 and REQ-81, does a character that case-insensitive comparison relates to a letter a to z without being one, such as the Kelvin sign or the long s, count as an English letter?
+Spec: REQ-91
