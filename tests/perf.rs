@@ -594,8 +594,20 @@ fn main() {
         std::thread::sleep(Duration::from_millis(500));
     }
     let (c0, w0) = (m.cpu(), Instant::now());
+    let wall0 = std::time::SystemTime::now();
     out.line("PERF-06 window started");
-    std::thread::sleep(idle);
+    // Where the processor time goes: the launcher's times are read once a second (from outside, so the reading
+    // costs the launcher nothing), and each second in which they advanced is kept.
+    let mut busy_seconds = Vec::new();
+    let mut last = c0;
+    while w0.elapsed() < idle {
+        std::thread::sleep(Duration::from_secs(1).min(idle.saturating_sub(w0.elapsed())));
+        let c = m.cpu();
+        if c > last {
+            busy_seconds.push((w0.elapsed(), c - last));
+            last = c;
+        }
+    }
     let (c1, w1) = (m.cpu(), w0.elapsed());
     let busy = c1 - c0;
     out.line(&format!(
@@ -604,6 +616,24 @@ fn main() {
         w1.as_secs_f64(),
         busy.as_secs_f64() / w1.as_secs_f64() * 100.0
     ));
+    let mut s = String::new();
+    for (at, used) in &busy_seconds {
+        let _ = write!(s, " {:.0}s:{:.1}ms", at.as_secs_f64(), used.as_secs_f64() * 1000.0);
+    }
+    out.line(&format!("PERF-06 seconds in which the launcher used processor time: {}:{s}", busy_seconds.len()));
+    // The launcher's own log lines written in the window (scans, display and settings changes, notices).
+    let from = wall0.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let to = from + w1.as_secs_f64();
+    let text = std::fs::read_to_string(data.join("launcher.log")).unwrap_or_default();
+    let in_window: Vec<&str> = text
+        .lines()
+        .filter(|l| l.split(' ').next().and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| (from..=to).contains(&t)))
+        .collect();
+    out.line(&format!("PERF-06 launcher log lines in the window: {}", in_window.len()));
+    for l in in_window {
+        let t = l.split(' ').next().and_then(|t| t.parse::<f64>().ok()).unwrap_or(from);
+        out.line(&format!("  at {:.1}s:{}", t - from, &l[l.find(' ').unwrap_or(0)..]));
+    }
     let (p, w) = m.private_mb();
     out.line(&format!("PERF-07 hidden after the idle window: private {p:.1} MB, working set {w:.1} MB"));
     hidden_mem.push(p);
