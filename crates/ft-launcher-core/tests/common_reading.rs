@@ -75,3 +75,19 @@ fn the_shown_name_prefers_the_common_reading() {
     assert_eq!(shown(&rows, &user, "jz"), vec!["记字器".to_string()]);
     assert_eq!(shown(&rows, &user, "jsb"), vec!["计事本".to_string()]);
 }
+
+/// R-09 orders common readings before the name. Here the two orders differ: for `hang`, 行 reaches the
+/// query only through an uncommon reading and 颃 through its common one, while the names alone would put 行
+/// (U+884C) before 颃 (U+9883). Same level, same name length, no history.
+#[test]
+fn common_readings_come_first_where_the_name_order_differs() {
+    let common = |c: char, s: &str| {
+        let r = analyse(&[c])[0].clone().unwrap();
+        r.syllables[r.common] == s
+    };
+    assert!(!common('行', "hang") && common('颃', "hang"));
+    assert!('行' < '颃');
+    let rows = [("行", r"C:\Apps\A\a.exe"), ("颃", r"C:\Apps\B\b.exe")];
+    assert_eq!(shown(&rows, &UserData::default(), "hang"), vec!["颃", "行"]);
+    assert_eq!(shown(&rows[..1], &UserData::default(), "hang"), vec!["行"], "行 matches hang");
+}
