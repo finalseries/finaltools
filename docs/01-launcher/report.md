@@ -14,7 +14,7 @@ named by the spec's ids. Entries of `specs/GAPS.md` are named by their position 
 | System | Windows 11 Pro 25H2, version 10.0.26200.9974, en-US display language |
 | Input method | Chinese (Simplified) input method active, Chinese mode for new windows |
 | Toolchain | Rust 1.85.0 |
-| Code measured | the launcher and the harness at commit `2e778e3`, the last commit that changes behaviour: every answer of `specs/GAPS.md` and every ruling of the lead on the third review is in it, and no stop is left (section 6). After it, `f8fafc5` changes the waits of one headless test (section 7b), `d0d9fcb` changes comments only, and the other commits change only `docs/`; none of them changes the launcher or the harness, so they were not measured again |
+| Code measured | the launcher and the harness at commit `2e778e3`, the last commit that changes behaviour: every answer of `specs/GAPS.md` and every ruling of the lead on the third review (confirmed by the code owner on 2026-12-04) is in it, and no stop is left (section 6). After it, `f8fafc5` changes the waits of one headless test (section 7b), `d0d9fcb` and the commit that records the code owner's confirmation of the lead's rulings change comments only, and the other commits change only `docs/`; none of them changes the launcher or the harness, so they were not measured again |
 | Launcher build | `cargo build --release --bin finaltools --target-dir target/measure`: release profile, no features, so none of the test switches and no state file |
 | Harness | `tests/perf.rs`, built with `cargo test --release --features desktop-tests --test perf`; it is a separate process |
 
@@ -500,12 +500,12 @@ stop, its marker and its marker test, made the answer the rule and added tests t
 | 6th | Level of a whole-name match through removed spaces or readings | The prefix level | 2026-12-04 | `ddf529f` |
 | 7th | Launch of one entry whose shortcuts (same name and target) disagree on arguments or start directory | The first source's shortcut (user Start menu, common Start menu, user desktop, public desktop); within one source, the one whose shortcut path sorts first | 2026-12-04 | `a23e829`, `d3df718` |
 | 8th | `.com`, `.bat` and `.cmd` targets and "run as administrator" | They count | 2026-12-03 | `e23c5b7` |
-| 9th | Remember-position mode before any drag | Centred on the primary work area as it is at each summon, nothing written; the first drag writes the first position; WIN-07 only for a remembered position | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review | `c9e6045`, `67e6f74` |
+| 9th | Remember-position mode before any drag | Centred on the primary work area as it is at each summon, nothing written; the first drag writes the first position; WIN-07 only for a remembered position | 2026-12-03; writing nothing before the first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `c9e6045`, `67e6f74` |
 | 10th | "Open location" for a protocol entry | Not offered; the rest of the menu works | 2026-12-04 | `883f82a` |
-| 11th | Aliases and history of a removed user item that is added back | Removal deletes them; adding back is a new entry; a launch of the removed one that finishes later teaches the new one nothing | 2026-12-04; the late launch is the lead's ruling on the third review | `f7cc145`, `b184941` |
+| 11th | Aliases and history of a removed user item that is added back | Removal deletes them; adding back is a new entry; a launch of the removed one that finishes later teaches the new one nothing | 2026-12-04; the late launch is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `f7cc145`, `b184941` |
 | 12th | Start directory of a `.com`, `.bat` or `.cmd` user item | Its own folder | 2026-12-03 | `e23c5b7` |
-| 13th | Whether a digit run in a name is English text | It is a word: first digit as initial (REQ-43), as written in a mixed form (REQ-46). Digits are 0 to 9 and English letters A to Z after folding | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review | `55e3223`, `df075e8` |
-| 14th | Whether initials or readings may pass over other text | Over Unicode punctuation, white space and symbols between the units used, and over nothing else | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review | `904bf8e`, `df075e8` |
+| 13th | Whether a digit run in a name is English text | It is a word: first digit as initial (REQ-43), as written in a mixed form (REQ-46). Digits are 0 to 9 and English letters A to Z after folding | 2026-12-04; digits 0 to 9 and letters A to Z are the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `55e3223`, `df075e8` |
+| 14th | Whether initials or readings may pass over other text | Over Unicode punctuation, white space and symbols between the units used, and over nothing else | 2026-12-04; which characters are passed over, and that every other one stops a match, is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | `904bf8e`, `df075e8` |
 
 `ad17a9e` removed what only the stops needed: the unresolved view and the unresolved launch notice with their
 texts, the session's containment of markers, and the example that measured unresolved shares. The per-job
@@ -515,8 +515,8 @@ panic containment of the Windows side stays (design section 5).
 code owner's answers and the code owner's principle that what no requirement states does not match: which
 letters are English (A to Z) and which digits count (0 to 9), which characters initials and readings pass over
 and that every other character stops them, that nothing is written before the first drag, and that a late
-launch teaches a re-added item nothing. The code owner has been told and has not ruled on or confirmed any of
-them. Each has its commit above and a test that fails without it: `an_old_launch_outcome_teaches_nothing_to_the_same_path_added_back`
+launch teaches a re-added item nothing. The code owner confirmed all of them on 2026-12-04 ("三項都同意，維持現況":
+agrees with all three, keep them as they are); they stay the lead's rulings, now confirmed. Each has its commit above and a test that fails without it: `an_old_launch_outcome_teaches_nothing_to_the_same_path_added_back`
 and `remembered_mode_before_any_drag_centres_on_the_primary_monitor` in `tests/session_rules.rs`,
 `character_classes_after_folding` in `tests/forms.rs` (13 of its 15 rejected inputs matched before; the other
 two were already rejected and stay as controls). The classes are in design section 3; `ct` does not find
@@ -562,8 +562,8 @@ ranking.
 | The three forms above passing over punctuation, symbols and white space that stand between the words or Han characters they use | `wxw` on 微信·网页版, 微信-网页版, 微信_网页版, 微信 网页版, 微信，网页版; `fb` on Foo·Bar, Foo-Bar, Foo_Bar, Foo，Bar | REQ-43 to REQ-45 (fourteenth entry) | kept |
 | Literal text of the names the new rows below remove: any character matches itself | `caf`, `é t` on Café Tools; `½ t` on Office ½ Tools; `ж音` on Ж音乐; `信½` on 微信½; `微` U+0301 on 微 U+0301 信 | REQ-42, REQ-48, REQ-49 | kept |
 | Q is the whole of a name with Han and English text: each Han run as its full readings or as its reading initials, the other text (letters and digits) as written, in N's order | `qqyy`, `qqyinyue` on QQ音乐; `wx2`, `weixin2` on 微信2 | REQ-46 (thirteenth entry for digits) | kept |
-| Initials or readings passing over, or a name starting with, a character that is neither a word or Han character nor punctuation, a symbol or white space | `wx`, `weixin` on 微 U+0301 信 and 微 U+200B 信; `o½t` on Office ½ Tools; `t٣b` on Tool ٣ Box; `ct` on Café Tools; `ét` on Ébène Tools; `½tb` on ½ Tools Box | none (the lead's ruling on the third review, about the 13th and 14th entries; not confirmed by the code owner) | removed |
-| A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text, and English letters are A to Z by the lead's ruling on the third review | removed |
+| Initials or readings passing over, or a name starting with, a character that is neither a word or Han character nor punctuation, a symbol or white space | `wx`, `weixin` on 微 U+0301 信 and 微 U+200B 信; `o½t` on Office ½ Tools; `t٣b` on Tool ٣ Box; `ct` on Café Tools; `ét` on Ébène Tools; `½tb` on ½ Tools Box | none (the lead's ruling on the third review, about the 13th and 14th entries; confirmed by the code owner on 2026-12-04) | removed |
+| A mixed form for a name whose only non-Han text is not English letters or digits | `жyy` on Ж音乐; `wx½` on 微信½ | none: REQ-46 names English text, and English letters are A to Z by the lead's ruling on the third review, confirmed by the code owner on 2026-12-04 | removed |
 | Literal text continuing after word initials | `vcod` on Visual Code, `visualsc` | none | removed |
 | A symbol as a word initial; initials or readings starting after the beginning of N | `+b`, `+fb`, `fb` on +foo Bar; `yy` on QQ音乐; `sc` on Visual Studio Code; `wx` on ·微信 | none (the fourth entry: from the start only) | removed |
 | Initials or readings passing over a letter, a digit or a Han character | `wxb` on 微信PC版; `qp` on QQ音乐 Player; `wp` on Win10Pro | none (the fourteenth entry) | removed |
@@ -694,18 +694,19 @@ soon as its source is scanned, whichever source finishes first.
 
 Run with `rustc 1.85.0 (4d91de4e4 2025-02-17)`. Section 2 and the desktop series were measured on `2e778e3`, the
 last commit that changes behaviour. The workspace tests, clippy and the gates ran on the final commit, which adds
-the headless test fix (`f8fafc5`), comment corrections (`d0d9fcb`, no behaviour change) and `docs/` changes.
+the headless test fix (`f8fafc5`), comment changes (`d0d9fcb` and the commit that records the code owner's
+confirmation, no behaviour change) and `docs/` changes.
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Build | `cargo +1.85.0 build --workspace --all-targets`, the same with `--all-features`, and `cargo +1.85.0 build --release --bin finaltools --target-dir target/measure` | all built |
-| Workspace tests | `cargo +1.85.0 test --workspace`, 40 times in a row on `d0d9fcb`, every log kept | 40 of 40 runs: 213 passed, 0 failed, 0 ignored. Core 184: vectors 120, session rules 23, units 14, answers 6, common reading 4, forms 4, reading data 4, start rule 4, cost 2, prefixes 2, no rebuild 1. Windows crate 29: failures 18, headless 9, unit 2 |
+| Workspace tests | `cargo +1.85.0 test --workspace`, 40 times in a row on `d0d9fcb`, every log kept, and once on the final commit | 41 of 41 runs: 213 passed, 0 failed, 0 ignored. Core 184: vectors 120, session rules 23, units 14, answers 6, common reading 4, forms 4, reading data 4, start rule 4, cost 2, prefixes 2, no rebuild 1. Windows crate 29: failures 18, headless 9, unit 2 |
 | Desktop suite | `cargo clean`, a fresh build, then `cargo +1.85.0 test --features desktop-tests --test desktop -- --test-threads=1` 20 times in a row, each a fresh process, every run's full log kept | 20 of 20 runs: 29 passed, 0 failed, 32 to 37 s each; no person's input recorded in any test; no launcher or probe process left after the series. The failures before the fix are in section 7a |
 | Clippy | `cargo +1.85.0 clippy --workspace --all-targets -- -D warnings`, the same with `--all-features`, and the measurement and desktop targets (`--release --features desktop-tests --test perf --test desktop`) | clean |
 | Bounds | `cargo +1.85.0 run --release -p ft-launcher-core --example bounds`, four runs | 2,000 names of 64 letters: worst 1.31 to 1.76 ms (`a`), 0.64 to 0.92 ms (`ab`), 0.35 to 1.23 ms (`aaaab`), 2.54 to 3.26 ms (64 letters); 4,096-character name and query: worst 0.013, 0.013, 0.036 and 0.045 ms |
 | Dependencies | `cargo deny --all-features check licenses sources bans` | bans ok, licenses ok, sources ok |
 | Diff scan | `.github/cleanroom/diff-scan.sh <merge base> HEAD` | passed, no findings |
-| Lockfile delta | `.github/cleanroom/lock-delta.sh <merge base> HEAD` | one crate added by this phase: `unicode-general-category` 1.1.0 from the registry (Apache-2.0, no dependencies of its own), for the character classes of the lead's ruling on the third review; the other 27 added since the merge base with main are from the first phase |
+| Lockfile delta | `.github/cleanroom/lock-delta.sh <merge base> HEAD` | one crate added by this phase: `unicode-general-category` 1.1.0 from the registry (Apache-2.0, no dependencies of its own), for the character classes of the lead's ruling on the third review, confirmed by the code owner on 2026-12-04; the other 27 added since the merge base with main are from the first phase |
 | Segment heap | the desktop test `the_launcher_asks_for_the_segment_heap` reads the manifest resource of the built executable | passed in every run above |
 | Markers | `git grep -n -w -E 'GAP-[0-9]+' -- . ':(exclude)specs/'` | no match outside `specs/` |
 | Open questions | `.github/cleanroom/gap-gate.sh HEAD` | fails as expected, only on the 14 entries of `specs/GAPS.md` that are `Status: open`; no marker finding |

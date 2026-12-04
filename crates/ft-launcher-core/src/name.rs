@@ -6,7 +6,7 @@ use unicode_general_category::get_general_category;
 
 /// The class of a displayed character after REQ-41 folding. The classes are the lead's ruling on the third
 /// review, applying the code owner's answers and the principle that what no requirement states does not match;
-/// the code owner has not ruled on them.
+/// the code owner confirmed them on 2026-12-04.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
     /// A Han character; `readings` is `None` when the reading data has none for it.

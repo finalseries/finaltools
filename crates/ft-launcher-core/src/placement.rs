@@ -140,8 +140,8 @@ pub fn place(mode: SummonPosition, input: PlaceInput, remembered: Option<PointPx
         SummonPosition::Remembered => {
             // Before any drag there is nothing to remember: centred on the primary monitor's work area as it is
             // now, and nothing written; the first drag release writes the first position (the lead's ruling on
-            // the third review, applying the code owner's answer of 2026-12-03). WIN-07 is only for a position
-            // remembered.
+            // the third review, applying the code owner's answer of 2026-12-03, confirmed by the code owner on
+            // 2026-12-04). WIN-07 is only for a position remembered.
             let Some(at) = remembered else {
                 let p = primary_index(monitors);
                 return centred(p, &monitors[p]);

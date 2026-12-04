@@ -146,7 +146,8 @@ fn common_len(q: &[char], syl: &str, steps: &mut u64) -> (usize, usize) {
 
 /// The Han characters a reading match uses, when N starts with one (REQ-44, REQ-45): punctuation and symbols
 /// between them are passed over; anything else ends the sequence (the code owner's answers of 2026-12-04, and
-/// the lead's ruling on the third review for which characters are passed over).
+/// the lead's ruling on the third review for which characters are passed over, confirmed by the code owner on
+/// 2026-12-04).
 fn han_sequence(name: &IndexedName) -> impl Iterator<Item = &Ch> {
     let starts = name.chars.first().is_some_and(Ch::is_han);
     name.chars.iter().take(if starts { usize::MAX } else { 0 }).filter(|c| c.class != Class::Skip).take_while(|c| c.is_han())

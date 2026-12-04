@@ -377,7 +377,7 @@ fn d01_pointer_monitor_placement() {
 
 /// D-06: remember-position mode shows the window where it was last dropped. Before any drag it is centred on
 /// the primary monitor's work area (the code owner's answer of 2026-12-03; that nothing is written before the
-/// first drag is the lead's ruling on the third review).
+/// first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04).
 #[test]
 fn d06_remembered_position_after_a_drag() {
     let _one = serial();
