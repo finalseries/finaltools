@@ -717,25 +717,22 @@ impl Session {
 /// The pinned area in its order and the recent area most recent first, each cut to its limit; recent leaves
 /// out pinned entries (REQ-61 to REQ-66). Keys with no entry right now are skipped, not dropped.
 pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings) -> (Vec<Arc<Entry>>, Vec<Arc<Entry>>) {
-    let resolve = |k: &EntryKey| set.get(k).map(|i| i.entry.clone());
-    let pinned: Vec<Arc<Entry>> = user.pinned.iter().filter_map(resolve).collect();
+    // While "search local apps" is off, entries from the REQ-20 sources are not shown in either area; their
+    // pins and recents stay recorded, so turning the setting on shows them again in the same order (the
+    // code owner's answer of 2026-12-04). The display limits apply to what is shown.
+    let resolve = |k: &EntryKey| set.get(k).map(|i| i.entry.clone()).filter(|e| settings.search_local_apps || !e.is_system());
+    let pinned: Vec<Arc<Entry>> = user.pinned.iter().filter_map(resolve).take(settings.pinned_limit as usize).collect();
     let recent: Vec<Arc<Entry>> = if settings.show_recents {
-        user.recents.iter().filter(|k| !user.pinned.contains(k)).filter_map(resolve).collect()
+        user.recents
+            .iter()
+            .filter(|k| !user.pinned.contains(k))
+            .filter_map(resolve)
+            .take(settings.recents_limit as usize)
+            .collect()
     } else {
         Vec::new()
     };
-    let (pl, rl) = (settings.pinned_limit as usize, settings.recents_limit as usize);
-    let cut = |v: &[Arc<Entry>], n: usize| v.iter().take(n).cloned().collect::<Vec<_>>();
-    let shown = (cut(&pinned, pl), cut(&recent, rl));
-    if !settings.search_local_apps {
-        let users = |v: &[Arc<Entry>]| v.iter().filter(|e| !e.is_system()).cloned().collect::<Vec<_>>();
-        let without = (cut(&users(&pinned), pl), cut(&users(&recent), rl));
-        let keys = |l: &[Arc<Entry>]| l.iter().map(|e| e.key.clone()).collect::<Vec<_>>();
-        if keys(&shown.0) != keys(&without.0) || keys(&shown.1) != keys(&without.1) {
-            stop_app_entries_while_apps_off();
-        }
-    }
-    shown
+    (pinned, recent)
 }
 
 /// A panic from an open question's marker, as opposed to any other panic.
@@ -749,12 +746,6 @@ enum Action {
     Open,
     RunAsAdmin,
     OpenLocation,
-}
-
-/// Open question: whether pinned and recent entries from the system sources show while searching local apps
-/// is off. Reached only when the two answers list different entries.
-fn stop_app_entries_while_apps_off() {
-    todo!("GAP-05")
 }
 
 /// Open question: what "open location" opens for an entry whose target is a protocol address.

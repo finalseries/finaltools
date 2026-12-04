@@ -365,3 +365,38 @@ fn disagreement_after_the_first_source_does_not_stop_the_launch() {
     let chosen = LaunchTarget::ShellFile { file: r"C:\Common\Foo.lnk".into(), working_dir: None };
     assert_eq!(launched(&h.enter_on("X00")), LaunchRequest::Open(chosen));
 }
+
+/// While "search local apps" is off, pinned and recent entries from the system sources are not shown, and
+/// their records are kept: turned on again, they are shown where they were, in the same order (the code
+/// owner's answer of 2026-12-04). The display limits apply to what is shown.
+#[test]
+fn local_apps_off_hides_their_pins_and_recents_and_keeps_them() {
+    let mut h = with_items(&[A, B]);
+    for key in [h.key_of("A08"), EntryKey::for_user_item(A), h.key_of("A03")] {
+        h.ev(Event::Command(Command::Pin(key)));
+    }
+    h.open("wx", "A01");
+    h.open("报表乙", "报表乙.txt");
+    h.open("jsb", "A05");
+    let all = (vec!["A08".to_string(), "报表甲.txt".into(), "A03".into()], vec!["A05".to_string(), "报表乙.txt".into(), "A01".into()]);
+    assert_eq!(h.empty_view(), all);
+    let user = h.s.user().clone();
+
+    h.set(|s| s.search_local_apps = false);
+    assert_eq!(h.empty_view(), (vec!["报表甲.txt".to_string()], vec!["报表乙.txt".to_string()]));
+    assert!(!h.unresolved());
+    assert_eq!(h.s.user(), &user, "the records are kept");
+    h.set(|s| {
+        s.pinned_limit = 1;
+        s.recents_limit = 1;
+    });
+    assert_eq!(h.empty_view(), (vec!["报表甲.txt".to_string()], vec!["报表乙.txt".to_string()]), "limits cut what is shown");
+
+    h.set(|s| {
+        s.search_local_apps = true;
+        s.pinned_limit = 10;
+        s.recents_limit = 10;
+    });
+    assert_eq!(h.empty_view(), all, "shown again where they were");
+    assert_eq!(h.s.user(), &user);
+}

@@ -5,30 +5,16 @@
 
 mod common;
 
-use std::collections::HashSet;
-
 use common::*;
 use std::sync::Arc;
 
 use ft_launcher_core::catalog::{CatalogBuilder, Entry, EntryKey, RawItem, RawTarget, ScanOutcome, SourceId};
-use ft_launcher_core::search::SearchSet;
-use ft_launcher_core::session::{empty_areas, Command, Effect, Event, Key, LaunchRequest, MenuItem, Notice};
+use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchRequest, MenuItem, Notice};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 
 fn rows_of(rows: &[(&str, &str)]) -> Vec<CatRow> {
     rows.iter().enumerate().map(|(i, (n, t))| CatRow { id: format!("X{i:02}"), name: n.to_string(), target: t.to_string() }).collect()
-}
-
-#[test]
-#[should_panic(expected = "GAP-05")]
-fn stops_when_a_pinned_app_would_show_while_local_apps_are_off() {
-    let mut h = Harness::cat_a();
-    let key = h.key_of("A08");
-    h.ev(Event::Command(Command::Pin(key)));
-    let settings = Settings { search_local_apps: false, ..Settings::default() };
-    let set = SearchSet::new(h.s.catalog(), h.s.user(), &HashSet::new());
-    empty_areas(&set, h.s.user(), &settings);
 }
 
 #[test]
@@ -135,20 +121,6 @@ fn stops_when_a_removed_user_item_with_an_alias_is_added_back() {
     h.ev(Event::Command(Command::AddUserItem { path: path.into(), is_dir: false }));
 }
 
-/// A stop reached while the empty view is built is contained there: the summon still shows the window.
-#[test]
-fn an_empty_view_stop_still_shows_the_window() {
-    let mut h = Harness::cat_a();
-    let key = h.key_of("A08");
-    h.ev(Event::Command(Command::Pin(key)));
-    h.set(|s| s.search_local_apps = false);
-    let fx = h.summon();
-    assert!(fx.iter().any(|e| matches!(e, ft_launcher_core::session::Effect::Show { .. })), "{fx:?}");
-    assert!(h.s.visible());
-    assert!(h.unresolved());
-    assert!(h.s.view().rows.is_empty());
-}
-
 /// The other stops leave the session as it was.
 #[test]
 fn stops_outside_the_view_change_nothing() {
@@ -163,18 +135,6 @@ fn stops_outside_the_view_change_nothing() {
 /// The same states with the trigger taken away do not stop: the stops are narrow.
 #[test]
 fn the_same_states_without_the_trigger_do_not_stop() {
-    let mut h = Harness::cat_a();
-    let key = h.key_of("A08");
-    h.ev(Event::Command(Command::Pin(key)));
-    h.summon();
-    assert!(!h.unresolved());
-    // Local apps off with nothing of theirs within the limit.
-    h.set(|s| {
-        s.search_local_apps = false;
-        s.pinned_limit = 0;
-    });
-    h.ev(Event::TextChanged(String::new()));
-    assert!(!h.unresolved());
     let mut h = Harness::with_rows(rows_of(&[("Run Tool", "C:\\Tools\\run.exe")]));
     h.type_text("run");
     h.menu("X00");
