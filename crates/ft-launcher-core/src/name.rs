@@ -114,11 +114,6 @@ impl IndexedName {
         self.chars.iter().any(Ch::is_han)
     }
 
-    /// Some Han character has a reading spelled with ü.
-    pub fn has_umlaut(&self) -> bool {
-        self.chars.iter().any(|c| c.readings().is_some_and(|r| r.syllables.iter().any(|s| s.contains('ü'))))
-    }
-
     pub fn has_case_start(&self) -> bool {
         self.chars.iter().any(|c| c.case_start)
     }

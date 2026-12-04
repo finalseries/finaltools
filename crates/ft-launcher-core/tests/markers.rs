@@ -22,7 +22,6 @@ fn rows_of(rows: &[(&str, &str)]) -> Vec<CatRow> {
     rows.iter().enumerate().map(|(i, (n, t))| CatRow { id: format!("X{i:02}"), name: n.to_string(), target: t.to_string() }).collect()
 }
 
-const UMLAUT: &[(&str, &str)] = &[("绿色", "C:\\A\\a.exe")];
 const CASE_CHANGE: &[(&str, &str)] = &[("PowerShell", "C:\\A\\a.exe")];
 /// The first is the whole query only without its spaces and is longer than the second.
 const WHOLE_WITHOUT_SPACES: &[(&str, &str)] = &[("Goo gle Chrome", "C:\\A\\a.exe"), ("googlechromes", "C:\\B\\b.exe")];
@@ -37,12 +36,6 @@ fn search_in(rows: &[(&str, &str)], q: &str) -> usize {
 fn search_with(rows: &[(&str, &str)], user: &UserData, q: &str) -> usize {
     let set = SearchSet::new(&snapshot(raw_items(&rows_of(rows))), user, &HashSet::new());
     search(&Query::parse(q).unwrap(), &set, &Default::default(), true, &mut Matcher::new()).len()
-}
-
-#[test]
-#[should_panic(expected = "GAP-02")]
-fn stops_when_an_ascii_spelling_for_u_umlaut_would_match() {
-    search_in(UMLAUT, "lv");
 }
 
 #[test]
@@ -213,7 +206,6 @@ fn unresolved_in_session(rows: &[(&str, &str)], q: &str, next: &str) {
 
 #[test]
 fn search_stops_end_in_the_unresolved_state() {
-    unresolved_in_session(UMLAUT, "lv", "ls");
     unresolved_in_session(CASE_CHANGE, "ps", "pow");
     unresolved_in_session(WHOLE_WITHOUT_SPACES, "googlechrome", "googlechromes");
     unresolved_in_session(DIGIT_WORD, "vs2", "vs");
@@ -248,19 +240,16 @@ fn stops_outside_the_view_change_nothing() {
 /// The same states with the trigger taken away do not stop: the stops are narrow.
 #[test]
 fn the_same_states_without_the_trigger_do_not_stop() {
-    assert_eq!(search_in(UMLAUT, "ls"), 1);
     assert_eq!(search_in(CASE_CHANGE, "pow"), 1);
     assert_eq!(search_in(&[("Goo gle Chrome", "C:\\A\\a.exe")], "googlechrome"), 1);
     assert_eq!(search_in(DIGIT_WORD, "vs"), 1);
     assert_eq!(search_in(OTHER_TEXT_BETWEEN, "wx"), 1);
     // An exact display name wins under every answer, whatever the alias does.
-    for (name, alias, q) in [("ps", "PowerShell", "ps"), ("lv", "绿色", "lv")] {
-        let rows = [(name, "C:\\A\\a.exe")];
-        let mut user = UserData::default();
-        let key = snapshot(raw_items(&rows_of(&rows))).entries[0].key.clone();
-        user.set_aliases(&key, vec![alias.into()]);
-        assert_eq!(search_with(&rows, &user, q), 1, "{name} {alias}");
-    }
+    let rows = [("ps", "C:\\A\\a.exe")];
+    let mut user = UserData::default();
+    let key = snapshot(raw_items(&rows_of(&rows))).entries[0].key.clone();
+    user.set_aliases(&key, vec!["PowerShell".into()]);
+    assert_eq!(search_with(&rows, &user, "ps"), 1);
     let mut h = Harness::cat_a();
     let key = h.key_of("A08");
     h.ev(Event::Command(Command::Pin(key)));

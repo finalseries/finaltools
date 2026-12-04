@@ -6,7 +6,8 @@
 //! - word initials: N starts with an English word and Q is a prefix of the initials of N's English words
 //!   (REQ-43);
 //! - readings: N starts with a Han character and Q is a prefix of the full readings of N's Han characters
-//!   written together (REQ-44), one reading per character, any of its readings (REQ-47);
+//!   written together (REQ-44), one reading per character, any of its readings (REQ-47); a `ü` in a reading
+//!   may be typed as `ü`, `v` or `u` (the code owner's answer of 2026-12-04);
 //! - reading initials: the same with the first letter of each reading (REQ-45);
 //! - mixed: N has Han and English text and Q is the whole of N with each Han run given as its full
 //!   readings or as its reading initials and the other text as written (REQ-46).
@@ -24,8 +25,6 @@ use crate::text::Query;
 /// answer of each question that could matter for a name and stops when the visible result would change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rules {
-    /// `v` and `u` in the query also stand for `ü` in a reading.
-    pub umlaut_ascii: bool,
     /// A lower-to-upper or letter-digit change inside a run of letters and digits starts an English word.
     pub case_word_starts: bool,
     /// A run of digits counts as English text: a word whose initial is its first digit, and text a mixed
@@ -35,7 +34,7 @@ pub struct Rules {
     pub pass_over: bool,
 }
 
-pub const DETERMINED: Rules = Rules { umlaut_ascii: false, case_word_starts: false, digit_words: false, pass_over: false };
+pub const DETERMINED: Rules = Rules { case_word_starts: false, digit_words: false, pass_over: false };
 
 /// REQ-55 levels, best first. `InitialsFromStart` sits between the spec's prefix and inner levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,8 +109,10 @@ pub struct Matcher {
     b: Sparse,
 }
 
-fn eq(q: char, s: char, rules: Rules) -> bool {
-    q == s || (rules.umlaut_ascii && s == 'ü' && (q == 'v' || q == 'u'))
+/// A query character against a reading's character: `ü` may be typed as `ü`, `v` or `u`. Readings the
+/// standard spelling writes with `u` (ju, qu, xu, yu) hold `u` in the data and are not touched.
+fn eq(q: char, s: char) -> bool {
+    q == s || (s == 'ü' && (q == 'v' || q == 'u'))
 }
 
 /// The cost of reading `r` with its `k`-th syllable: one for a reading other than the common one (REQ-47).
@@ -120,8 +121,8 @@ fn reading_cost(r: &HanReadings, k: usize) -> u16 {
 }
 
 /// How many leading characters of `q` the syllable matches.
-fn common_len(q: &[char], syl: &str, rules: Rules) -> usize {
-    q.iter().zip(syl.chars()).take_while(|(a, b)| eq(**a, *b, rules)).count()
+fn common_len(q: &[char], syl: &str) -> usize {
+    q.iter().zip(syl.chars()).take_while(|(a, b)| eq(**a, *b)).count()
 }
 
 impl Matcher {
@@ -173,7 +174,7 @@ impl Matcher {
                 let Some(st) = cur.slot[i] else { continue };
                 for (k, syl) in r.syllables.iter().enumerate() {
                     let sl = syl.chars().count();
-                    let common = common_len(&qc[i..], syl, rules);
+                    let common = common_len(&qc[i..], syl);
                     let st2 = st.saturating_add(reading_cost(r, k));
                     if common == sl {
                         if i + sl == m {
@@ -234,7 +235,7 @@ impl Matcher {
                         let Some(st) = cur.slot[k] else { continue };
                         let i = k / 2;
                         // Initials: one letter per character.
-                        if let Some(c) = initials_cost(&qc[i..], run, rules) {
+                        if let Some(c) = initials_cost(&qc[i..], run) {
                             next.relax((i + run.len()) * 2, st.saturating_add(c));
                         }
                         // Full readings: every character in full.
@@ -247,7 +248,7 @@ impl Matcher {
                                 let Some(s) = inner.slot[p] else { continue };
                                 for (kk, syl) in r.syllables.iter().enumerate() {
                                     let sl = syl.chars().count();
-                                    if common_len(&qc[p..], syl, rules) == sl {
+                                    if common_len(&qc[p..], syl) == sl {
                                         inner2.relax(p + sl, s.saturating_add(reading_cost(r, kk)));
                                     }
                                 }
@@ -367,7 +368,7 @@ fn han_sequence(name: &IndexedName, rules: Rules) -> Vec<&Ch> {
 }
 
 /// The cost of `q` starting with one reading initial for each character of `run`, `None` when it does not.
-fn initials_cost(q: &[char], run: &[&Ch], rules: Rules) -> Option<u16> {
+fn initials_cost(q: &[char], run: &[&Ch]) -> Option<u16> {
     if q.len() < run.len() {
         return None;
     }
@@ -378,7 +379,7 @@ fn initials_cost(q: &[char], run: &[&Ch], rules: Rules) -> Option<u16> {
             .syllables
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.chars().next().is_some_and(|c| eq(*qc, c, rules)))
+            .filter(|(_, s)| s.chars().next().is_some_and(|c| eq(*qc, c)))
             .map(|(k, _)| reading_cost(r, k))
             .min()?;
         st = st.saturating_add(best);
@@ -390,7 +391,7 @@ fn initials_cost(q: &[char], run: &[&Ch], rules: Rules) -> Option<u16> {
 fn reading_initials(q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
     let seq = han_sequence(name, rules);
     let m = q.chars.len();
-    let st = initials_cost(&q.chars, &seq[..m.min(seq.len())], rules).filter(|_| m <= seq.len())?;
+    let st = initials_cost(&q.chars, &seq[..m.min(seq.len())]).filter(|_| m <= seq.len())?;
     Some(Match {
         tier: Tier::Prefix,
         form: Form::ReadingInitials,

@@ -85,19 +85,17 @@ pub struct Hit {
     pub total: u32,
 }
 
-/// One combination of answers: bit 0 the ü spelling, bit 1 case word starts, bit 2 whole matches at the
-/// exact level, bit 3 digit runs as English text, bit 4 passing over other text. Gap-list order.
+/// One combination of answers: bit 1 case word starts, bit 2 whole matches at the exact level, bit 3 digit
+/// runs as English text, bit 4 passing over other text. Gap-list order.
 type Combo = u8;
-const UMLAUT: Combo = 1;
 const CASE: Combo = 2;
 const WHOLE_EXACT: Combo = 4;
 const DIGITS: Combo = 8;
 const PASS_OVER: Combo = 16;
-const RULE_BITS: Combo = UMLAUT | CASE | DIGITS | PASS_OVER;
+const RULE_BITS: Combo = CASE | DIGITS | PASS_OVER;
 
 fn rules_of(c: Combo) -> Rules {
     Rules {
-        umlaut_ascii: c & UMLAUT != 0,
         case_word_starts: c & CASE != 0,
         digit_words: c & DIGITS != 0,
         pass_over: c & PASS_OVER != 0,
@@ -145,12 +143,8 @@ fn digit_word_between(n: &IndexedName) -> bool {
 
 fn find(q: &Query, item: &SearchItem, matcher: &mut Matcher) -> Found {
     let mut may = 0;
-    let has_v = q.chars.iter().any(|&c| c == 'v' || c == 'u');
     let has_digit = q.chars.iter().any(|c| c.is_numeric());
     for n in item.names() {
-        if has_v && n.has_umlaut() {
-            may |= UMLAUT;
-        }
         if n.has_case_start() {
             may |= CASE;
         }
@@ -230,7 +224,7 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
             }
             sub = (sub - 1) & active;
         }
-        for bit in [UMLAUT, CASE, WHOLE_EXACT, DIGITS, PASS_OVER] {
+        for bit in [CASE, WHOLE_EXACT, DIGITS, PASS_OVER] {
             if active & bit != 0 && outcomes.iter().any(|(c, o)| c & bit == 0 && outcomes[&(c | bit)] != *o) {
                 stop_for(bit);
             }
@@ -252,17 +246,11 @@ pub fn compare(a: &Hit, b: &Hit) -> Ordering {
 
 fn stop_for(bit: Combo) {
     match bit {
-        UMLAUT => stop_umlaut_spelling(),
         CASE => stop_case_word_starts(),
         WHOLE_EXACT => stop_whole_name_level(),
         DIGITS => stop_digit_words(),
         _ => stop_pass_over(),
     }
-}
-
-/// Open question: whether `v` or `u` in a query stands for `ü`.
-fn stop_umlaut_spelling() {
-    todo!("GAP-02")
 }
 
 /// Open question: whether a case change or a letter-digit change starts an English word.
