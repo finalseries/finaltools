@@ -381,7 +381,8 @@ impl Session {
             }
             Event::LaunchFinished { ticket, outcome } => {
                 if let Some(p) = self.pending.remove(&ticket) {
-                    // An entry removed since the launch records nothing.
+                    // An entry removed since the launch records nothing; neither does one removed and added back
+                    // (its pending launch was told so when it was removed).
                     let exists = self.set.get(&p.key).is_some();
                     match outcome {
                         LaunchOutcome::Started if p.learns && exists => {
@@ -596,6 +597,11 @@ impl Session {
             Command::RemoveUserItem(key) => {
                 self.user.remove_user_item(&key);
                 self.missing.remove(&key);
+                // A launch of this entry that has not finished belongs to the entry, not to its path: when it
+                // finishes it records nothing, even if the same path has been added back by then.
+                for p in self.pending.values_mut().filter(|p| p.key == key) {
+                    p.learns = false;
+                }
                 set_changed = true;
             }
             Command::SetAliases(key, list) => {

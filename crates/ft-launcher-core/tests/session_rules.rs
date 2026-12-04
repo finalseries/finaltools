@@ -79,6 +79,31 @@ fn a_launch_outcome_for_a_removed_entry_records_nothing() {
     assert!(h.s.user().history.totals.is_empty());
 }
 
+/// A launch belongs to the entry that was opened, not to its path: an outcome that arrives after the item was
+/// removed and the same path added back teaches the new entry nothing (the code owner's ruling on the third
+/// review). The new entry has no recent, no total and no learned query, through the alias or otherwise.
+#[test]
+fn an_old_launch_outcome_teaches_nothing_to_the_same_path_added_back() {
+    let mut h = with_items(&[A]);
+    let key = EntryKey::for_user_item(A);
+    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "周报".into() }));
+    h.type_text("周报");
+    let (ticket, _) = launch_of(&h.enter_on("报表甲.txt"));
+    h.summon();
+    h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
+    h.ev(Event::Command(Command::AddUserItem { path: A.to_string(), is_dir: false }));
+    h.finish(ticket, LaunchOutcome::Started);
+    let u = h.s.user();
+    assert!(u.recents.is_empty(), "{:?}", u.recents);
+    assert_eq!(u.history.total(&key), 0);
+    assert!(u.history.by_query.values().all(|m| !m.contains_key(&key)), "{:?}", u.history.by_query);
+    assert!(!u.aliases.contains_key(&key));
+    // The new entry is found as any fresh entry is, and its own launches do teach it.
+    assert!(h.search("周报").is_empty());
+    h.open("报表", "报表甲.txt");
+    assert_eq!(h.s.user().history.total(&key), 1);
+}
+
 /// Removing a user item deletes its aliases and its usage history, and adding the same path again gives a
 /// new entry with none (the code owner's answer of 2026-12-04). Another item's data is untouched.
 #[test]
