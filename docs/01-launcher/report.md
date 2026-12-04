@@ -988,3 +988,40 @@ and the log lines.
 | `.github/cleanroom/gap-gate.sh HEAD` | passed: 0 open and 14 resolved entries |
 | `.github/cleanroom/diff-scan.sh 1cd74b1 HEAD` | passed, no findings |
 | `.github/cleanroom/lock-delta.sh 1cd74b1 HEAD` | no crate added, removed or changed |
+
+## 11. The fifteenth to seventeenth entries
+
+The three questions of section 10 ("Questions the amended text leaves open") were put to the code owner, who
+answered them on 2026-12-04. They are recorded in `specs/GAPS.md` as entries 15 to 17 with `Status: open` and
+the question only, until the spec is amended; the gap gate fails on those three entries and on nothing else.
+The code follows the answers and has no stop (no marker). Design section 3 has the forms table and the
+character classes.
+
+| Entry | Answer | As built | Tests |
+| --- | --- | --- | --- |
+| 15th | A mark of N in the mixed form may be typed as written or left out: the present behaviour stays | No behaviour change. A run of punctuation and symbols between two units is passed over or typed whole as written; separate runs each on their own; a part of one run is neither (`office·zs` does not find Office··助手). That is the present behaviour, as the lead read the answer | `gap_15_a_run_of_marks_between_units_is_passed_over_or_typed_whole` (passes before and after: it pins), rows in `tests/forms.rs` |
+| 16th | The characters after the last English word or Han character may always be left out | They may be left out whatever their class, or typed as written as before; they are one run, left out or typed whole (the lead's ruling: a part is neither answer). `qqyy` finds QQ音乐!, QQ音乐é and QQ音乐 ②; `qqyy!` and `qqyy?` do not find QQ音乐!?. At the prefix level, never exact (REQ-86); marks only what Q used (REQ-51). A prefix of the mixed form is still not a match (`qqy` on QQ音乐!) | `gap_16_the_characters_after_the_last_unit_may_be_left_out_whole` (fails without the change), rows in `tests/forms.rs` |
+| 17th | Neither the Kelvin sign nor the long s is an English letter; only A to Z, a to z and their full-width forms | Judged on the character as written in N. The Kelvin sign and the long s are Other characters: they start no word and stop a match (`kt` on "Kelvin Tools" and `kyy` on K音乐, each written with the Kelvin sign, no longer match). Literal matching and the query's folding are unchanged: the Kelvin sign folds to `k` on both sides, the long s stays `ſ` | `gap_17_english_letters_are_a_to_z_and_their_full_width_forms_as_written` (fails without the change), rows in `tests/forms.rs`; the code point sweep `exactly_punctuation_symbols_separators_and_white_space_are_passed_over` now covers the Kelvin sign too |
+
+`tests/prefixes.rs` lists exactly the same holes as before. The mixed form's missing prefixes stay missing: no
+vector name has characters after its last unit, and `qqy` on QQ音乐! is pinned in `tests/forms.rs`.
+
+**Measured again.** The matcher changes, so the harness ran in full on the launcher built from `e290174`, with
+no person's input recorded. Every budget passes:
+
+| Budget | Spec limit | Measured: p50 / p95 / max | Result |
+| --- | --- | --- | --- |
+| PERF-01 | 0.1 s | in front and focused: 9.19 / 12.24 / 13.28 ms; first final frame: 37.18 / 45.64 / 50.30 ms | pass |
+| PERF-02 | 0.1 s | 30.95 / 39.88 / 40.62 ms | pass |
+| PERF-03 | 0.1 s | not visible: 1.29 / 1.77 / 1.98 ms; first frame without the window: 16.50 / 17.60 / 18.81 ms; opened 32 of 32 | pass |
+| PERF-04 | 1 s | 62.62 / 74.74 / 143.58 ms (warm starts) | pass |
+| PERF-05 | declared 10 s | watched folder alone: 873.29 / 1,007.74 / 1,044.16 ms; real sources: 872.71 / 998.03 / 1,003.38 ms | pass |
+| PERF-06 | declared 0.1 % | 0.016 s in 600.0 s: 0.0026 %; one 15.6 ms step, at 187 s; no launcher log line in the window | pass |
+| PERF-07 hidden | 30 MB | 13.3 MB never shown, 23.3 MB after use, 22.1 MB after the idle window | pass |
+| PERF-07 shown | 80 MB | max 29.85 MB (p50 27.53) | pass |
+| PERF-08 | every key, final view | 32 of 32 bursts; 41.15 / 56.36 / 57.51 ms | pass |
+
+**Final run.** On `e290174` (the commits after it change only `docs/`), Rust 1.85.0: workspace tests 3 of 3
+runs, 274 passed, 0 failed (core 243: answers 12, forms 5); desktop suite 32 of 32; clippy, the three variants,
+clean; `cargo deny --all-features check licenses sources bans` ok; no marker outside `specs/`; diff scan and
+lockfile delta as in the pull request; gap gate: fails on the three open entries only.
