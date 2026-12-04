@@ -25,8 +25,6 @@ use crate::text::Query;
 /// answer of each question that could matter for a name and stops when the visible result would change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rules {
-    /// A lower-to-upper or letter-digit change inside a run of letters and digits starts an English word.
-    pub case_word_starts: bool,
     /// A run of digits counts as English text: a word whose initial is its first digit, and text a mixed
     /// form gives as written.
     pub digit_words: bool,
@@ -34,7 +32,7 @@ pub struct Rules {
     pub pass_over: bool,
 }
 
-pub const DETERMINED: Rules = Rules { case_word_starts: false, digit_words: false, pass_over: false };
+pub const DETERMINED: Rules = Rules { digit_words: false, pass_over: false };
 
 /// REQ-55 levels, best first. `InitialsFromStart` sits between the spec's prefix and inner levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -314,7 +312,7 @@ fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
 
 /// The initials of N's English words, when N starts with one (REQ-43). A symbol is never an initial.
 pub fn word_initials_of(name: &IndexedName, rules: Rules) -> Vec<(char, u32)> {
-    let starts = |c: &Ch| c.word_start || (rules.case_word_starts && c.case_start);
+    let starts = |c: &Ch| c.word_start;
     let has_initial = |c: &Ch| c.class == Class::Letter || (rules.digit_words && c.class == Class::Digit);
     let mut out = Vec::new();
     if !name.chars.first().is_some_and(|c| starts(c) && has_initial(c)) {

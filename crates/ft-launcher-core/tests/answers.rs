@@ -29,6 +29,31 @@ fn u_umlaut_is_typed_as_v_or_u() {
     assert_eq!(form("le", "绿色"), None);
 }
 
+/// The English word starts of `name`, as the characters that start them.
+fn word_starts(name: &str) -> String {
+    let n = IndexedName::new(name);
+    let shown: Vec<char> = name.chars().collect();
+    n.chars.iter().filter(|c| c.word_start).map(|c| shown[c.src as usize]).collect()
+}
+
+/// Inside one run of letters and digits, lower case to upper case starts a word, and so does a change
+/// between a letter and a digit either way; upper case to upper case does not.
+#[test]
+fn case_and_letter_digit_changes_start_words() {
+    assert_eq!(word_starts("CodeBlocks"), "CB");
+    assert_eq!(word_starts("PowerShell"), "PS");
+    assert_eq!(word_starts("iPhone"), "iP");
+    assert_eq!(word_starts("XMLHttpRequest"), "XR");
+    assert_eq!(word_starts("CBS"), "C");
+    assert_eq!(word_starts("Win10Pro"), "W1P");
+    assert_eq!(word_starts("a1b2"), "a1b2");
+    assert_eq!(word_starts("Visual Studio Code"), "VSC");
+    assert_eq!(form("cb", "CodeBlocks"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("ps", "PowerShell"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("xr", "XMLHttpRequest"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("xh", "XMLHttpRequest"), None, "upper case after upper case starts no word");
+}
+
 /// Readings the standard spelling writes with `u` (ju, qu, xu, yu) match `u` as before and nothing else.
 #[test]
 fn readings_written_with_u_are_unchanged() {

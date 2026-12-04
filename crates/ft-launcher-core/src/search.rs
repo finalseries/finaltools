@@ -85,18 +85,16 @@ pub struct Hit {
     pub total: u32,
 }
 
-/// One combination of answers: bit 1 case word starts, bit 2 whole matches at the exact level, bit 3 digit
-/// runs as English text, bit 4 passing over other text. Gap-list order.
+/// One combination of answers: bit 2 whole matches at the exact level, bit 3 digit runs as English text,
+/// bit 4 passing over other text. Gap-list order.
 type Combo = u8;
-const CASE: Combo = 2;
 const WHOLE_EXACT: Combo = 4;
 const DIGITS: Combo = 8;
 const PASS_OVER: Combo = 16;
-const RULE_BITS: Combo = CASE | DIGITS | PASS_OVER;
+const RULE_BITS: Combo = DIGITS | PASS_OVER;
 
 fn rules_of(c: Combo) -> Rules {
     Rules {
-        case_word_starts: c & CASE != 0,
         digit_words: c & DIGITS != 0,
         pass_over: c & PASS_OVER != 0,
     }
@@ -129,7 +127,7 @@ impl Found {
 
 /// A digit word followed by a letter word: the digits answer moves the letter word's initial.
 fn digit_word_between(n: &IndexedName) -> bool {
-    let starts = |c: &&crate::name::Ch| c.word_start || c.case_start;
+    let starts = |c: &&crate::name::Ch| c.word_start;
     let mut digit_seen = false;
     for c in n.chars.iter().filter(starts) {
         match c.class {
@@ -145,9 +143,6 @@ fn find(q: &Query, item: &SearchItem, matcher: &mut Matcher) -> Found {
     let mut may = 0;
     let has_digit = q.chars.iter().any(|c| c.is_numeric());
     for n in item.names() {
-        if n.has_case_start() {
-            may |= CASE;
-        }
         // Without a digit in Q, digits matter only by moving a later word's initial.
         if n.has_digit() && (has_digit || digit_word_between(n)) {
             may |= DIGITS;
@@ -224,7 +219,7 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
             }
             sub = (sub - 1) & active;
         }
-        for bit in [CASE, WHOLE_EXACT, DIGITS, PASS_OVER] {
+        for bit in [WHOLE_EXACT, DIGITS, PASS_OVER] {
             if active & bit != 0 && outcomes.iter().any(|(c, o)| c & bit == 0 && outcomes[&(c | bit)] != *o) {
                 stop_for(bit);
             }
@@ -246,16 +241,10 @@ pub fn compare(a: &Hit, b: &Hit) -> Ordering {
 
 fn stop_for(bit: Combo) {
     match bit {
-        CASE => stop_case_word_starts(),
         WHOLE_EXACT => stop_whole_name_level(),
         DIGITS => stop_digit_words(),
         _ => stop_pass_over(),
     }
-}
-
-/// Open question: whether a case change or a letter-digit change starts an English word.
-fn stop_case_word_starts() {
-    todo!("GAP-03")
 }
 
 /// Open question: the REQ-55 level of a whole-name match that needs space removal or readings.

@@ -22,12 +22,11 @@ pub struct Ch {
     /// The folded form (REQ-41); several characters for some letters.
     pub folded: Box<[char]>,
     pub class: Class,
-    /// A letter or digit whose previous displayed character is not a letter or digit outside Han text: white
-    /// space, a symbol, a Han character or nothing.
+    /// A letter or digit that starts an English word: its previous displayed character is not a letter or
+    /// digit outside Han text (white space, a symbol, a Han character or nothing), or, inside one run of
+    /// letters and digits, it is an upper-case letter after a lower-case one, or a letter after a digit or a
+    /// digit after a letter (the code owner's answer of 2026-12-04). Upper case after upper case is not.
     pub word_start: bool,
-    /// A lower-to-upper or letter-digit change inside a run of letters and digits. A word start only under
-    /// one answer of an open question.
-    pub case_start: bool,
 }
 
 impl Ch {
@@ -93,12 +92,12 @@ impl IndexedName {
             };
             let alnum = matches!(class, Class::Letter | Class::Digit);
             let prev_alnum = i > 0 && is_alnum(i - 1);
-            let word_start = alnum && !prev_alnum;
-            let case_start = alnum && prev_alnum && {
-                let p = chars[i - 1];
-                (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() != c.is_alphabetic())
-            };
-            out.push(Ch { src, folded: buf.as_slice().into(), class, word_start, case_start });
+            let word_start = alnum
+                && (!prev_alnum || {
+                    let p = chars[i - 1];
+                    (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() != c.is_alphabetic())
+                });
+            out.push(Ch { src, folded: buf.as_slice().into(), class, word_start });
         }
         IndexedName {
             display: display.into(),
@@ -112,10 +111,6 @@ impl IndexedName {
 
     pub fn has_han(&self) -> bool {
         self.chars.iter().any(Ch::is_han)
-    }
-
-    pub fn has_case_start(&self) -> bool {
-        self.chars.iter().any(|c| c.case_start)
     }
 
     pub fn has_digit(&self) -> bool {
