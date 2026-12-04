@@ -54,6 +54,26 @@ fn case_and_letter_digit_changes_start_words() {
     assert_eq!(form("xh", "XMLHttpRequest"), None, "upper case after upper case starts no word");
 }
 
+/// A run of digits is a word: its first digit is its initial (REQ-43), and a mixed form (REQ-46) gives it
+/// as written.
+#[test]
+fn a_digit_run_is_a_word() {
+    assert_eq!(word_starts("Visual Studio 2022"), "VS2");
+    assert_eq!(form("vs2", "Visual Studio 2022"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("vs", "Visual Studio 2022"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("vs20", "Visual Studio 2022"), None, "only the first digit is the initial");
+    assert_eq!(form("o3", "Office 365"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("w1p", "Win10Pro"), Some((Form::WordInitials, 0)));
+    assert_eq!(form("wp", "Win10Pro"), None, "the digit word's initial is not skipped");
+    assert_eq!(form("2g", "2048 Game"), Some((Form::WordInitials, 0)), "a name may start with a digit word");
+    // Mixed forms: the digits as written, the Han run as full readings or as reading initials.
+    assert_eq!(form("weixin2", "微信2"), Some((Form::Mixed, 0)));
+    assert_eq!(form("wx2", "微信2"), Some((Form::Mixed, 0)));
+    assert_eq!(form("wx2", "微信 2"), Some((Form::Mixed, 0)));
+    assert_eq!(form("qq2026yy", "QQ2026音乐"), Some((Form::Mixed, 0)));
+    assert_eq!(form("wx", "微信2"), Some((Form::ReadingInitials, 0)), "reading initials stop at the digits");
+}
+
 /// Readings the standard spelling writes with `u` (ju, qu, xu, yu) match `u` as before and nothing else.
 #[test]
 fn readings_written_with_u_are_unchanged() {

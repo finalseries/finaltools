@@ -25,14 +25,11 @@ use crate::text::Query;
 /// answer of each question that could matter for a name and stops when the visible result would change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rules {
-    /// A run of digits counts as English text: a word whose initial is its first digit, and text a mixed
-    /// form gives as written.
-    pub digit_words: bool,
     /// A match through initials or readings passes over text between the words or Han characters it uses.
     pub pass_over: bool,
 }
 
-pub const DETERMINED: Rules = Rules { digit_words: false, pass_over: false };
+pub const DETERMINED: Rules = Rules { pass_over: false };
 
 /// REQ-55 levels, best first. `InitialsFromStart` sits between the spec's prefix and inner levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -138,7 +135,7 @@ impl Matcher {
             word_initials(q, name, rules),
             self.readings(q, name, rules),
             reading_initials(q, name, rules),
-            self.mixed(q, name, rules),
+            self.mixed(q, name),
         ];
         candidates.into_iter().flatten().min_by_key(|m| (m.tier, m.alt, m.jumps, m.start))
     }
@@ -204,8 +201,8 @@ impl Matcher {
 
     /// REQ-46: the whole of a mixed name, each Han run as full readings or as reading initials, the other
     /// text as written.
-    fn mixed(&mut self, q: &Query, name: &IndexedName, rules: Rules) -> Option<Match> {
-        let parts = mixed_parts(name, rules)?;
+    fn mixed(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
+        let parts = mixed_parts(name)?;
         let qc = &q.chars;
         let m = qc.len();
         // State index: query position * 2 + 1 when every Han run so far used full readings.
@@ -310,10 +307,11 @@ fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
     })
 }
 
-/// The initials of N's English words, when N starts with one (REQ-43). A symbol is never an initial.
+/// The initials of N's English words, when N starts with one (REQ-43). A symbol is never an initial. A run
+/// of digits is a word whose initial is its first digit (the code owner's answer of 2026-12-04).
 pub fn word_initials_of(name: &IndexedName, rules: Rules) -> Vec<(char, u32)> {
     let starts = |c: &Ch| c.word_start;
-    let has_initial = |c: &Ch| c.class == Class::Letter || (rules.digit_words && c.class == Class::Digit);
+    let has_initial = |c: &Ch| matches!(c.class, Class::Letter | Class::Digit);
     let mut out = Vec::new();
     if !name.chars.first().is_some_and(|c| starts(c) && has_initial(c)) {
         return out;
@@ -406,14 +404,11 @@ enum Part<'a> {
     Han(Vec<&'a Ch>),
 }
 
-/// The runs of a mixed name (REQ-46): Han text and English text both present. Digits count as English text
-/// only under one answer of an open question; a name with digits has no mixed form under the other.
-fn mixed_parts(name: &IndexedName, rules: Rules) -> Option<Vec<Part<'_>>> {
-    let english = |c: &Ch| c.class == Class::Letter || (rules.digit_words && c.class == Class::Digit);
+/// The runs of a mixed name (REQ-46): Han text and English text both present. Digits are English text,
+/// given as written (the code owner's answer of 2026-12-04).
+fn mixed_parts(name: &IndexedName) -> Option<Vec<Part<'_>>> {
+    let english = |c: &Ch| matches!(c.class, Class::Letter | Class::Digit);
     if !name.has_han() || !name.chars.iter().any(english) {
-        return None;
-    }
-    if !rules.digit_words && name.has_digit() {
         return None;
     }
     let mut parts: Vec<Part> = Vec::new();

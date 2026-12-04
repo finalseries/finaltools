@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::catalog::{user_entry, CatalogSnapshot, Entry, EntryKey};
 use crate::matcher::{Match, Matcher, Rules, Tier};
-use crate::name::{Class, IndexedName};
+use crate::name::IndexedName;
 use crate::text::Query;
 use crate::user::{History, UserData};
 
@@ -85,17 +85,15 @@ pub struct Hit {
     pub total: u32,
 }
 
-/// One combination of answers: bit 2 whole matches at the exact level, bit 3 digit runs as English text,
-/// bit 4 passing over other text. Gap-list order.
+/// One combination of answers: bit 2 whole matches at the exact level, bit 4 passing over other text.
+/// Gap-list order.
 type Combo = u8;
 const WHOLE_EXACT: Combo = 4;
-const DIGITS: Combo = 8;
 const PASS_OVER: Combo = 16;
-const RULE_BITS: Combo = DIGITS | PASS_OVER;
+const RULE_BITS: Combo = PASS_OVER;
 
 fn rules_of(c: Combo) -> Rules {
     Rules {
-        digit_words: c & DIGITS != 0,
         pass_over: c & PASS_OVER != 0,
     }
 }
@@ -125,28 +123,9 @@ impl Found {
     }
 }
 
-/// A digit word followed by a letter word: the digits answer moves the letter word's initial.
-fn digit_word_between(n: &IndexedName) -> bool {
-    let starts = |c: &&crate::name::Ch| c.word_start;
-    let mut digit_seen = false;
-    for c in n.chars.iter().filter(starts) {
-        match c.class {
-            Class::Digit => digit_seen = true,
-            Class::Letter if digit_seen => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn find(q: &Query, item: &SearchItem, matcher: &mut Matcher) -> Found {
     let mut may = 0;
-    let has_digit = q.chars.iter().any(|c| c.is_numeric());
     for n in item.names() {
-        // Without a digit in Q, digits matter only by moving a later word's initial.
-        if n.has_digit() && (has_digit || digit_word_between(n)) {
-            may |= DIGITS;
-        }
         if n.has_mixed_scripts() {
             may |= PASS_OVER;
         }
@@ -219,7 +198,7 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
             }
             sub = (sub - 1) & active;
         }
-        for bit in [WHOLE_EXACT, DIGITS, PASS_OVER] {
+        for bit in [WHOLE_EXACT, PASS_OVER] {
             if active & bit != 0 && outcomes.iter().any(|(c, o)| c & bit == 0 && outcomes[&(c | bit)] != *o) {
                 stop_for(bit);
             }
@@ -242,7 +221,6 @@ pub fn compare(a: &Hit, b: &Hit) -> Ordering {
 fn stop_for(bit: Combo) {
     match bit {
         WHOLE_EXACT => stop_whole_name_level(),
-        DIGITS => stop_digit_words(),
         _ => stop_pass_over(),
     }
 }
@@ -250,11 +228,6 @@ fn stop_for(bit: Combo) {
 /// Open question: the REQ-55 level of a whole-name match that needs space removal or readings.
 fn stop_whole_name_level() {
     todo!("GAP-06")
-}
-
-/// Open question: whether a run of digits counts as English text.
-fn stop_digit_words() {
-    todo!("GAP-13")
 }
 
 /// Open question: whether a match through initials or readings passes over other text.
