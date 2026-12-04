@@ -204,6 +204,90 @@ struct Layout {
     monitors: Vec<LayoutMonitor>,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+struct CatName {
+    id: String,
+    name: String,
+}
+
+/// The 4.12 catalog CAT-C. It gives names only; every target is an executable file that exists, so each row
+/// gets one of its own. Fails when the parse finds fewer rows than the block has.
+pub fn cat_c() -> Vec<CatRow> {
+    let block = json_block(section("### 4.12 "));
+    let rows: Vec<CatName> = serde_json::from_str(block).expect("CAT-C parses");
+    let raw = block.lines().filter(|l| l.contains("\"id\":")).count();
+    assert_eq!(rows.len(), raw, "CAT-C rows parsed vs rows in the spec");
+    assert!(!rows.is_empty());
+    rows.into_iter().map(|r| CatRow { target: format!(r"C:\Apps\{}\{}.exe", r.id, r.id), id: r.id, name: r.name }).collect()
+}
+
+/// Catalog ids of CAT-A or CAT-C in a cell, in order: "C06, C12", "C13 在 C14 之前", "A02, A10".
+fn cat_ids(cell: &str) -> Vec<String> {
+    cell.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() > 1 && (w.starts_with('A') || w.starts_with('C')) && w[1..].bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub enum XExpect {
+    /// The rows that must and must not be among the results.
+    Members { must: Vec<String>, must_not: Vec<String> },
+    /// `first` comes before `then`.
+    Order { first: String, then: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct XRow {
+    pub id: String,
+    pub query: String,
+    pub expect: XExpect,
+}
+
+impl XRow {
+    /// The catalog the row runs on: CAT-A when it names CAT-A rows (X-31 to X-34), otherwise CAT-C.
+    pub fn catalog(&self) -> Vec<CatRow> {
+        let ids = match &self.expect {
+            XExpect::Members { must, must_not } => must.iter().chain(must_not).cloned().collect::<Vec<_>>(),
+            XExpect::Order { first, then } => vec![first.clone(), then.clone()],
+        };
+        assert!(!ids.is_empty(), "{}: names rows", self.id);
+        if ids.iter().all(|i| i.starts_with('A')) {
+            cat_a()
+        } else {
+            assert!(ids.iter().all(|i| i.starts_with('C')), "{}: one catalog", self.id);
+            cat_c()
+        }
+    }
+}
+
+/// The 4.12 tables: membership rows have five cells, order rows four. Every row must parse; the count must
+/// equal the rows in the section.
+pub fn x_rows() -> Vec<XRow> {
+    let rows: Vec<XRow> = table_rows(section("### 4.12 "), "| X-")
+        .into_iter()
+        .map(|c| {
+            let query = code(c[1]);
+            let expect = match c.len() {
+                5 => XExpect::Members { must: cat_ids(c[2]), must_not: cat_ids(c[3]) },
+                4 => {
+                    let ids = cat_ids(c[2]);
+                    assert!(ids.len() == 2 && c[2].contains("之前"), "order cell {:?}", c[2]);
+                    XExpect::Order { first: ids[0].clone(), then: ids[1].clone() }
+                }
+                n => panic!("X row has {n} cells: {c:?}"),
+            };
+            XRow { id: c[0].to_string(), query, expect }
+        })
+        .collect();
+    assert!(rows.len() >= 34, "4.12 has at least X-01 to X-34");
+    rows
+}
+
+pub fn x_row(id: &str) -> XRow {
+    x_rows().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("{id} is not in the spec"))
+}
+
 /// LAYOUT-1 from 4.8.
 pub fn layout_1() -> Vec<LayoutMonitor> {
     let l: Layout = serde_json::from_str(json_block(section("### 4.8 "))).expect("LAYOUT-1 parses");

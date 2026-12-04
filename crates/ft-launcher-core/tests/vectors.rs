@@ -9,10 +9,11 @@ use common::*;
 use ft_launcher_core::catalog::{
     CatalogBuilder, Entry, EntryKey, LaunchTarget, RawItem, RawTarget, ScanOutcome, SourceHealth, SourceId, SOURCES,
 };
-use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, Placement, PointPx, WIDTH_DIP};
+use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data};
+use ft_launcher_core::placement::{place, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, WIDTH_DIP};
 use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Section, Status};
-use ft_launcher_core::settings::{InputRetention, SummonPosition};
-use ft_launcher_core::user::LEARN_AFTER;
+use ft_launcher_core::settings::{InputRetention, Settings, SummonPosition};
+use ft_launcher_core::user::{UserData, LEARN_AFTER};
 
 // ---- 4.3 match and highlight tables -------------------------------------------------------------------------
 
@@ -310,6 +311,175 @@ fn scanned_builder(items: &[RawItem]) -> CatalogBuilder {
         b.apply(s, ScanOutcome::Ok(items.iter().filter(|i| i.source == s).cloned().collect()));
     }
     b
+}
+
+
+// ---- 4.12 matching on CAT-C, and the start rule on CAT-A ---------------------------------------------------
+
+fn check_x(id: &str) {
+    let row = x_row(id);
+    let mut h = Harness::with_rows(row.catalog());
+    let got = h.search(&row.query);
+    match &row.expect {
+        XExpect::Members { must, must_not } => {
+            for m in must {
+                assert!(got.contains(m), "{id}: {m} missing from {got:?}");
+            }
+            for m in must_not {
+                assert!(!got.contains(m), "{id}: {m} must not be in {got:?}");
+            }
+        }
+        XExpect::Order { first, then } => assert!(pos(&got, first) < pos(&got, then), "{id}: {first} before {then} in {got:?}"),
+    }
+}
+
+// ---- 4.13 entry behaviour ---------------------------------------------------------------------------------
+
+/// Hides the window if it is shown, summons it and clears the input: the pinned and recent areas as a user
+/// sees them right after a summon.
+fn summoned_empty(h: &mut Harness) -> (Vec<String>, Vec<String>) {
+    if h.s.visible() {
+        h.ev(Event::Deactivated);
+    }
+    h.summon();
+    h.ev(Event::TextChanged(String::new()));
+    (h.labels(Section::Pinned), h.labels(Section::Recent))
+}
+
+const WEEKLY: &str = "D:\\资料\\周报.txt";
+const WEEKLY_NAME: &str = "周报.txt";
+/// N-05 and N-06: Y is a prefix hit for 周报, X an inner one.
+const Y_PATH: &str = "D:\\资料\\周报表.txt";
+const Y_NAME: &str = "周报表.txt";
+const X_PATH: &str = "D:\\资料\\月度周报.txt";
+const X_NAME: &str = "月度周报.txt";
+
+fn add_item(h: &mut Harness, path: &str, is_dir: bool) {
+    h.ev(Event::Command(Command::AddUserItem { path: path.into(), is_dir }));
+}
+
+/// N-02: two shortcuts named Foo to `C:\Apps\Foo\foo.exe`. Returns the shortcut file the single entry
+/// launches, by Enter and by run as administrator, after checking there is exactly one row.
+fn merged_launch(items: Vec<RawItem>, case: &str) -> String {
+    let catalog = snapshot(items);
+    assert_eq!(named(&catalog.entries, "Foo").len(), 1, "{case}: one entry");
+    let mut h = Harness::new(Vec::new(), catalog, Default::default(), Default::default(), one_monitor());
+    assert_eq!(h.search("foo"), vec!["Foo".to_string()], "{case}: one row");
+    let (_, open) = launch_of(&h.enter_on("Foo"));
+    h.type_text("foo");
+    let (_, admin) = launch_of(&h.choose("Foo", MenuItem::RunAsAdmin));
+    match (open, admin) {
+        (LaunchRequest::Open(LaunchTarget::ShellFile { file, working_dir: None }), LaunchRequest::RunAsAdmin(LaunchTarget::ShellFile { file: f2, working_dir: None })) => {
+            assert_eq!(file, f2, "{case}: Enter and run as administrator launch the same shortcut");
+            file
+        }
+        other => panic!("{case}: {other:?}"),
+    }
+}
+
+fn foo_lnk(source: SourceId, file: &str, arguments: &str, working_dir: &str) -> RawItem {
+    RawItem {
+        source,
+        file: Some(file.into()),
+        display_name: "Foo".into(),
+        target: RawTarget::File { path: "C:\\Apps\\Foo\\foo.exe".into(), arguments: arguments.into(), working_dir: working_dir.into() },
+    }
+}
+
+/// The arguments and start directory the launched shortcut carries.
+fn carried(items: &[RawItem], file: &str) -> (String, String) {
+    items
+        .iter()
+        .find(|i| i.file.as_deref() == Some(file))
+        .map(|i| match &i.target {
+            RawTarget::File { arguments, working_dir, .. } => (arguments.clone(), working_dir.clone()),
+            t => panic!("{t:?}"),
+        })
+        .unwrap_or_else(|| panic!("{file} is one of the shortcuts"))
+}
+
+/// Runs N-02 for one row: 甲 then 乙 and 乙 then 甲 in the scan, so the scan order cannot decide.
+fn n_02_case(case: &str, jia: RawItem, yi: RawItem) -> (String, (String, String)) {
+    let a = merged_launch(vec![jia.clone(), yi.clone()], case);
+    let b = merged_launch(vec![yi.clone(), jia.clone()], case);
+    assert_eq!(a, b, "{case}: the same shortcut whatever the scan order");
+    let all = [jia, yi];
+    let args = carried(&all, &a);
+    (a, args)
+}
+
+/// N-03: the item menu of the row `label` after searching `q` in `h`.
+fn menu_for(h: &mut Harness, q: &str, label: &str) -> Vec<MenuItem> {
+    h.type_text(q);
+    h.menu(label)
+}
+
+/// N-04: LAYOUT-1 with the primary monitor moved to `primary`. Windows puts the primary monitor's top left
+/// at the origin, so every monitor moves by the new primary's old origin.
+fn layout_with_primary(primary: usize) -> Vec<MonitorInfo> {
+    let base: Vec<MonitorInfo> = layout_1().iter().map(monitor_info).collect();
+    let (dx, dy) = (base[primary].bounds.left, base[primary].bounds.top);
+    let shift = |r: RectPx| RectPx { left: r.left - dx, top: r.top - dy, right: r.right - dx, bottom: r.bottom - dy };
+    base.iter()
+        .enumerate()
+        .map(|(i, m)| MonitorInfo { primary: i == primary, bounds: shift(m.bounds), work: shift(m.work), ..*m })
+        .collect()
+}
+
+/// N-04: exit and start again on `monitors`: both stores written and read back, a new session.
+fn restarted(h: &Harness, monitors: Vec<MonitorInfo>) -> Harness {
+    let settings: Settings = decode_settings(&encode_settings(h.s.settings())).expect("settings round trip");
+    let user: UserData = decode_user_data(&encode_user_data(h.s.user())).expect("user data round trip");
+    let mut n = Harness::new(h.rows.clone(), h.catalog.clone(), settings, user, monitors);
+    n.now = h.now + 1;
+    n.at = h.at;
+    n
+}
+
+fn at(monitor: usize) -> PlaceInput {
+    PlaceInput { pointer_monitor: monitor, foreground_monitor: monitor }
+}
+
+/// N-06 with K launches of X outstanding at once. With `re_add`, X is removed and added back while they are
+/// outstanding; without, the control run. Returns the recent area after they all succeed and the order for
+/// 周报.
+fn n_06_run(re_add: bool) -> (Vec<String>, Vec<String>) {
+    let mut h = Harness::cat_a();
+    h.set(|s| {
+        s.show_recents = true;
+        s.recents_limit = 1;
+    });
+    // Step 1
+    add_item(&mut h, Y_PATH, false);
+    add_item(&mut h, X_PATH, false);
+    let got = h.search("周报");
+    assert!(pos(&got, Y_NAME) < pos(&got, X_NAME), "N-06 step 1: {got:?}");
+    // Step 2: K opens of X, each one still outstanding when the next starts.
+    let mut tickets = Vec::new();
+    for n in 0..LEARN_AFTER {
+        h.type_text("周报");
+        let fx = h.enter_on(X_NAME);
+        assert!(fx.contains(&Effect::Hide { restore_previous: false }), "N-06 step 2, open {n}: {fx:?}");
+        assert!(!h.s.visible(), "N-06 step 2, open {n}: hidden");
+        tickets.push(launch_of(&fx).0);
+    }
+    assert_eq!(tickets.len(), LEARN_AFTER as usize);
+    assert!(h.s.user().recents.is_empty() && h.s.user().history.totals.is_empty(), "nothing is recorded while they are outstanding");
+    // Step 3
+    if re_add {
+        h.search("周报");
+        h.choose(X_NAME, MenuItem::RemoveUserItem);
+        add_item(&mut h, X_PATH, false);
+        assert!(h.search("周报").contains(&X_NAME.to_string()), "N-06 step 3: the item added back is found");
+    }
+    // Step 4: every outstanding open succeeds.
+    for t in tickets {
+        h.finish(t, LaunchOutcome::Started);
+    }
+    let (_, recent) = summoned_empty(&mut h);
+    // Step 5
+    let order = h.search("周报");
+    (recent, order)
 }
 
 macro_rules! vectors {
@@ -941,6 +1111,246 @@ vectors! {
         s.handle(5, Event::CatalogReady(Arc::new(b.build())));
         assert_eq!(names(&s), vec!["计算器".to_string()], "the rest is searchable once ready");
     }
+
+    // 4.12
+    x_01 { check_x("X-01") }
+    x_02 { check_x("X-02") }
+    x_03 { check_x("X-03") }
+    x_04 { check_x("X-04") }
+    x_05 { check_x("X-05") }
+    x_06 { check_x("X-06") }
+    x_07 { check_x("X-07") }
+    x_08 { check_x("X-08") }
+    x_09 { check_x("X-09") }
+    x_10 { check_x("X-10") }
+    x_11 { check_x("X-11") }
+    x_12 { check_x("X-12") }
+    x_13 { check_x("X-13") }
+    x_14 { check_x("X-14") }
+    x_15 { check_x("X-15") }
+    x_16 { check_x("X-16") }
+    x_17 { check_x("X-17") }
+    x_18 { check_x("X-18") }
+    x_19 { check_x("X-19") }
+    x_20 { check_x("X-20") }
+    x_21 { check_x("X-21") }
+    x_22 { check_x("X-22") }
+    x_23 { check_x("X-23") }
+    x_24 { check_x("X-24") }
+    x_25 { check_x("X-25") }
+    x_26 { check_x("X-26") }
+    x_27 { check_x("X-27") }
+    x_28 { check_x("X-28") }
+    x_29 { check_x("X-29") }
+    x_30 {
+        // The premise: the reading data lists xing first for 行, and 行者 is not in the word table.
+        assert_eq!(ft_launcher_core::reading::readings('行').first(), Some(&"xing"));
+        check_x("X-30")
+    }
+    x_31 { check_x("X-31") }
+    x_32 { check_x("X-32") }
+    x_33 { check_x("X-33") }
+    x_34 { check_x("X-34") }
+
+    // 4.13
+    n_01 {
+        let mut h = Harness::cat_a();
+        // The smallest limits the vector allows, so the limits cannot hide a wrong order.
+        h.set(|s| {
+            s.show_recents = true;
+            s.pinned_limit = 2;
+            s.recents_limit = 1;
+        });
+        add_item(&mut h, WEEKLY, false);
+        // Step 1: pin A08, then F; open A01.
+        h.type_text("chrome");
+        h.choose("A08", MenuItem::Pin);
+        h.type_text("周报");
+        h.choose(WEEKLY_NAME, MenuItem::Pin);
+        h.open("wx", "A01");
+        assert_eq!(summoned_empty(&mut h), (strs(&["A08", WEEKLY_NAME]), strs(&["A01"])), "N-01 step 1");
+        // Step 2
+        h.set(|s| s.search_local_apps = false);
+        let (pinned, recent) = summoned_empty(&mut h);
+        assert_eq!(pinned, strs(&[WEEKLY_NAME]), "N-01 step 2 pinned");
+        assert!(!recent.contains(&"A01".to_string()), "N-01 step 2 recent: {recent:?}");
+        // Step 3
+        h.set(|s| s.search_local_apps = true);
+        assert_eq!(summoned_empty(&mut h), (strs(&["A08", WEEKLY_NAME]), strs(&["A01"])), "N-01 step 3");
+    }
+    n_02a {
+        let jia = foo_lnk(SourceId::StartMenuUser, "C:\\Menu\\Foo.lnk", "--a", "D:\\A");
+        let yi = foo_lnk(SourceId::DesktopCommon, "C:\\Users\\Public\\Desktop\\Foo.lnk", "--b", "D:\\B");
+        let (file, carried) = n_02_case("N-02a", jia, yi);
+        assert_eq!(file, "C:\\Menu\\Foo.lnk");
+        assert_eq!(carried, ("--a".to_string(), "D:\\A".to_string()));
+    }
+    n_02b {
+        let jia = foo_lnk(SourceId::StartMenuCommon, "C:\\ProgramData\\Menu\\Foo.lnk", "--a", "");
+        let yi = foo_lnk(SourceId::DesktopUser, "C:\\Users\\U\\Desktop\\Foo.lnk", "--b", "");
+        let (file, carried) = n_02_case("N-02b", jia, yi);
+        assert_eq!(file, "C:\\ProgramData\\Menu\\Foo.lnk");
+        assert_eq!(carried.0, "--a");
+    }
+    n_02c {
+        let jia = foo_lnk(SourceId::DesktopUser, "C:\\Users\\U\\Desktop\\Foo.lnk", "--a", "");
+        let yi = foo_lnk(SourceId::DesktopCommon, "C:\\Users\\Public\\Desktop\\Foo.lnk", "--b", "");
+        let (file, carried) = n_02_case("N-02c", jia, yi);
+        assert_eq!(file, "C:\\Users\\U\\Desktop\\Foo.lnk");
+        assert_eq!(carried.0, "--a");
+    }
+    n_02d {
+        let jia = foo_lnk(SourceId::StartMenuUser, "C:\\Menu\\甲\\Foo.lnk", "--a", "");
+        let yi = foo_lnk(SourceId::StartMenuUser, "C:\\Menu\\乙\\Foo.lnk", "--b", "");
+        let (file, _) = n_02_case("N-02d", jia.clone(), yi.clone());
+        // The order the implementation notes give: the shortcut paths as the catalog compares them for
+        // identity, ascending. 乙 (U+4E59) sorts before 甲 (U+7532).
+        assert_eq!(file, "C:\\Menu\\乙\\Foo.lnk");
+        // Scanned again and after a restart: the same shortcut.
+        for _ in 0..3 {
+            assert_eq!(merged_launch(vec![jia.clone(), yi.clone()], "N-02d again"), file);
+        }
+        let catalog = snapshot(vec![jia, yi]);
+        let mut h = Harness::new(Vec::new(), catalog, Default::default(), Default::default(), one_monitor()).restart();
+        h.type_text("foo");
+        assert_eq!(launch_of(&h.enter_on("Foo")).1, LaunchRequest::Open(LaunchTarget::ShellFile { file, working_dir: None }));
+    }
+    n_03a {
+        let mut h = Harness::new(Vec::new(), snapshot(vec![lnk(UM, "C:\\Menu\\run.lnk", "C:\\Tools\\run.bat")]), Default::default(), Default::default(), one_monitor());
+        assert!(menu_for(&mut h, "run", "run").contains(&MenuItem::RunAsAdmin));
+    }
+    n_03b {
+        let mut h = Harness::new(Vec::new(), snapshot(vec![lnk(UM, "C:\\Menu\\OLD.lnk", "C:\\Tools\\OLD.COM")]), Default::default(), Default::default(), one_monitor());
+        assert!(menu_for(&mut h, "old", "OLD").contains(&MenuItem::RunAsAdmin));
+    }
+    n_03c {
+        let mut h = Harness::cat_a();
+        add_item(&mut h, "C:\\Tools\\job.cmd", false);
+        assert!(menu_for(&mut h, "job", "job.cmd").contains(&MenuItem::RunAsAdmin));
+    }
+    n_03d {
+        let mut h = Harness::cat_a();
+        add_item(&mut h, "C:\\Tools\\job.cmd", false);
+        h.type_text("job");
+        let (_, req) = launch_of(&h.enter_on("job.cmd"));
+        assert_eq!(req, LaunchRequest::Open(LaunchTarget::ShellFile { file: "C:\\Tools\\job.cmd".into(), working_dir: Some("C:\\Tools".into()) }));
+    }
+    n_03e {
+        let mut h = Harness::cat_a();
+        assert!(!menu_for(&mut h, "jsq", "A07").contains(&MenuItem::RunAsAdmin));
+    }
+    n_03f {
+        // SRC-07's entry: 某游戏.url on the desktop, a protocol address with a registered handler.
+        let mut h = Harness::new(Vec::new(), snapshot(vec![url(DT, "C:\\Desk\\某游戏.url", "gamehub://run/12345", true)]), Default::default(), Default::default(), one_monitor());
+        let items = menu_for(&mut h, "某游戏", "某游戏");
+        assert!(!items.contains(&MenuItem::RunAsAdmin), "{items:?}");
+        assert!(!items.contains(&MenuItem::OpenLocation), "{items:?}");
+        assert!(items.contains(&MenuItem::Pin), "{items:?}");
+        h.choose("某游戏", MenuItem::Pin);
+        assert_eq!(summoned_empty(&mut h).0, strs(&["某游戏"]), "pinning takes effect");
+    }
+    n_03g {
+        let mut h = Harness::cat_a();
+        add_item(&mut h, WEEKLY, false);
+        add_item(&mut h, "D:\\资料", true);
+        assert!(!menu_for(&mut h, "周报", WEEKLY_NAME).contains(&MenuItem::RunAsAdmin));
+        assert!(!menu_for(&mut h, "资料", "资料").contains(&MenuItem::RunAsAdmin));
+    }
+    n_04 {
+        let m = layout_with_primary(0);
+        let settings = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
+        let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, UserData::default(), m.clone());
+        let same = |p: &Placement, q: &Placement| (p.monitor, p.x, p.y, p.width, p.dpi) == (q.monitor, q.x, q.y, q.width, q.dpi);
+        // Step 1: pointer on M1.
+        h.at = at(0);
+        let p1 = shown(&h.summon());
+        let primary_mode = place(SummonPosition::PrimaryMonitor, at(0), None, &m);
+        assert!(same(&p1, &primary_mode), "N-04 step 1: {p1:?} vs {primary_mode:?}");
+        assert_eq!(p1.monitor, 0);
+        assert_placed(&p1, &m[0], true);
+        // Step 2: pointer on M2.
+        h.ev(Event::Deactivated);
+        h.at = at(1);
+        let p2 = shown(&h.summon());
+        assert!(same(&p2, &p1), "N-04 step 2: {p2:?}");
+        // Step 3: M2 becomes the primary monitor while running.
+        h.ev(Event::Deactivated);
+        let m2 = layout_with_primary(1);
+        h.ev(Event::MonitorsChanged(m2.clone()));
+        let p3 = shown(&h.summon());
+        let primary_mode = place(SummonPosition::PrimaryMonitor, h.at, None, &m2);
+        assert!(same(&p3, &primary_mode), "N-04 step 3: {p3:?} vs {primary_mode:?}");
+        assert_eq!(p3.monitor, 1);
+        assert_placed(&p3, &m2[1], true);
+        assert_eq!(h.s.user().remembered_position, None, "nothing remembered before a drag");
+        // Step 4: exit, M1 primary again (M2 still connected), start, summon.
+        h.ev(Event::Deactivated);
+        let mut h = restarted(&h, layout_with_primary(0));
+        let p4 = shown(&h.summon());
+        assert!(same(&p4, &p1), "N-04 step 4: {p4:?} vs step 1 {p1:?}");
+        // Step 5: drag to a spot of M1's work area that shows the window whole and is not centred.
+        let drop = PointPx { x: m[0].work.left + 100, y: m[0].work.top + 80 };
+        assert_ne!((drop.x, drop.y), (p1.x, p1.y));
+        h.ev(Event::DragEnded { top_left: drop, monitor: 0 });
+        h.ev(Event::Deactivated);
+        let p5 = shown(&h.summon());
+        assert_eq!((p5.monitor, p5.x, p5.y), (0, drop.x, drop.y), "N-04 step 5");
+        assert_placed(&p5, &m[0], false);
+        // Step 6: exit and start again.
+        h.ev(Event::Deactivated);
+        let mut h = restarted(&h, layout_with_primary(0));
+        let p6 = shown(&h.summon());
+        assert_eq!((p6.monitor, p6.x, p6.y), (0, drop.x, drop.y), "N-04 step 6");
+    }
+    n_05 {
+        let mut h = Harness::cat_a();
+        h.set(|s| {
+            s.show_recents = true;
+            s.pinned_limit = 1;
+            s.recents_limit = 1;
+        });
+        // Step 1
+        add_item(&mut h, Y_PATH, false);
+        add_item(&mut h, X_PATH, false);
+        let x = EntryKey::for_user_item(X_PATH);
+        h.ev(Event::Command(Command::AddAlias { key: x.clone(), alias: "汇总".into() }));
+        h.search("周报");
+        h.choose(X_NAME, MenuItem::Pin);
+        let got = h.search("周报");
+        assert!(pos(&got, Y_NAME) < pos(&got, X_NAME), "N-05 step 1: {got:?}");
+        assert!(h.search("hz").contains(&X_NAME.to_string()), "N-05 step 1: hz");
+        assert!(summoned_empty(&mut h).0.contains(&X_NAME.to_string()), "N-05 step 1: pinned");
+        // Step 2
+        for _ in 0..LEARN_AFTER {
+            h.open("周报", X_NAME);
+        }
+        let got = h.search("周报");
+        assert!(pos(&got, X_NAME) < pos(&got, Y_NAME), "N-05 step 2: {got:?}");
+        // Step 3
+        h.search("周报");
+        h.choose(X_NAME, MenuItem::RemoveUserItem);
+        assert!(!h.search("周报").contains(&X_NAME.to_string()), "N-05 step 3: 周报");
+        assert!(!h.search("hz").contains(&X_NAME.to_string()), "N-05 step 3: hz");
+        let (pinned, recent) = summoned_empty(&mut h);
+        assert!(!pinned.contains(&X_NAME.to_string()) && !recent.contains(&X_NAME.to_string()), "N-05 step 3: {pinned:?} {recent:?}");
+        // Step 4
+        add_item(&mut h, X_PATH, false);
+        let got = h.search("周报");
+        assert!(pos(&got, Y_NAME) < pos(&got, X_NAME), "N-05 step 4: {got:?}");
+        assert!(!h.search("hz").contains(&X_NAME.to_string()), "N-05 step 4: hz");
+        assert!(!h.search("汇总").contains(&X_NAME.to_string()), "N-05 step 4: 汇总");
+        let (pinned, recent) = summoned_empty(&mut h);
+        assert!(!pinned.contains(&X_NAME.to_string()) && !recent.contains(&X_NAME.to_string()), "N-05 step 4: {pinned:?} {recent:?}");
+    }
+    n_06 {
+        let (recent, order) = n_06_run(true);
+        assert!(!recent.contains(&X_NAME.to_string()), "N-06 step 4: {recent:?}");
+        assert!(pos(&order, Y_NAME) < pos(&order, X_NAME), "N-06 step 5: {order:?}");
+        // The control run: no removal, the same outstanding opens.
+        let (recent, order) = n_06_run(false);
+        assert!(recent.contains(&X_NAME.to_string()), "N-06 control, step 4: {recent:?}");
+        assert!(pos(&order, X_NAME) < pos(&order, Y_NAME), "N-06 control, step 5: {order:?}");
+    }
 }
 
 fn findable_snapshot(b: &CatalogBuilder, q: &str) -> Vec<String> {
@@ -957,4 +1367,23 @@ fn every_match_and_highlight_row_has_a_test() {
     let h: Vec<String> = h_rows().into_iter().map(|r| r.id).collect();
     assert_eq!(m, (1..=tested_m).map(|i| format!("M-{i:02}")).collect::<Vec<_>>());
     assert_eq!(h, (1..=tested_h).map(|i| format!("H-{i:02}")).collect::<Vec<_>>());
+}
+
+/// Every id in the 4.12 tables has a test above.
+#[test]
+fn every_section_4_12_row_has_a_test() {
+    let tested = 34;
+    let x: Vec<String> = x_rows().into_iter().map(|r| r.id).collect();
+    assert_eq!(x, (1..=tested).map(|i| format!("X-{i:02}")).collect::<Vec<_>>());
+}
+
+/// Every vector id of 4.13 has a test above.
+#[test]
+fn every_section_4_13_vector_has_a_test() {
+    let text = section("### 4.13 ");
+    let mut ids: Vec<&str> = text.match_indices("N-0").map(|(i, _)| &text[i..]).map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap()).collect();
+    ids.sort();
+    ids.dedup();
+    let tested = ["N-01", "N-02", "N-02a", "N-02b", "N-02c", "N-02d", "N-03", "N-03a", "N-03b", "N-03c", "N-03d", "N-03e", "N-03f", "N-03g", "N-04", "N-05", "N-06"];
+    assert_eq!(ids, tested);
 }
