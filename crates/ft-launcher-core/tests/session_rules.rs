@@ -403,6 +403,40 @@ fn disagreeing_shortcuts_in_one_source_launch_the_one_whose_path_sorts_first() {
     }
 }
 
+/// The item menu of an entry whose target is a protocol address has no "open location" (the code owner's
+/// answer of 2026-12-04). The rest of its menu works: pin, unpin and aliases, and the entry still launches.
+/// A file entry beside it keeps "open location".
+#[test]
+fn a_protocol_entry_has_no_open_location_and_the_rest_of_its_menu_works() {
+    let rows = vec![
+        CatRow { id: "X00".into(), name: "某游戏".into(), target: "gamehub://run/12345".into() },
+        CatRow { id: "X01".into(), name: "某工具".into(), target: r"C:\Tools\tool.exe".into() },
+    ];
+    let mut h = Harness::with_rows(rows);
+    h.type_text("某游戏");
+    assert_eq!(h.menu("X00"), vec![MenuItem::Pin, MenuItem::AddAlias]);
+    // Not offered, so not acted on.
+    let fx = h.choose("X00", MenuItem::OpenLocation);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Launch { .. })), "{fx:?}");
+
+    let key = h.key_of("X00");
+    h.choose("X00", MenuItem::Pin);
+    assert!(h.s.user().pinned.contains(&key));
+    assert_eq!(h.menu("X00"), vec![MenuItem::Unpin, MenuItem::AddAlias]);
+    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "游戏".into() }));
+    assert_eq!(h.menu("X00"), vec![MenuItem::Unpin, MenuItem::AddAlias, MenuItem::RemoveAlias("游戏".into())]);
+    h.choose("X00", MenuItem::RemoveAlias("游戏".into()));
+    h.choose("X00", MenuItem::Unpin);
+    assert!(!h.s.user().pinned.contains(&key));
+    assert!(h.s.user().aliases.get(&key).is_none_or(|a| a.is_empty()));
+
+    let fx = h.enter_on("X00");
+    assert!(matches!(launched(&fx), LaunchRequest::Open(LaunchTarget::ShellFile { ref file, .. }) if file.ends_with(".url")), "{fx:?}");
+
+    h.type_text("某工具");
+    assert!(h.menu("X01").contains(&MenuItem::OpenLocation));
+}
+
 /// The source order comes before the path order: a later source's shortcut whose path sorts first is not
 /// launched.
 #[test]

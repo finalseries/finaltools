@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::catalog::{CatalogSnapshot, Entry, EntryKey, EntryKind, LaunchTarget, TargetClass};
+use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
 use crate::search::{search, SearchSet};
@@ -558,10 +558,10 @@ impl Session {
         let r = &self.view.rows[row];
         let e = &r.entry;
         let mut items = Vec::new();
+        // An entry whose target is a protocol address has no location, so its menu has no "open location"
+        // (the code owner's answer of 2026-12-04); the rest of its menu is as for any entry.
         if e.location.is_some() {
             items.push(MenuItem::OpenLocation);
-        } else if e.kind == EntryKind::AppProtocol {
-            items.extend(open_location_for_protocol());
         }
         if e.target_class == TargetClass::Exe {
             items.push(MenuItem::RunAsAdmin);
@@ -746,9 +746,4 @@ enum Action {
     Open,
     RunAsAdmin,
     OpenLocation,
-}
-
-/// Open question: what "open location" opens for an entry whose target is a protocol address.
-fn open_location_for_protocol() -> Option<MenuItem> {
-    todo!("GAP-10")
 }
