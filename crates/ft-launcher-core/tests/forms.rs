@@ -50,6 +50,10 @@ fn stated_forms_match() {
         ("微信 PC版", "weixinpcban", Mixed, Prefix),
         ("微信2", "wx2", Mixed, Prefix),
         ("微信2", "weixin2", Mixed, Prefix),
+        // REQ-83 in the mixed form: punctuation, symbols and white space between two units passed over; a
+        // symbol typed as written is kept as before (an open question).
+        ("Office·助手", "officezs", Mixed, Prefix),
+        ("Office·助手", "office·zs", Mixed, Prefix),
     ];
     for (name, q, form, tier) in kept {
         assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name}");
@@ -91,6 +95,12 @@ fn combinations_no_requirement_states_do_not_match() {
         ("Visual Studio Code", "sc"),
         // Reordered input (REQ-50).
         ("微信", "xw"),
+        // A name that begins with white space or a symbol (REQ-82); the mixed form crossing a character that
+        // is neither a unit nor punctuation, a symbol or white space (REQ-83).
+        (" 微信", "wx"),
+        ("·QQ音乐", "·qqyy"),
+        ("QQ½音乐", "qq½yy"),
+        ("Café音乐", "caféyy"),
     ];
     for (name, q) in removed {
         assert_eq!(found(name, q), None, "{q} must not match {name}");
@@ -170,5 +180,34 @@ fn character_classes_after_folding() {
     ];
     for (name, q, form, tier) in kept {
         assert_eq!(found(name, q), Some((*form, *tier)), "{q} on {name:?}");
+    }
+}
+
+/// REQ-51 in the mixed form: the row marks what Q used, every unit and each mark run typed as written; a mark
+/// run passed over between two units is not marked, as initials and readings do not mark what they pass over.
+#[test]
+fn mixed_marks_only_what_the_query_used() {
+    let marked = |name: &str, q: &str| -> Vec<u32> {
+        let m = Matcher::new().match_name(&Query::parse(q).unwrap(), &IndexedName::new(name)).unwrap_or_else(|| panic!("{q} on {name}"));
+        assert_eq!(m.form, Form::Mixed, "{q} on {name}");
+        m.highlights
+    };
+    let all_but = |name: &str, skip: &[u32]| -> Vec<u32> { (0..name.chars().count() as u32).filter(|i| !skip.contains(i)).collect() };
+    let cases: &[(&str, &str, &[u32])] = &[
+        ("Office·助手", "officezs", &[6]),
+        ("Office·助手", "office·zs", &[]),
+        ("Office·助手", "officezhushou", &[6]),
+        ("Office··助手", "officezs", &[6, 7]),
+        ("Office··助手", "office··zs", &[]),
+        ("微信·PC", "wxpc", &[2]),
+        ("微信·PC", "weixin·pc", &[]),
+        // Two gaps, each typed or passed over on its own.
+        ("Office·助手·Pro", "officezspro", &[6, 9]),
+        ("Office·助手·Pro", "office·zspro", &[9]),
+        ("Office·助手·Pro", "officezs·pro", &[6]),
+        ("Office·助手·Pro", "office·zs·pro", &[]),
+    ];
+    for (name, q, skip) in cases {
+        assert_eq!(marked(name, q), all_but(name, skip), "{q} on {name}");
     }
 }

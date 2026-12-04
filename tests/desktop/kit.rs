@@ -999,6 +999,8 @@ pub struct Setup {
     pub data: PathBuf,
     pub start_menu: PathBuf,
     pub desktop: PathBuf,
+    /// The public desktop source; not scanned when `None`.
+    pub desktop_common: Option<PathBuf>,
     pub settings: Settings,
     pub packaged: bool,
     pub detach_input_method: bool,
@@ -1013,7 +1015,7 @@ impl Setup {
         let desktop = root.dir("desktop");
         let record = root.0.join("probe-record.txt");
         let settings = Settings { hotkey: HOTKEY, ..Settings::default() };
-        Setup { root, data, start_menu, desktop, settings, packaged: false, detach_input_method: true, record }
+        Setup { root, data, start_menu, desktop, desktop_common: None, settings, packaged: false, detach_input_method: true, record }
     }
 
     pub fn write_user_data(&self, u: &UserData) {
@@ -1036,7 +1038,10 @@ impl Setup {
         cmd.arg("--start-menu-user").arg(&self.start_menu);
         cmd.args(["--start-menu-common", "none"]);
         cmd.arg("--desktop-user").arg(&self.desktop);
-        cmd.args(["--desktop-common", "none"]);
+        match &self.desktop_common {
+            Some(d) => cmd.arg("--desktop-common").arg(d),
+            None => cmd.args(["--desktop-common", "none"]),
+        };
         if !self.packaged {
             cmd.arg("--no-packaged");
         }

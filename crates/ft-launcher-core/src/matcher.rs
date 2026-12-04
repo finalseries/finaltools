@@ -10,10 +10,12 @@
 //!   may be typed as `ü`, `v` or `u` (the code owner's answer of 2026-12-04);
 //! - reading initials: the same with the first letter of each reading (REQ-45);
 //! - mixed: N has Han text and English letters or digits, and Q is the whole of N with each Han run given as
-//!   its full readings or as its reading initials and the other text as written (REQ-46).
+//!   its full readings or as its reading initials and the English letters and digits as written (REQ-46).
 //!
-//! Character classes are those of [`crate::name::Class`]: initials and readings pass over punctuation,
-//! symbols and white space only, and stop at anything that is neither those nor a word or Han character.
+//! Character classes are those of [`crate::name::Class`]: initials and readings, the mixed form included,
+//! pass over punctuation, symbols and white space between the units they use, and stop at anything that is
+//! neither those nor a word or Han character (REQ-83). They start at the first character of N only: a name
+//! that begins with white space, punctuation, a symbol or any other character has none of them (REQ-82).
 //!
 //! Nothing else matches: no mixing of full readings and initials inside one Han run, no literal text after
 //! word initials, no prefix of a mixed form, no symbol as a word initial, no start after the beginning of
@@ -62,11 +64,12 @@ pub struct Match {
     pub highlights: Vec<u32>,
 }
 
-/// Reachable query positions, each with the fewest uncommon readings that reach it; reset in time
+/// Reachable query positions, each with the fewest uncommon readings that reach it and, for the mixed form,
+/// the last mark run typed on the way there (a node of [`Matcher::typed`], 0 for none); reset in time
 /// proportional to what was touched.
 #[derive(Default)]
 struct Sparse {
-    slot: Vec<Option<u16>>,
+    slot: Vec<Option<(u16, u32)>>,
     keys: Vec<usize>,
 }
 
@@ -82,11 +85,15 @@ impl Sparse {
             self.slot.resize(size, None);
         }
     }
-    fn relax(&mut self, k: usize, st: u16) {
+    fn relax(&mut self, k: usize, st: u16, node: u32) {
         match &mut self.slot[k] {
-            Some(old) => *old = (*old).min(st),
+            Some(old) => {
+                if st < old.0 {
+                    *old = (st, node);
+                }
+            }
             s @ None => {
-                *s = Some(st);
+                *s = Some((st, node));
                 self.keys.push(k);
             }
         }
@@ -94,8 +101,8 @@ impl Sparse {
     /// Every position of `other` with its cost, merged into this set.
     fn merge(&mut self, other: &Sparse) {
         for &k in &other.keys {
-            if let Some(st) = other.slot[k] {
-                self.relax(k, st);
+            if let Some((st, node)) = other.slot[k] {
+                self.relax(k, st, node);
             }
         }
     }
@@ -110,6 +117,9 @@ pub struct Matcher {
     full_next: Sparse,
     init: Sparse,
     init_next: Sparse,
+    /// The mixed form's typed mark runs: (first character, end character, previous node), linked from the
+    /// reachable positions; node `n` is `typed[n - 1]`.
+    typed: Vec<(u32, u32, u32)>,
     steps: u64,
 }
 
@@ -149,8 +159,15 @@ fn common_len(q: &[char], syl: &str, steps: &mut u64) -> (usize, usize) {
 /// the lead's ruling on the third review for which characters are passed over, confirmed by the code owner on
 /// 2026-12-04).
 fn han_sequence(name: &IndexedName) -> impl Iterator<Item = &Ch> {
-    let starts = name.chars.first().is_some_and(Ch::is_han);
+    let starts = first_unit(name).is_some_and(Ch::is_han);
     name.chars.iter().take(if starts { usize::MAX } else { 0 }).filter(|c| c.class != Class::Skip).take_while(|c| c.is_han())
+}
+
+/// The first character of N when it is a unit, an English letter, a digit or a Han character, and the first
+/// displayed character: initials and readings start there or nowhere (REQ-82). A name that begins with white
+/// space has a first indexed character that is not its first displayed one.
+fn first_unit(name: &IndexedName) -> Option<&Ch> {
+    name.chars.first().filter(|c| c.src == 0 && (c.is_han() || c.is_word()))
 }
 
 impl Matcher {
@@ -183,7 +200,7 @@ impl Matcher {
     /// initial is its first digit (the code owner's answer of 2026-12-04). Punctuation and symbols between
     /// the words are passed over; a Han character or any other character ends the initials.
     fn word_initials(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
-        let first = name.chars.first()?;
+        let first = first_unit(name)?;
         if !(first.is_word() && first.word_start) {
             return None;
         }
@@ -229,7 +246,7 @@ impl Matcher {
         let (cur, next) = (&mut self.a, &mut self.b);
         cur.reset(m + 1);
         next.reset(m + 1);
-        cur.relax(0, 0);
+        cur.relax(0, 0, 0);
         // (uncommon readings, last character's position in the sequence)
         let mut best: Option<(u16, usize)> = None;
         let offer = |st: u16, end: usize, best: &mut Option<(u16, usize)>| match best {
@@ -240,7 +257,7 @@ impl Matcher {
             let Some(r) = ch.readings() else { break };
             next.reset(m + 1);
             for &i in &cur.keys {
-                let Some(st) = cur.slot[i] else { continue };
+                let Some((st, _)) = cur.slot[i] else { continue };
                 for (k, syl) in r.syllables.iter().enumerate() {
                     let (common, sl) = common_len(&qc[i..], syl, &mut steps);
                     let st2 = st.saturating_add(reading_cost(r, k));
@@ -248,7 +265,7 @@ impl Matcher {
                         if i + sl == m {
                             offer(st2, ci, &mut best);
                         } else {
-                            next.relax(i + sl, st2);
+                            next.relax(i + sl, st2, 0);
                         }
                     } else if common >= 1 && i + common == m {
                         offer(st2, ci, &mut best);
@@ -293,16 +310,17 @@ impl Matcher {
     /// two sets, one for full readings and one for initials, so a run is never read half one way and half
     /// the other.
     fn mixed(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
-        if !name.mixed {
+        if !name.mixed || first_unit(name).is_none() {
             return None;
         }
         let qc = &q.chars;
         let m = qc.len();
         let size = m + 1;
         let mut steps = 0u64;
-        let Matcher { a: cur, b: next, full, full_next, init, init_next, .. } = self;
+        let Matcher { a: cur, b: next, full, full_next, init, init_next, typed, .. } = self;
+        typed.clear();
         cur.reset(size);
-        cur.relax(0, 0);
+        cur.relax(0, 0, 0);
         let chars = &name.chars;
         let mut i = 0;
         let result = loop {
@@ -320,19 +338,19 @@ impl Matcher {
                     full_next.reset(size);
                     init_next.reset(size);
                     for &p in &full.keys {
-                        let Some(s) = full.slot[p] else { continue };
+                        let Some((s, node)) = full.slot[p] else { continue };
                         for (k, syl) in r.syllables.iter().enumerate() {
                             let (common, sl) = common_len(&qc[p..], syl, &mut steps);
                             if common == sl {
-                                full_next.relax(p + sl, s.saturating_add(reading_cost(r, k)));
+                                full_next.relax(p + sl, s.saturating_add(reading_cost(r, k)), node);
                             }
                         }
                     }
                     for &p in &init.keys {
-                        let Some(s) = init.slot[p] else { continue };
+                        let Some((s, node)) = init.slot[p] else { continue };
                         steps += r.syllables.len() as u64;
                         if let Some(c) = qc.get(p).and_then(|&qch| initial_cost(qch, r)) {
-                            init_next.relax(p + 1, s.saturating_add(c));
+                            init_next.relax(p + 1, s.saturating_add(c), node);
                         }
                     }
                     std::mem::swap(full, full_next);
@@ -342,17 +360,58 @@ impl Matcher {
                 next.reset(size);
                 next.merge(full);
                 next.merge(init);
-            } else {
+            } else if c.is_word() {
                 next.reset(size);
                 for &p in &cur.keys {
-                    let Some(st) = cur.slot[p] else { continue };
+                    let Some((st, node)) = cur.slot[p] else { continue };
                     steps += 1;
                     let end = p + c.folded.len();
                     if end <= m && qc[p..end] == c.folded[..] {
-                        next.relax(end, st);
+                        next.relax(end, st, node);
                     }
                 }
                 i += 1;
+            } else {
+                // A run of characters that are neither units nor white space, up to the next unit.
+                let mut j = i;
+                let mut other = false;
+                while let Some(c) = chars.get(j).filter(|c| !c.is_han() && !c.is_word()) {
+                    steps += 1;
+                    other |= c.class == Class::Other;
+                    j += 1;
+                }
+                let between = j < chars.len();
+                // Between two units, any character other than punctuation, a symbol or white space stops the
+                // match (REQ-83), and the mixed form needs the units after it.
+                if between && other {
+                    self.steps += steps;
+                    return None;
+                }
+                next.reset(size);
+                for &p in &cur.keys {
+                    let Some((st, node)) = cur.slot[p] else { continue };
+                    // Between two units, punctuation and symbols are passed over (REQ-83).
+                    if between {
+                        next.relax(p, st, node);
+                    }
+                    // Or given as written, as before; what REQ-46 says of them is an open question.
+                    let mut end = p;
+                    let ok_typed = chars[i..j].iter().all(|c| {
+                        steps += 1;
+                        let e = end + c.folded.len();
+                        let ok = e <= m && qc[end..e] == c.folded[..];
+                        end = e;
+                        ok
+                    });
+                    if ok_typed {
+                        // Recorded only when it is kept: a position already reached as cheaply keeps its way.
+                        if next.slot[end].is_none_or(|(old, _)| st < old) {
+                            typed.push((i as u32, j as u32, node));
+                            next.relax(end, st, typed.len() as u32);
+                        }
+                    }
+                }
+                i = j;
             }
             std::mem::swap(cur, next);
             if cur.keys.is_empty() {
@@ -360,15 +419,24 @@ impl Matcher {
             }
         };
         self.steps += steps;
-        let st = result?;
-        Some(Match {
-            tier: Tier::Prefix,
-            form: Form::Mixed,
-            alt: st,
-            jumps: 0,
-            start: name.chars[0].src,
-            highlights: name.chars.iter().map(|c| c.src).collect(),
-        })
+        let (st, mut node) = result?;
+        // REQ-51: the characters Q used, that is every unit and the mark runs typed as written; a mark that was
+        // passed over is not marked.
+        let mut runs = Vec::new();
+        while node != 0 {
+            let (from, to, prev) = self.typed[node as usize - 1];
+            runs.push(from..to);
+            node = prev;
+        }
+        let mut runs = runs.into_iter().rev().peekable();
+        let mut highlights = Vec::with_capacity(name.chars.len());
+        for (k, c) in name.chars.iter().enumerate() {
+            while runs.next_if(|r| r.end as usize <= k).is_some() {}
+            if c.is_han() || c.is_word() || runs.peek().is_some_and(|r| r.start as usize <= k) {
+                highlights.push(c.src);
+            }
+        }
+        Some(Match { tier: Tier::Prefix, form: Form::Mixed, alt: st, jumps: 0, start: name.chars[0].src, highlights })
     }
 }
 

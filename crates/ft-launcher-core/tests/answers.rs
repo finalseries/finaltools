@@ -153,3 +153,87 @@ fn readings_written_with_u_are_unchanged() {
         assert_eq!(form(other, name), None, "{other} on {name}");
     }
 }
+
+/// REQ-82: a name that starts with white space, punctuation or a symbol has no match through initials or
+/// readings, the mixed form included; a literal match still finds it.
+#[test]
+fn a_name_that_starts_with_white_space_or_a_symbol_has_no_initials_or_readings_match() {
+    let none: &[(&str, &str)] = &[
+        (" 微信", "wx"),
+        (" 微信", "weixin"),
+        ("\u{3000}微信", "wx"),
+        (" Visual Studio Code", "vsc"),
+        (" QQ音乐", "qqyy"),
+        (" QQ音乐", "qqyinyue"),
+        ("·QQ音乐", "qqyy"),
+        ("·QQ音乐", "·qqyy"),
+        ("+QQ音乐", "+qqyy"),
+    ];
+    for (name, q) in none {
+        assert_eq!(form(q, name), None, "{q} on {name:?}");
+    }
+    assert_eq!(form("微信", " 微信"), Some((Form::Literal, 0)));
+    assert_eq!(form("qq音乐", "·QQ音乐"), Some((Form::Literal, 0)));
+}
+
+/// REQ-83 in the mixed form (REQ-46 is one of the initials and readings forms): punctuation, symbols and
+/// white space between two of the units it uses are passed over, and any other character stops it.
+#[test]
+fn the_mixed_form_passes_over_symbols_between_units_and_stops_at_anything_else() {
+    let kept: &[(&str, &str)] = &[
+        ("Office·助手", "officezs"),
+        ("Office·助手", "officezhushou"),
+        ("Office-助手", "officezs"),
+        ("Office，助手", "officezs"),
+        ("QQ音乐·Player", "qqyyplayer"),
+        ("QQ音乐 · Player", "qqyinyueplayer"),
+        ("微信·PC", "wxpc"),
+        ("微信（PC）版", "wxpcb"),
+    ];
+    for (name, q) in kept {
+        assert_eq!(form(q, name), Some((Form::Mixed, 0)), "{q} on {name:?}");
+    }
+    let none: &[(&str, &str)] = &[
+        // A number that is not 0 to 9, a Latin letter with a diacritic, a combining mark, a format character.
+        ("QQ½音乐", "qqyy"),
+        ("QQ½音乐", "qq½yy"),
+        ("Café音乐", "caféyy"),
+        ("Café音乐", "cafyy"),
+        ("Café音乐", "cafeyy"),
+        ("QQ\u{301}音乐", "qq\u{301}yy"),
+        ("QQ\u{200B}音乐", "qq\u{200B}yy"),
+        ("QQ\u{200B}音乐", "qqyy"),
+    ];
+    for (name, q) in none {
+        let f = form(q, name).map(|f| f.0);
+        assert!(f.is_none() || f == Some(Form::Literal), "{q} on {name:?}: {f:?}");
+    }
+}
+
+/// REQ-83 names the characters passed over: general categories P, S and Z, and the White_Space property.
+/// Every Unicode scalar value that is neither Han nor an English letter or digit after REQ-41 folding is
+/// passed over by word initials exactly when it is one of them (`ab` on `ax?by`, which no literal match finds).
+#[test]
+fn exactly_punctuation_symbols_separators_and_white_space_are_passed_over() {
+    use unicode_general_category::get_general_category;
+    let mut checked = 0u32;
+    let mut m = Matcher::new();
+    let q = Query::parse("ab").unwrap();
+    for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+        let mut folded = Vec::new();
+        ft_launcher_core::text::fold_into(c, &mut folded);
+        if matches!(folded[..], [f] if f.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let name = IndexedName::new(&format!("ax{c}by"));
+        if name.chars.iter().any(|ch| ch.is_han()) {
+            continue;
+        }
+        let cat = get_general_category(c).abbreviation();
+        let listed = matches!(cat.as_bytes()[0], b'P' | b'S' | b'Z') || c.is_whitespace();
+        let passed = m.match_name(&q, &name).is_some_and(|x| x.form == Form::WordInitials);
+        assert_eq!(passed, listed, "U+{:04X} ({cat})", c as u32);
+        checked += 1;
+    }
+    assert!(checked > 1_000_000, "{checked}");
+}
