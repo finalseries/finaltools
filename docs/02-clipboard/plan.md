@@ -1,6 +1,6 @@
 # 02-clipboard: implementation plan
 
-A plan for `specs/02-clipboard.md` (final 1). It names requirements and vectors by the spec's ids; "01" means
+A plan for `specs/02-clipboard.md` (final 2). It names requirements and vectors by the spec's ids; "01" means
 `specs/01-launcher.md`. Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation of
 the Windows API and of those crates. No implementation code exists yet. Every number is labelled **measured** (with
 where), **computed** (from stated sizes) or **guess** (to be replaced by a spike, section 1.8). MB is the spec's unit,
@@ -14,7 +14,7 @@ through a shared crate. No new third-party crate is needed.
 
 **Decided by the owner:** one window with two modes; images stored as raw BGRA; the phase 0 prototypes, with a hidden
 total of at most 28 MB as their gate; delayed rendering of images if S1 shows that the pixels of a taken image stay
-charged to the process. Section 3 records the owner's rulings on ten spec questions.
+charged to the process. Section 3 names the clauses of final 2 that answer the ten questions this plan raised.
 
 ## 1. Architecture and memory strategy
 
@@ -51,9 +51,9 @@ Sketches of shapes, not code. Field types say what is kept, not how it is spelle
 | `order` | A logical counter raised on every copy, take, pin and unpin. The zone order is by `order` alone, so clock changes cannot reorder (REQ-227) | REQ-227 |
 | Zones | `pinned: Vec<ItemId>` in pin order, first pinned first; `normal: Vec<ItemId>` by `order`, most recent first. The list shown is `pinned` then `normal`, each filtered by "not expired at this instant", then by type filter and query | REQ-227, REQ-234 |
 | `BodyRef` | `InlineText { offset, len }` (text up to 8 KiB, in the log), `Blob` (larger text, image pixels), `InlinePaths` (file list, in the log) | 1.3 |
-| `TextBody` | UTF-16 code units exactly as read up to the terminator, so unpaired surrogates survive (REQ-220, REQ-238); each such unit is shown and searched as U+FFFD (ruling 7), and stored, counted and taken as read. No `Debug`, no `Display`, no `Serialize` | REQ-220 |
-| `ImageBody` | width, height, 32-bit BGRA rows top-down, uncompressed. When the source's header declares no alpha, its fourth byte is padding (ruling 2) and the reader stores 255 there, so every picture has one layout. Metered size = width × height × 4 | REQ-221, REQ-240 |
-| `FilesBody` | every path in copy order, repeats included, each with `File`, `Folder` or `Unknown`; `Unknown` also when the kind cannot be read within the existence-check deadline, and the copy is still collected (ruling 5). A path with no last segment is named by its normalised root path (ruling 6) | REQ-216, REQ-242 |
+| `TextBody` | UTF-16 code units exactly as read up to the terminator, so unpaired surrogates survive (REQ-220, REQ-238); each such unit is shown in summary and preview and put in the search name as U+FFFD, and an unpaired unit of Q becomes U+FFFD before matching (REQ-220, CQ-33); it is stored, compared, counted and taken as read. No `Debug`, no `Display`, no `Serialize` | REQ-220 |
+| `ImageBody` | width, height, 32-bit BGRA rows top-down, uncompressed. When the source's header declares no alpha channel (no alpha mask), its fourth byte is padding, the picture is fully opaque, and the reader stores 255 there, so every picture has one layout and that byte never enters equality (REQ-221, REQ-223, CD-14). Metered size = width × height × 4 | REQ-221, REQ-240 |
+| `FilesBody` | every path in copy order, repeats included, each with `File`, `Folder` or `Unknown`; `Unknown` for a path missing at copy time and also when the kind cannot be read within the declared existence-check deadline; the copy is still collected, and an `Unknown` path is never shown or handled as a folder anywhere (REQ-216). A path with no last segment is named by its whole root in normal form: a drive root as `D:\`, a share root as `\\server\share` without the trailing backslash, letter case as copied (REQ-262, REQ-267, CQ-32) | REQ-216, REQ-242, REQ-262 |
 | `SourceId` | index into an interned table of application display names; index 0 is 未知来源 | REQ-202 |
 | `ClipSettings` | `record: bool` (on), `hotkey: Hotkey` (`Alt+Shift+V`), `max_items` (2,000; 1 to 10,000), `retention_days` (90; 1 to 3,650), `text_limit_bytes` (1,048,576; 1 to 4 MB), `image_limit_bytes` (64 MB; 1 byte to 256 MB), `image_total_bytes` (1,024 MB; 1 byte to 8,192 MB), `file_list_limit` (100; 1 to 1,000), `default_take` (`Paste`). All byte limits are stored in bytes, so every value of chapter 4 can be set. Stored in `clipboard.json` in the data folder, watched and applied without a restart like the launcher's settings; also reachable in process for 04 | REQ-297 |
 | `Readouts` | `total`, `text`, `image`, `files`, `pinned`, `image_metered_bytes`, `disk_bytes` (sum of the lengths of the log and blob files, kept as a running total). Counts cover every item not expired at the instant of the call, whatever the window's filter | REQ-298 |
@@ -64,7 +64,7 @@ Sketches of shapes, not code. Field types say what is kept, not how it is spelle
 | --- | --- | --- | --- |
 | Text | 64-bit hash of the UTF-16 units | unit-by-unit compare with the stored body | no folding of any kind (CD-03, CD-04) |
 | Image | 64-bit hash of width, height and the stored BGRA rows (padding already set to 255) | streamed compare with the stored pixel blob | a blob that is missing or fails its checksum cannot confirm, so an invalid item never dedupes (REQ-230, CI-03) |
-| Files | 64-bit hash of the sorted set of `PathKey`s | set compare of `PathKey`s; two spellings that differ only in letter case and both exist are checked against the file system (same volume and file index) before they count as one | order not counted (CD-09); kind change keeps the item (CD-12); neither existing: one item (ruling 8) |
+| Files | 64-bit hash of the sorted set of `PathKey`s | set compare of `PathKey`s; two spellings that differ only in letter case and both exist are checked against the file system (same volume and file index) before they count as one | order not counted (CD-09); kind change keeps the item (CD-12); spellings that differ only in letter case or separators and neither of which exists: the same path, one item (REQ-223, CD-13) |
 
 The hash is written in this repository (a word-wise multiply-and-rotate function with pinned test values); it is not
 `std`'s hasher, whose output may change between toolchains. Collisions are harmless because of the confirmation.
@@ -80,7 +80,7 @@ right after the clipboard is open; stages 4 and 5 on the engine thread. Each sta
 | 2 classify | formats present, text emptiness | file list with at least one path → Files; else non-blank text → Text; else bitmap → Image | `Unsupported` or `Blank` (REQ-215, REQ-219, REQ-206) |
 | 3 single limits | text UTF-8 size counted without copying, bitmap header, path count | over `text_limit_bytes`, `image_limit_bytes`, `file_list_limit` | `TooLarge` (REQ-239, REQ-240, REQ-242); the content is never copied out |
 | 4 dedupe | `RawCopy`, index | same as a normal-zone item: refresh time, source, move to front, files take the new order and kinds; same as a pinned item: refresh, position kept | `Refreshed` (REQ-225, REQ-226) |
-| 5 admit | `RawCopy`, index, limits | a new image whose metered size plus the pinned images' sum exceeds the image total: stop. Else persist, add at the front, then evict normal-zone images from the back until the image sum fits, then normal-zone items from the back until the count fits | `ImageQuota`, `StoreFailed` (REQ-246), or `Added { evicted }` (REQ-241, REQ-232, CG-18) |
+| 5 admit | `RawCopy`, index, limits | a new image whose metered size plus the pinned images' sum exceeds the image total: stop. Else persist and add at the front, then remove in the one order REQ-232 gives: expired normal-zone items, then normal-zone images from the back until the image sum fits (REQ-241), then normal-zone items from the back until the count fits | `ImageQuota`, `StoreFailed` (REQ-246), or `Added { evicted }` (REQ-241, REQ-232, CG-18) |
 
 `Decision = Off | Sensitive | Unsupported | Blank | TooLarge | Refreshed | ImageQuota | StoreFailed | Added`. Only
 `Refreshed` and `Added` change the history.
@@ -92,7 +92,7 @@ right after the clipboard is open; stages 4 and 5 on the engine thread. Each sta
 | request | `Take { id, mode: Paste or CopyOnly }` | from Enter, double click, menu or key |
 | engine check | `Refused(ImageUnavailable or AllPathsGone or Gone)` | nothing written, window stays, notice, item untouched (REQ-243, REQ-245, REQ-286) |
 | write | `Busy` after the 500 ms write deadline | nothing written, no paste, window stays, notice, item untouched (REQ-286, CP-14) |
-| write | `PartlyWritten` | the clipboard was emptied, then a format could not be set: no paste is sent, an error notice is shown, the item is kept unchanged (ruling 10); the window stays shown, as for `Busy` |
+| write | `Emptied` | the clipboard was emptied, then a format could not be set: the clipboard is left empty (1.4), no paste is sent, the window stays shown, a notice says the write failed, the item's time and position are unchanged; the emptying is not a copy, adds no item and changes none (REQ-286, CP-17) |
 | write | `Written { skipped_paths }` | the item is refreshed as REQ-229 says; the window hides; a notice when paths were skipped (REQ-245) |
 | after `Written`, mode `Paste` | `Sent` or `NoOrigin` | `Sent`: the origin window has the foreground and got one paste chord. `NoOrigin`: no input is sent, notice 已复制，请手动粘贴 (REQ-282). A paste the origin ignores is `Sent` and is not detected (REQ-283) |
 
@@ -125,8 +125,8 @@ as dead, delete its blob files. Every step is idempotent, and the payload is zer
 | Full disk, unwritable folder (REQ-246) | The blob write or the append fails; a partial append is cut back to the old length; the outcome is `StoreFailed`; clipboard and history are untouched. The user learns of it from a status line in the history window and, for the first failure of a streak only, the non-focus notice window; never a dialog per copy |
 | Partly unreadable store (REQ-247) | Each record stands alone. Unreadable records are skipped and counted in the log (counts only); the file is kept, the program starts and captures. A file that cannot be opened at all is set aside by the first successful write, as the launcher does |
 | Missing or damaged pixel blob (REQ-243) | Validity = file present, expected length, header matches, pixel checksum matches. Checked for the rows on screen in the background after a summon, for the highlighted item when its preview is decoded, and before every take. An invalid item shows 图片不可用 in row and preview, refuses takes, can be deleted, still counts in the image sum and obeys capacity and expiry |
-| Expiry | A removal as above. The first time the engine finds an item expired (its timer, a view, a readout, a take or the load) it appends the `Remove` intent, so setting the clock back cannot bring the item back (ruling 4). A one-shot timer for the earliest expiry (re-armed on change and on a clock change; no periodic timer): content is deleted within 60 s of the instant it expires while the program runs, otherwise at the next start |
-| Several limits lowered in one settings change | One intent per step, in the owner's order (ruling 9): expired items, then the item count, then "disk space"; the amended spec text decides what that third step measures |
+| Expiry | A removal as above. REQ-234 makes expiry irreversible from the first view (list, search, readout) in which the item was absent because it had expired (CL-10). The engine appends the `Remove` intent the first time it finds the item expired: its timer, a view, a readout, a take or the load, so never later than that view. For an item no view has hidden yet, REQ-234 leaves open whether a clock set back brings it back; the plan does not rely on either answer. A one-shot timer for the earliest expiry (re-armed on change and on a clock change; no periodic timer): content is deleted within 60 s of the instant it expires while the program runs, otherwise at the next start |
+| Several removal rules in one change (a capture, an unpin, a settings change) | One order for all three (REQ-232, REQ-237, REQ-289, CG-19): expired items, then normal-zone images until the image total fits (REQ-241), then normal-zone items until the count fits; each step from the end of the normal zone, pinned items untouched. There is no limit on total disk use, so no further step. A settings change writes one intent per step |
 | Compaction | When dead and superseded records exceed half of the log (and at start when above a quarter), and no intent is unprocessed, the engine writes a new log, one `Add` per live item with its current state and paths, and renames it over the old one. Deleted content is already zeroed, so compaction carries no deadline |
 
 **Sensitive content never reaches disk or logs (REQ-210, REQ-211).** Four layers:
@@ -160,7 +160,7 @@ slow source application therefore never blocks the hotkey.
 | Not holding the clipboard (PERF-209) | While open: list formats, stage 1 to 3, lock and copy the bytes out, close. No file access, no hashing, no decoding, no call into another thread while open. An oversized content is refused from its header or a bounded scan and never copied. A write prepares all bytes before opening |
 | 20 copies at 0.1 s (PERF-207, REQ-203) | The read is the only step tied to the clipboard and takes microseconds for short text; the result is queued to the engine in arrival order with its sequence number. Engine work (hash, append) cannot delay the next read. A change of number without a queued update at a summon triggers one catch-up read |
 | Lock, sleep, remote desktop (WIN-209) | The window registers for session notifications and handles power resume. On unlock, reconnect, switch back and resume the listener is removed and added again and the sequence number compared; a difference runs the normal pipeline once. Being keyed by number, this cannot capture twice. Whether re-registration is needed at all is measured by S8 |
-| Formats read | Files: the file-drop format. Text: Unicode text up to its terminator (the system supplies it from other text formats). Image: the device-independent bitmap formats, decoded by the pure reader for uncompressed and bit-field layouts; any other layout through the bitmap handle and `GetDIBits`. A picture present only in a registered format such as `PNG` is not a picture (ruling 1): without a standard bitmap format the content is not collected as an image, and no decoder is needed |
+| Formats read | Files: the file-drop format. Text: Unicode text up to its terminator (the system supplies it from other text formats). Image: the device-independent bitmap formats, decoded by the pure reader for uncompressed and bit-field layouts; any other layout through the bitmap handle and `GetDIBits`. A bitmap means one of `CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, the system's synthesised ones included; a picture present only in a registered format such as `PNG` is not one, so such content is text when it has non-blank text and otherwise not collected (REQ-217, CK-18), and no decoder is needed |
 | Formats written (REQ-281) | Text: Unicode text only (CK-02). Image: the standard bitmap formats; which of them is this plan's choice, settled by S7 with CP-08 and CP-09 (section 3). Files: the file-drop format of the paths that exist plus the preferred drop effect "copy" (CP-11) |
 | Source application (REQ-202) | Foreground window at the time the update is handled → process → the file description of its executable, else the file name; 未知来源 when it cannot be read. Display is the name only (no icon), which keeps icons out of the memory budget |
 
@@ -173,6 +173,11 @@ the number of exactly this content: the identification happens inside the interv
 another FinalTools module makes at the user's request (`copy_for_user`, REQ-209) is captured with the source
 FinalTools. On `WM_CLIPBOARDUPDATE` the thread reads the current number `n`: `n` equal to the last handled is dropped;
 `n` in the table is handled by its purpose; any other `n` is another program's copy and runs the pipeline.
+
+**A take that emptied the clipboard and then failed (REQ-286).** When a `SetClipboardData` fails after
+`EmptyClipboard`, the thread calls `EmptyClipboard` again, so none of the item's formats stays, then registers the
+number as ignored before `CloseClipboard`, exactly as for a successful take. The clipboard is left empty, the one
+change REQ-286 allows; the update for it is dropped, so no item is added or changed. The outcome is `Emptied` (1.2).
 
 **Another program writing between our close and the listener's update.** It can only open the clipboard after our
 close, so its write raises the number past `own`. The update handled next reads `n ≠ own`, reads that program's
@@ -299,7 +304,7 @@ Throw-away programs, as 01's spikes were; results go into `docs/02-clipboard/des
 | S4 | Search cost: `IndexedName::new` per 2,000-character name; the fast path over the benchmark history per key | A bench in the style of `examples/bounds.rs` | Smaller heads, a larger literal share, a looser PERF-210 declaration |
 | S5 | Focus back to the origin, then one paste, with modifiers held | Against the editor probe and Notepad: Enter, Ctrl+Enter and a menu choice with Shift, Alt, Win, Alt+Shift or Ctrl held, paste and copy only, 20 runs each; pins the neutral key code | Wait for the foreground change event before sending |
 | S6 | Laying out a 1 MB text preview, one line of 1,048,576 characters included | A window that lays out the lines in view only; time and private bytes | A plain multi-line edit control for texts above a size |
-| S7 | Pictures with alpha pasted into two real editors (rulings 1 and 2 fix what is read and stored) | By hand | Add or change the written formats |
+| S7 | Pictures with alpha pasted into two real editors (REQ-217 and REQ-221 fix what is read and stored) | By hand | Add or change the written formats |
 | S8 | The listener after a real lock, sleep and remote-desktop reconnect | Run, lock and unlock, switch user and back, sleep and wake, remote desktop disconnect and reconnect from a second machine; copy after each; once with re-registration and once without | Keep re-registration; add the catch-up read on every session and power message |
 | S9 | Whether headless tests can get a private clipboard | A test process creates its own window station and desktop, sets them before creating any window, runs the listener and copies there. Pass: the operator's sequence number is unchanged across the run | Headless tests save the operator's clipboard before each test and put it back after (4.1) |
 
@@ -331,25 +336,23 @@ In place of each crate considered:
 | A date and time crate | `std::time` for stored instants, the system's local-time conversion for display |
 | A Unicode segmentation or width crate | Not needed: REQ-263 counts code points, and `char::is_whitespace` is the White_Space property 01 already uses |
 
-## 3. Spec questions and the owner's rulings
+## 3. Spec questions and where final 2 answers them
 
-Ten behaviours the plan needs were not determined by `specs/` (final 1). The owner has ruled on all ten, and the
-rulings are being written into the spec as final 2 of `specs/02-clipboard.md`. **They are recorded here for planning
-only:** implementation follows the amended spec text once it is on `main`, not this table, and where the two differ
-the spec wins. Ids are not assigned here; `specs/` is not edited by this plan.
+Ten behaviours the plan needed were not determined by final 1. Final 2 of `specs/02-clipboard.md` settles all ten;
+the plan follows its text.
 
-| # | Ids | Question | Owner's ruling | Waits for the amendment |
-| --- | --- | --- | --- | --- |
-| 1 | REQ-215, REQ-217; CK-04, CK-06 | Under REQ-215 and REQ-217, does content that carries a picture only in a registered clipboard format such as `PNG`, with no standard bitmap format, contain a bitmap picture? | Not a picture; such content is not collected as an image | the image branch of stage 2 |
-| 2 | REQ-221, REQ-223; CD-11, CP-09 | Under REQ-221 and REQ-223, when a copied 32-bit bitmap's header declares no alpha channel, is the fourth byte of each pixel part of the picture (kept, compared and written back) or ignored? | The fourth byte is padding | the bitmap reader, the image hash, the blob format |
-| 3 | PERF-208, 01 PERF-07 | Under PERF-208, does the launcher hold its PERF-07 benchmark catalog of 2,000 entries while the clipboard benchmark is measured, or only the test machine's own sources? | The launcher's catalog is the same benchmark as in the 01 measurement report | the pass figure of PERF-208 |
-| 4 | REQ-233, REQ-234; CL-05, CL-09 | Under REQ-233 and REQ-234, once an item has expired, does it stay removed when the system clock is set back before its content was deleted? | An item that expired does not come back when the clock is set back | recording expiry as an intent (1.3) |
-| 5 | REQ-216; CK-17 | Under REQ-216, which kind is recorded for a path that exists but whose kind cannot be read within the capture deadline, for example on an unreachable network share? | Recorded as unknown, and the copy is still collected | the deadline branch of the existence check |
-| 6 | REQ-262, REQ-267 | Under REQ-262 and REQ-267, what is the name of a path that has no last segment, such as a drive root? | Its name is the normalised root path itself | summary and search name of such a path |
-| 7 | REQ-220, REQ-260, REQ-263, REQ-267; 01 REQ-42 | Under REQ-260, REQ-263 and REQ-267, how is an unpaired surrogate code unit of a text item shown, and can a literal query (01 REQ-42) match it? | Shown and searched as U+FFFD | display and search names of such text |
-| 8 | REQ-223; CD-09 | Under REQ-223, are two path spellings that differ only in letter case the same path when neither can be resolved because the paths no longer exist? | The same item | that branch of the file compare |
-| 9 | REQ-237, REQ-232, REQ-233, REQ-241 | Under REQ-237, when retention days, the image total limit and the maximum item count are lowered in one settings change, in what order are expired items, excess images and excess normal items removed? | Expired items, then the item count, then disk space (the owner's wording; the amended spec text decides what the third step measures) | a settings change that lowers more than one limit |
-| 10 | REQ-286, REQ-279, REQ-280 | Under REQ-286, when a take has emptied the system clipboard and then fails to put the item's content on it, what does the system clipboard hold and what does the user see? | No paste is sent, an error is shown, and the item is kept | the `PartlyWritten` branch of the write and its fault-injected H test |
+| # | Question | Answered by (final 2) |
+| --- | --- | --- |
+| 1 | Is a picture offered only in a registered format such as `PNG` a bitmap picture? | REQ-217 (only `CF_BITMAP`, `CF_DIB`, `CF_DIBV5` count); CK-18 |
+| 2 | Is the fourth byte of a 32-bit bitmap whose header declares no alpha channel part of the picture? | REQ-221, REQ-223 (padding; opaque; not compared); CD-14, CP-09 |
+| 3 | What catalog does the launcher hold while PERF-208 is measured? | PERF-208 (01's section 3.1 benchmark condition, 2,000 entries, for every measurement) |
+| 4 | Does an expired item come back when the clock is set back? | REQ-234 (irreversible from the first view that hid it); CL-10 |
+| 5 | What kind has a path whose kind cannot be read within the deadline? | REQ-216 (unknown, never treated as a folder) |
+| 6 | What is the name of a path with no last segment? | REQ-262, REQ-267 (the whole root in normal form); CQ-32 |
+| 7 | How is an unpaired surrogate shown and searched? | REQ-220 (U+FFFD in summary, preview, search name and Q; kept as is otherwise); CQ-33 |
+| 8 | Are two missing paths that differ only in case the same path? | REQ-223 (the same, also for separators); CD-13 |
+| 9 | In what order do removals run when several rules apply at once? | REQ-232, REQ-237 (expired, image total, item count); CG-19 |
+| 10 | What happens when a take emptied the clipboard and then failed to write? | REQ-286 (clipboard empty, no paste, notice, item unchanged, not a copy); CP-17 |
 
 Raised by the plans, but already decided by the spec; the plan makes the stated choice:
 
@@ -358,7 +361,7 @@ Raised by the plans, but already decided by the spec; the plan makes the stated 
 | Formats offered on an image take | REQ-281 and REQ-221 ask for a bitmap "常见程序" can paste; which formats is implementation-defined | the standard bitmap formats, the exact set settled by S7 and CP-08, CP-09 |
 | Equal hotkeys | REQ-249 forbids equal bindings; how the invalid edit is handled is implementation-defined | the later change is refused with a notice; the earlier value stays |
 | Duplicate paths in one list | REQ-216 records every path and its order; REQ-242 counts paths; REQ-223 uses a set only for equality | all kept in order and counted |
-| Network paths | REQ-215, REQ-216, REQ-245 | a path on a share is a disk path; a lost share makes it a failed path, not a virtual file |
+| Network paths | REQ-215, REQ-216, REQ-245 | a path on a share is a disk path; a lost share makes it a failed path, not a virtual file; a share that does not answer within the declared deadline gives the kind unknown (REQ-216) |
 | Screen when the history window replaces the input window, foreground-window mode | REQ-257, WIN-201, 01 REQ-10 | the screen of the foreground window just before the summon (during a switch, the input window); REQ-287's origin governs focus and paste only |
 
 Boundaries read as determined, with the clause that decides them: an oversized content never falls back to another
@@ -368,8 +371,10 @@ the over-limit state, since REQ-241 belongs to stage 6 of REQ-214; a paste that 
 
 Implementation-defined choices made here, not gaps: the default hotkey, the keys of 1.6, the pin limit of 100, the
 file-list default of 100, the setting ranges, the deadlines (read 800 ms, write 500 ms, existence check of a file
-list 500 ms off the clipboard thread, delete 2 s, clear 10 s, expiry 60 s), the window size, source shown by name,
-`disk_bytes` as the sum of file lengths.
+list 500 ms off the clipboard thread, which is REQ-216's deadline for telling a file from a folder, delete 2 s,
+clear 10 s, expiry 60 s, REQ-234's declared time), the window size, source shown by name, `disk_bytes` as the sum of
+file lengths, and the method CP-17 asks the implementation notes to give for making a write fail after the clipboard
+was emptied (the fault switch of 4.1).
 
 ## 4. Tests and acceptance
 
@@ -385,41 +390,43 @@ copies, real files or a restart: H. Anything the window shows (rows, preview, di
 or what another program receives (an editor's text, a folder's files): D. The CQ filter is the core matcher's answer
 over stated names, which the window only draws: C, with D smoke. Expiry runs on H with a clock-offset file, the one
 input not taken from the real system, since an automated run must not move the operator's clock. M only where no
-automated layer reaches. Separately, **C holds a test of the pure logic of every vector**, one per id (174, count
+automated layer reaches. Separately, **C holds a test of the pure logic of every vector**, one per id (182, count
 checked against the spec): the classification of a format list, the zone order after an operation sequence, the take
 outcome, the session's answer to a key, the geometry. Those C tests are a floor, not the proof counted here.
 
 | Group | C | H | D | M |
 | --- | --- | --- | --- | --- |
-| CK-01 to CK-17 | | 01, 03 to 16 | 02, 17 | |
+| CK-01 to CK-18 | | 01, 03 to 16, 18 | 02, 17 | |
 | CS-01 to CS-10 | | all | | |
-| CD-01 to CD-12 | | all | | |
-| CL-01 to CL-09 | | all (05 to 09 with the clock offset) | | |
-| CG-01 to CG-18 | | 03 to 18 | 01, 02 | |
+| CD-01 to CD-14 | | 01 to 13 | | 14 |
+| CL-01 to CL-10 | | all (05 to 10 with the clock offset) | | |
+| CG-01 to CG-19 | | 03 to 19 | 01, 02 | |
 | CI-01 to CI-08 | | | all | |
-| CQ-01 to CQ-31 | all | | | |
+| CQ-01 to CQ-33 | 01 to 32 | | 33 | |
 | CW-01 to CW-11 | | | all | |
 | CN-01 to CN-08 | | | all | |
-| CP-01 to CP-16 | | | 01 to 04, 06, 07, 10 to 16 | 05, 08, 09 |
+| CP-01 to CP-17 | | | 01 to 04, 06, 07, 10 to 17 | 05, 08, 09 |
 | CT-01 to CT-11 | | 11 | 01 to 10 | |
 | CR-01 to CR-07 | | 02 to 05, 07 | 01, 06 | |
 | CM-01 to CM-05 | | | 01, 02, 03, 05 | 04 |
 | D-01 to D-11, history window | | | 01 to 06, 08 | 07, 09, 10, 11 |
-| **Count (174)** | **31** | **68** | **67** | **8** |
+| **Count (182)** | **32** | **72** | **69** | **9** |
 
 The D rows that carry the judgement: CK-02 pastes into a rich edit control that applies no style and reads back plain
 `标题` with no bold run and no link; CG-01 scrolls the preview to the end, checks the last line, pastes into the editor
 probe and compares all 1,048,576 characters, and CG-02 pastes the refused text the same way; CT-01 to CT-10 run as one
 sequence through the real window, the real clear dialog (cancel in CT-07, the check box in CT-10) and a real restart
 for CT-03, with the CT-05 residue scan of the data folder; CK-17 and CI-01 read the row and the preview from the
-state file. Smoke a layer up: CQ-20, CQ-26, CQ-27 and CQ-31 on D.
+state file; CQ-33 reads the row and preview from the state file and the code units from the clipboard after the
+copy-only take; CP-17 drives the take with the fault switch on and checks the editor, the notice and the order. Smoke a
+layer up: CQ-20, CQ-26, CQ-27, CQ-31 and CQ-32 on D.
 
 Not reachable by an automated layer:
 
 | Vector | Reason | Automated part |
 | --- | --- | --- |
 | CP-05 | the origin must run elevated, which needs the consent prompt | the paste path with an origin that ignores input (D) |
-| CP-08, CP-09 | the observable is a real image editor's picture; a probe that reads the clipboard like an editor could pass where an editor fails | H reads back every written format pixel-exact, alpha included |
+| CP-08, CP-09, CD-14 | the observable is a real image editor's picture; a probe that reads the clipboard like an editor could pass where an editor fails | H reads back every written format pixel-exact, alpha included; for CD-14, one item and alpha 255 throughout |
 | CM-04, D-11 | two monitors with different scaling, and a judgement of sharpness | scaling arithmetic and re-layout on a DPI change (C) |
 | D-07, D-09, D-10 | unplugging a monitor, changing scaling, moving the taskbar on the operator's system | the geometry on LAYOUT-1 (C) |
 
@@ -437,7 +444,7 @@ Test means added, all behind the `desktop-tests` feature: the state file gains m
 preview descriptor, status line and readouts; the clock-offset file; `ft-probe` gains modes to copy text, a bitmap, a
 file list or any named format with given bytes, to hold the clipboard open for a time, to race a write against the
 program's close (S3), and a multi-line editor and a rich edit control; a fault switch that fails one
-`SetClipboardData` (ruling 10).
+`SetClipboardData` after `EmptyClipboard`, the method CP-17 asks the implementation notes to give (REQ-286).
 
 ### 4.2 Performance
 
@@ -458,7 +465,7 @@ measured first, on the same build, with an empty history.
 | PERF-205 | a copy by the probe to the row on screen, window shown | frame capture and the probe's timestamp | p95 > 1 s |
 | PERF-206 | idle processor use, declared as in 01: at most 0.1 % of one logical processor over 600 s, from 60 s after the last hide, `GetProcessTimes` | the harness checks the clipboard sequence number did not move during the window (launcher baseline 0.0078 %, measured) | average > 0.1 % |
 | PERF-207 | 20 distinct short texts 0.1 s apart, 32 rounds | the first 20 rows after each round | any round with a text missing or out of order |
-| PERF-208 | `PrivateUsage`, with the working set reported beside every sample. Launcher warm first: its PERF-07 sequence on the same benchmark catalog as the 01 measurement report (ruling 3). Then the 100 pictures copied through the real clipboard by the probe; samples: hidden before the first summon; every 50 ms from each image copy until 1 s after its record is stored; the same from Enter on an image take until 1 s after the window hides; hidden settled after the whole sequence; shown maximum. Then 29 more pictures by real copies and the same samples at 129. The probe build's renderer diagnostic (S2) runs once at each size | `GetProcessMemoryInfo` from outside; the memory probe for the breakdown | any hidden sample taken 1 s or more after a capture or take > 30 MB; settled hidden > 30 MB at 100 or at 129; hidden(129) − hidden(100) ≥ 8,294,400 bytes; shown > 80 MB; more than one rasteriser block |
+| PERF-208 | `PrivateUsage`, with the working set reported beside every sample. Launcher warm first: its PERF-07 sequence on 01's section 3.1 benchmark catalog of 2,000 entries, as in the 01 measurement report, held for every sample (PERF-208). Then the 100 pictures copied through the real clipboard by the probe; samples: hidden before the first summon; every 50 ms from each image copy until 1 s after its record is stored; the same from Enter on an image take until 1 s after the window hides; hidden settled after the whole sequence; shown maximum. Then 29 more pictures by real copies and the same samples at 129. The probe build's renderer diagnostic (S2) runs once at each size | `GetProcessMemoryInfo` from outside; the memory probe for the breakdown | any hidden sample taken 1 s or more after a capture or take > 30 MB; settled hidden > 30 MB at 100 or at 129; hidden(129) − hidden(100) ≥ 8,294,400 bytes; shown > 80 MB; more than one rasteriser block |
 | PERF-209 | (a) time the clipboard is held per read and per write; (b) 200 copy-then-paste cycles of a second process, with and without this program | (a) durations logged in test builds; (b) the second process's failures and open latency | (a) p95 > 10 ms for benchmark text or > 50 ms for a benchmark picture; (b) any failure, or p95 latency more than 5 ms above the baseline |
 | PERF-210 | PERF-201 and PERF-202 at 10,000 items (the benchmark mix times five, 129 pictures); UI liveness during a search | as above; `SendMessageTimeout` probes | declared: PERF-201 p95 > 100 ms; PERF-202 p95 > 300 ms; any probe answered after 100 ms |
 
@@ -487,13 +494,13 @@ PERF-06; a change needs a measurement that forces it.
 | 1 | `ft-common` and `ft-win-common` by moving files; `SurfaceSpec` (running now; `surface.rs` is not part of it) | Every 01 test passes unchanged; the 01 performance run in quick mode is within noise; `cargo deny`; the lock file differs by workspace members only | all of it |
 | 2 | `ft-clip-core`: model, pipeline, dedupe, limits, expiry, take rules, settings, readouts | The pure tests of every CK, CS, CD, CL, CG, CT and CR vector; a count test that every id has one | all C tests of the phase |
 | 3 | Store: record codec (pure), log and blob files, intents, recovery, sweep, compaction, bitmap reader and writer | C: codec round trips, torn and damaged records. H: a kill between every two durable steps of a capture, a file refresh, a delete, a clear of 1,000 items and an eviction during an add, each followed by a restart; a write that fails (REQ-246); a damaged log (REQ-247) | after every restart: the surviving order and paths equal the expected, readouts match, no killed text or pixels are findable in the folder |
-| 4 | Clipboard thread and engine thread | H: the H rows of 4.1; S3's racing-writer test as a regression; the `PartlyWritten` fault test; the WIN-208 and WIN-209 checks | CS-01, CS-07 and CS-09 scans; CR-05 in 32 of 32 rounds; the operator's sequence number unchanged by the H run |
+| 4 | Clipboard thread and engine thread | H: the H rows of 4.1; S3's racing-writer test as a regression; the `Emptied` fault test (the clipboard holds no format afterwards, no item is added or changed, no paste is sent); the WIN-208 and WIN-209 checks | CS-01, CS-07 and CS-09 scans; CR-05 in 32 of 32 rounds; the operator's sequence number unchanged by the H run |
 | 5 | Search (reference, fast, differential) and the history session | C: CQ-01 to CQ-31, the pure tests of CN, CW, CM and D; the differential test; a cost test in the style of 01's `cost.rs` | zero differences; S4's bound met in a release bench |
 | 6 | The surface: `surface.rs` with its tests, history mode, drawing, preview, menus, clear dialog, take and paste, hotkey | D: the D rows of 4.1; every 01 desktop test still passes | all D tests three runs in a row |
 | 7 | Measurement and report | PERF-201 to PERF-210 as in 4.2; the manual checks and S8's trial; `docs/02-clipboard/report.md` | every row of 4.2 |
 
-Phases 0 and 1 run now and do not wait for the spec amendment. Phase 2 and every later phase start only after final 2
-of `specs/02-clipboard.md` is on `main` and the branch is synced, so they build on the amended text, not on section 3.
+Phases 0 and 1 run now. Final 2 of `specs/02-clipboard.md` is on `main` (`3ad72a7`); phase 2 and every later phase
+start only after the branch is synced with it, so they build on its text.
 Phases 3 and 5 depend only on phase 2 and can run side by side. A spec gap found later is handled as `AGENTS.md`
 requires and listed at the end of its task.
 
@@ -505,9 +512,9 @@ code-owned, so each of these needs the owner's review for the manifest lines alo
 | # | Title | Contains | Depends on | May touch |
 | --- | --- | --- | --- | --- |
 | 0 | `docs(02-clipboard): spike results and design` | S1 to S6, S8, S9 numbers, the budget table with measured values, declared values. No code: the spikes are thrown away | the owner's go-ahead (given) | `docs/02-clipboard/` |
-| (spec) | `specs/02-clipboard.md` final 2 with the rulings of section 3 | amended requirements and vectors | the owner's rulings (given) | `specs/` |
+| (spec) | `specs/02-clipboard.md` final 2, merged as `3ad72a7` | the answers named in section 3 | — | `specs/` |
 | 1 | `refactor(common): move matching, path keys and placement to ft-common` | file moves, re-exports, `SurfaceSpec`; `ft-win-common` with `util.rs` and the file helpers. Not `surface.rs`, which lands with pull request 6 | 0 may run beside it | `crates/ft-common/`, `crates/ft-win-common/`, `crates/ft-launcher-core/{Cargo.toml,src/}`, `crates/ft-launcher-win/{Cargo.toml,src/lib.rs,src/util.rs,src/storage.rs}`, `Cargo.toml` (members), `Cargo.lock` |
-| 2 | `feat(clip-core): history model and capture rules` | phase 2 | 1; final 2 on `main` and the branch synced | `crates/ft-clip-core/`, `Cargo.toml` (members), `Cargo.lock` |
+| 2 | `feat(clip-core): history model and capture rules` | phase 2 | 1; the branch synced with final 2 on `main` | `crates/ft-clip-core/`, `Cargo.toml` (members), `Cargo.lock` |
 | 3 | `feat(clip-core): store records and bitmap reader` | the pure half of phase 3 | 2 | `crates/ft-clip-core/` |
 | 4 | `feat(clip-core): search and the history session` | phase 5 | 2 | `crates/ft-clip-core/`, `crates/ft-common/` (the `flat` function made public) |
 | 5 | `feat(clip-win): store files, clipboard thread and engine` | the Windows half of phase 3, phase 4, the H kit with its window station | 3 | `crates/ft-clip-win/`, `Cargo.toml` (members), `Cargo.lock`, `src/bin/ft-probe.rs` |
@@ -569,12 +576,13 @@ the reference path, over a second matcher: the rules stay in one place (REQ-266)
 the lead agreed on it. One rendering surface answers the largest measured retained allocation, one engine owns the
 store and the history, identity is exact, the capture constructor keeps sensitive content out by construction, and
 search keeps one matcher behind a differential test, with no new crate. The owner has since made the window, image
-format, phase 0 gate and delayed-rendering decisions final and ruled on the ten questions of section 3.
+format, phase 0 gate and delayed-rendering decisions final, and final 2 of the spec answers the ten questions of
+section 3.
 
 Carried over, with source:
 - From P1: the sequence number registered before the clipboard is closed, tested against a writer racing the close
-  (1.4, S3); the order of removals when several limits drop at once (question 9); real-editor and large-text desktop
-  checks (CK-02, CG-01 on D).
+  (1.4, S3); the order of removals when several rules apply at once (question 9, now REQ-232 and REQ-237);
+  real-editor and large-text desktop checks (CK-02, CG-01 on D).
 - From P3: the renderer diagnostic with a failing threshold (S2, PERF-208); the private window station for headless
   tests, save and restore only as fallback (S9, 4.1); the real lock, sleep and reconnect trial (S8); releasing held
   modifiers before the paste (1.6); the launcher's catalog during PERF-208 (question 3).
@@ -586,5 +594,5 @@ Rejected: two windows (a possible second 6.2 MB rasteriser block, priced by P3 a
 across two windows instead of by construction); PNG through the system codec (a decode in every dedupe, validity
 check and take, and the codec in the identity path); digest-only identity (REQ-223 asks for exact equality, and a low
 collision chance is a risk estimate); memory-mapped text packs (the budget met through the choice of metric, the
-working set still holding them, fallback heap reads charged); leaving 15 vectors to manual checks (P1; eight remain
+working set still holding them, fallback heap reads charged); leaving 15 vectors to manual checks (P1; nine remain
 manual here, each with its reason in 4.1).
