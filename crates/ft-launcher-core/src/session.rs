@@ -5,6 +5,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+pub use ft_common::summon::SummonGate;
+
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
@@ -12,12 +14,6 @@ use crate::search::{search, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use crate::text::Query;
 use crate::user::UserData;
-
-/// Asked before a hotkey press summons the window (WIN-10). 04-preferences supplies the do-not-disturb
-/// rule; until then every press is allowed.
-pub trait SummonGate {
-    fn allows_summon(&self) -> bool;
-}
 
 pub struct AllowAll;
 

@@ -1,0 +1,13 @@
+[package]
+name = "ft-common"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Logic the FinalTools modules share, with no operating-system calls: matching, path keys, placement."
+
+[dependencies]
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+serde = { version = "1", features = ["derive"] }
+unicode-general-category = "1.1"

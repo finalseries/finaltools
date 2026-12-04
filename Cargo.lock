@@ -11,10 +11,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "ft-launcher-core"
+name = "ft-common"
 version = "0.0.0"
 dependencies = [
  "pinyin",
+ "serde",
+ "unicode-general-category",
+]
+
+[[package]]
+name = "ft-launcher-core"
+version = "0.0.0"
+dependencies = [
+ "ft-common",
  "serde",
  "serde_json",
  "unicode-general-category",
@@ -25,6 +34,14 @@ name = "ft-launcher-win"
 version = "0.0.0"
 dependencies = [
  "ft-launcher-core",
+ "ft-win-common",
+ "windows",
+]
+
+[[package]]
+name = "ft-win-common"
+version = "0.0.0"
+dependencies = [
  "windows",
 ]
 

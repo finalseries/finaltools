@@ -4,14 +4,11 @@
 pub mod bench;
 pub mod catalog;
 pub mod filter;
-pub mod matcher;
-pub mod name;
-pub mod pathkey;
 pub mod persist;
 pub mod placement;
-pub mod reading;
 pub mod search;
 pub mod session;
 pub mod settings;
-pub mod text;
 pub mod user;
+
+pub use ft_common::{matcher, name, pathkey, reading, text};
