@@ -78,7 +78,7 @@ Spec: REQ-80
 ## GAP-12
 Status: resolved
 Question: Under REQ-73, is a .com, .bat or .cmd user item an executable file whose start directory is its own folder?
-Spec: REQ-88
+Spec: REQ-73
 
 ## GAP-13
 Status: resolved
