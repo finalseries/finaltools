@@ -14,7 +14,7 @@ named by the spec's ids. Entries of `specs/GAPS.md` are named by their position 
 | System | Windows 11 Pro 25H2, version 10.0.26200.9974, en-US display language |
 | Input method | Chinese (Simplified) input method active, Chinese mode for new windows |
 | Toolchain | Rust 1.85.0 |
-| Code measured | the launcher and the harness at commit `2e778e3`, the last commit that changes code: every answer of `specs/GAPS.md` and every ruling of the third review is in it, and no stop is left (section 6). The commit after it changes only `docs/` |
+| Code measured | the launcher and the harness at commit `2e778e3`, the last commit that changes code: every answer of `specs/GAPS.md` and every ruling of the third review is in it, and no stop is left (section 6). The commits after it change only `docs/` |
 | Launcher build | `cargo build --release --bin finaltools --target-dir target/measure`: release profile, no features, so none of the test switches and no state file |
 | Harness | `tests/perf.rs`, built with `cargo test --release --features desktop-tests --test perf`; it is a separate process |
 
@@ -655,7 +655,7 @@ processor load are the same check; with the trace, 200 runs under the same load 
 ## 8. Final run on Rust 1.85.0
 
 Run on commit `2e778e3`, the last commit that changes code, with `rustc 1.85.0 (4d91de4e4 2025-02-17)`. Section 2
-was measured on it too. The commit after it changes only `docs/`; the gates below ran on that commit.
+was measured on it too. The commits after it change only `docs/`; the gates below ran on the last of them.
 
 | Check | Command | Result |
 | --- | --- | --- |
