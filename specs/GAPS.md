@@ -104,3 +104,53 @@ Spec: REQ-90
 Status: resolved
 Question: Under REQ-41 and REQ-81, does a character that case-insensitive comparison relates to a letter a to z without being one, such as the Kelvin sign or the long s, count as an English letter?
 Spec: REQ-91
+
+## GAP-18
+Status: resolved
+Question: Under REQ-217, does clipboard content that offers an image only in a registered format such as PNG, with no standard bitmap format, count as containing a bitmap image?
+Spec: REQ-217
+
+## GAP-19
+Status: resolved
+Question: Under REQ-221 and REQ-223, is the fourth byte of each pixel of a 32-bit bitmap whose header declares no alpha channel transparency, or padding that is ignored?
+Spec: REQ-221
+
+## GAP-20
+Status: resolved
+Question: Under PERF-208, what size is the launcher's catalog while the shared 30 MB budget is measured?
+Spec: PERF-208
+
+## GAP-21
+Status: resolved
+Question: Under REQ-233 and REQ-234, does an entry that has expired come back when the system clock is set back before its content has been deleted?
+Spec: REQ-234
+
+## GAP-22
+Status: resolved
+Question: Under REQ-216, what type does a path get when it exists but it cannot be told within the time limit whether it is a file or a folder?
+Spec: REQ-216
+
+## GAP-23
+Status: resolved
+Question: Under REQ-262 and REQ-267, what are the name and the search name of a path with no last segment, such as a drive root or a share root?
+Spec: REQ-262
+
+## GAP-24
+Status: resolved
+Question: Under REQ-220, REQ-260 and REQ-267, how is an unpaired UTF-16 surrogate in a text entry shown and searched?
+Spec: REQ-220
+
+## GAP-25
+Status: resolved
+Question: Under REQ-223, are two paths that differ only in letter case the same path when neither of them exists any more?
+Spec: REQ-223
+
+## GAP-26
+Status: resolved
+Question: Under REQ-237, in what order are entries removed when one settings change lowers several limits at once?
+Spec: REQ-237
+
+## GAP-27
+Status: resolved
+Question: Under REQ-286, what happens when a use has already emptied the system clipboard and writing the entry to it then fails?
+Spec: REQ-286
