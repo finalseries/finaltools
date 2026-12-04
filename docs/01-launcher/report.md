@@ -526,6 +526,44 @@ does), then both stores written and read back into a new session with M1 primary
 second restart. N-06 opens X K times without finishing any, removes and adds it back, then finishes all K;
 the control run does the same without the removal.
 
+## 4b. Vectors of section 4.14 (spec final v3)
+
+Spec final v3 (PR #7, `db5fc45`) added section 4.14: the catalog CAT-E and the vectors Y-01 to Y-20, for
+REQ-89 to REQ-91. Each has a core test named by its id in `crates/ft-launcher-core/tests/vectors.rs` (`y_01` for
+Y-01). CAT-E and both tables are read from the spec text, as CAT-C and the X tables are:
+`every_section_4_14_row_has_a_test` checks every id against the spec. `cat_e_holds_the_characters_section_4_14_names`
+checks that the parsed names hold what the spec writes as JSON escapes: the Kelvin sign U+212A in E07 and the
+long s U+017F in E08. It also checks that every letter of E04 is full-width. Y-20 asserts the marked positions
+and that `!?` is not marked. "Before" names a test that already had the same input and expectation.
+
+Every vector passed on this branch's code as it stood after the merge of `main` (`a40c9dd`), before any change;
+reading REQ-89 to REQ-91 and the amended REQ-81 and REQ-86 found no difference either (section 11). Run on
+the matcher of PR #5 (`1c51e4c`, before this pull request's changes), Y-09, Y-16, Y-19 and Y-20 fail, so the
+vectors exercise the answers.
+
+| Vector | Query | Expected | Core test | Before | Result before any fix | On PR #5's matcher (`1c51e4c`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Y-01 | `officezs` | E01 | `y_01` | no; the same input in `gap_15_a_run_of_marks_between_units_is_passed_over_or_typed_whole` (answers.rs) | pass | pass |
+| Y-02 | `office··zs` | E01 | `y_02` | `gap_15_…` (answers.rs), `stated_forms_match` (forms.rs) | pass | pass |
+| Y-03 | `office·zs` | not E01 | `y_03` | `gap_15_…` (answers.rs), `combinations_no_requirement_states_do_not_match` (forms.rs) | pass | pass |
+| Y-04 | `office··zhushou` | E01 | `y_04` | no | pass | pass |
+| Y-05 | `foobarzs` | E02 | `y_05` | no | pass | pass |
+| Y-06 | `foo·barzs` | E02 | `y_06` | no | pass | pass |
+| Y-07 | `foobar-zs` | E02 | `y_07` | no | pass | pass |
+| Y-08 | `foo·bar-zs` | E02 | `y_08` | no | pass | pass |
+| Y-09 | `qqyy` | E03, E05, E06 | `y_09` | `gap_16_…` (answers.rs) for E03 and E05 | pass | fail |
+| Y-10 | `qqyy!?` | E03, not E05, E06 | `y_10` | `gap_16_…` (answers.rs) for E03 | pass | pass |
+| Y-11 | `qqyy!` | not E03 | `y_11` | `gap_16_…` (answers.rs), `combinations_…` (forms.rs) | pass | pass |
+| Y-12 | `qqyy?` | not E03 | `y_12` | `gap_16_…` (answers.rs), `combinations_…` (forms.rs) | pass | pass |
+| Y-13 | `qqyyé` | E05, not E03 | `y_13` | `gap_16_…` (answers.rs) for E05 | pass | pass |
+| Y-14 | `qqy` | E06, not E03, E05 | `y_14` | no (the same on QQ音乐! in forms.rs) | pass | pass |
+| Y-15 | `officewd` | E04, not E01 | `y_15` | no | pass | pass |
+| Y-16 | `kxgj` | not E07 | `y_16` | no (`kyy` on the Kelvin sign and 音乐 in `gap_17_…`) | pass | fail |
+| Y-17 | `mt` | not E08 | `y_17` | no | pass | pass |
+| Y-18 | `mi` | E08 | `y_18` | no | pass | pass |
+| Y-19 | `qqyy` | E06 before E03 | `y_19` | no | pass | fail |
+| Y-20 | `qqyy` | E03 marks QQ, 音, 乐, not `!?` | `y_20` | `gap_16_…` (answers.rs): `qqyy` on QQ音乐!? marks the first four characters | pass | fail |
+
 ## 5. Checks that need a person
 
 These are not automated: they need a second or third monitor, a change to the operator's system, or the
@@ -988,3 +1026,70 @@ and the log lines.
 | `.github/cleanroom/gap-gate.sh HEAD` | passed: 0 open and 14 resolved entries |
 | `.github/cleanroom/diff-scan.sh 1cd74b1 HEAD` | passed, no findings |
 | `.github/cleanroom/lock-delta.sh 1cd74b1 HEAD` | no crate added, removed or changed |
+
+## 11. The fifteenth to seventeenth entries
+
+The three questions of section 10 ("Questions the amended text leaves open") were put to the code owner, who
+answered them on 2026-12-04. Spec final v3 (PR #7, merged to `main` as `db5fc45`) states the answers as REQ-89,
+REQ-90 and REQ-91. It amends REQ-46, REQ-81, REQ-86 and the paragraph before the 2.5 table, adds the vectors of
+section 4.14 (section 4b), and marks entries 15 to 17 of `specs/GAPS.md` resolved. All seventeen entries are
+resolved and the gap gate passes. The two details first built as the lead's rulings are now the spec's: a run
+between two units is typed whole or left out whole (REQ-89), and so is the run after the last unit (REQ-90).
+The code owner accepted both on 2026-12-04. Design section 3 has the forms table and the character classes.
+
+| Entry | Answer | As built | Tests |
+| --- | --- | --- | --- |
+| 15th (REQ-89) | A mark of N in the mixed form may be typed as written or left out: the present behaviour stays | No behaviour change. A run of punctuation and symbols between two units is passed over or typed whole as written; separate runs each on their own; a part of one run is neither (`office·zs` does not find Office··助手), as REQ-89 states | `gap_15_a_run_of_marks_between_units_is_passed_over_or_typed_whole` (passes before and after: it pins), rows in `tests/forms.rs` |
+| 16th (REQ-90) | The characters after the last English word or Han character may always be left out | They may be left out whatever their class, or typed as written as before; they are one run, left out or typed whole, as REQ-90 states. `qqyy` finds QQ音乐!, QQ音乐é and QQ音乐 ②; `qqyy!` and `qqyy?` do not find QQ音乐!?. At the prefix level, never exact (REQ-86); marks only what Q used (REQ-51). A prefix of the mixed form is still not a match (`qqy` on QQ音乐!) | `gap_16_the_characters_after_the_last_unit_may_be_left_out_whole` (fails without the change), rows in `tests/forms.rs` |
+| 17th (REQ-91) | Neither the Kelvin sign nor the long s is an English letter; only A to Z, a to z and their full-width forms | Judged on the character as written in N. The Kelvin sign and the long s are Other characters: they start no word and stop a match (`kt` on "Kelvin Tools" and `kyy` on K音乐, each written with the Kelvin sign, no longer match). Literal matching and the query's folding are unchanged: the Kelvin sign folds to `k` on both sides, the long s stays `ſ` | `gap_17_english_letters_are_a_to_z_and_their_full_width_forms_as_written` (fails without the change), rows in `tests/forms.rs`; the code point sweep `exactly_punctuation_symbols_separators_and_white_space_are_passed_over` now covers the Kelvin sign too |
+
+`tests/prefixes.rs` lists exactly the same holes as before. The mixed form's missing prefixes stay missing: no
+vector name has characters after its last unit, and `qqy` on QQ音乐! is pinned in `tests/forms.rs`.
+
+**Read against spec final v3.** After the merge of `main` (`a40c9dd`), every vector of 4.14 passed on the code
+as it stood (section 4b). REQ-89 to REQ-91 and the amended REQ-46, REQ-81 and REQ-86 were then read against the
+code, not only against their vectors. No difference was found, so the code is unchanged; comments now cite the
+requirements.
+- REQ-89: a run between two units is left out or typed whole; separate runs are each decided on their own;
+  any other character between two units stops the match, typed or not.
+- REQ-90: the trailing run is left out or typed whole, whatever its class. A mixed match is always at the
+  prefix level: Q holds readings where N has Han characters, so it can never equal N, and only a literal match
+  can be exact (REQ-86). The last unit must be reached in full: a Han character's full reading is never cut,
+  and every English character is consumed in order.
+- REQ-81: digits are 0 to 9 and their full-width forms. The code classes a character as a digit when it maps
+  to 0 to 9 after full-width mapping and lower case, which is exactly those twenty characters.
+- REQ-91 does not change REQ-41 and REQ-42; the literal match is unchanged.
+
+Two behaviours spec final v3 does not determine keep the code's present behaviour and are put to the code
+owner as questions:
+1. Under REQ-89, when white space stands inside a run of punctuation or symbols between two units (Office · -
+   助手), is that one run (typed or left out whole) or two runs, each decided on its own? The code treats it as
+   one run: white space is not a character of the name (REQ-48), so `office·zs` does not find that name.
+2. Under REQ-41 and REQ-42, does a literal `s` find the long s, as it does under Unicode case folding? The code
+   uses lower-case mapping: `k` finds the Kelvin sign literally, `s` does not find the long s.
+
+**Measured again.** The last full harness run was on the launcher built from `e290174`, with no person's input
+recorded. By the code owner's decision of 2026-12-04, the final head of this pull request has no full harness
+run and no independent review; the commits after `e290174` change no code that runs (the merge of `main` adds
+only `specs/`, and `a40c9dd` onwards adds tests, comments and docs). Every budget passes:
+
+| Budget | Spec limit | Measured: p50 / p95 / max | Result |
+| --- | --- | --- | --- |
+| PERF-01 | 0.1 s | in front and focused: 9.19 / 12.24 / 13.28 ms; first final frame: 37.18 / 45.64 / 50.30 ms | pass |
+| PERF-02 | 0.1 s | 30.95 / 39.88 / 40.62 ms | pass |
+| PERF-03 | 0.1 s | not visible: 1.29 / 1.77 / 1.98 ms; first frame without the window: 16.50 / 17.60 / 18.81 ms; opened 32 of 32 | pass |
+| PERF-04 | 1 s | 62.62 / 74.74 / 143.58 ms (warm starts) | pass |
+| PERF-05 | declared 10 s | watched folder alone: 873.29 / 1,007.74 / 1,044.16 ms; real sources: 872.71 / 998.03 / 1,003.38 ms | pass |
+| PERF-06 | declared 0.1 % | 0.016 s in 600.0 s: 0.0026 %; one 15.6 ms step, at 187 s; no launcher log line in the window | pass |
+| PERF-07 hidden | 30 MB | 13.3 MB never shown, 23.3 MB after use, 22.1 MB after the idle window | pass |
+| PERF-07 shown | 80 MB | max 29.85 MB (p50 27.53) | pass |
+| PERF-08 | every key, final view | 32 of 32 bursts; 41.15 / 56.36 / 57.51 ms | pass |
+
+**Final run.** On the head after the merge of `main`, Rust 1.85.0:
+- Workspace tests, three runs in a row: 3 of 3, 296 passed, 0 failed, 0 ignored. Core 265: vectors 193, session
+  rules 24, units 14, answers 12, forms 5, common reading 4, reading data 4, start rule 4, cost 2, prefixes 2,
+  no rebuild 1. Windows crate 31.
+- Desktop suite, once: 32 of 32.
+- Clippy, the three variants: clean. `cargo deny --all-features check licenses sources bans`: ok.
+- No marker outside `specs/`. Gap gate passes with all seventeen entries resolved. Diff scan: no findings.
+  Lockfile: no change.

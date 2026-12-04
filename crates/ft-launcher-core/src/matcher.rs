@@ -11,6 +11,9 @@
 //! - reading initials: the same with the first letter of each reading (REQ-45);
 //! - mixed: N has Han text and English letters or digits, and Q is the whole of N with each Han run given as
 //!   its full readings or as its reading initials and the English letters and digits as written (REQ-46).
+//!   A run of punctuation and symbols between two units is passed over or typed whole as written (REQ-83,
+//!   REQ-89); the characters after the last unit, whatever they are, are left out whole or typed whole as
+//!   written (REQ-90); a part of a run is neither.
 //!
 //! Character classes are those of [`crate::name::Class`]: initials and readings, the mixed form included,
 //! pass over punctuation, symbols and white space between the units they use, and stop at anything that is
@@ -380,21 +383,19 @@ impl Matcher {
                     other |= c.class == Class::Other;
                     j += 1;
                 }
-                let between = j < chars.len();
                 // Between two units, any character other than punctuation, a symbol or white space stops the
                 // match (REQ-83), and the mixed form needs the units after it.
-                if between && other {
+                if j < chars.len() && other {
                     self.steps += steps;
                     return None;
                 }
+                // The run is left out of Q whole or typed whole as written, never in part (REQ-89, REQ-90).
+                // Between two units it holds only punctuation, symbols and white space, which are passed over
+                // (REQ-83); after the last unit it may hold anything, and may be left out (REQ-90).
                 next.reset(size);
                 for &p in &cur.keys {
                     let Some((st, node)) = cur.slot[p] else { continue };
-                    // Between two units, punctuation and symbols are passed over (REQ-83).
-                    if between {
-                        next.relax(p, st, node);
-                    }
-                    // Or given as written, as before; what REQ-46 says of them is an open question.
+                    next.relax(p, st, node);
                     let mut end = p;
                     let ok_typed = chars[i..j].iter().all(|c| {
                         steps += 1;

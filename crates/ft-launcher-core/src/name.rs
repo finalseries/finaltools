@@ -11,8 +11,10 @@ use unicode_general_category::get_general_category;
 pub enum Class {
     /// A Han character; `readings` is `None` when the reading data has none for it.
     Han(Option<HanReadings>),
-    /// An English letter: `a` to `z` once folded. A letter of another script, or a Latin letter with a
-    /// diacritic, is not one.
+    /// An English letter: `A` to `Z`, `a` to `z` or one of their full-width forms, judged on the character as
+    /// written in N (REQ-81, REQ-91). A letter of another
+    /// script, a Latin letter with a diacritic, or a character that only folds to `a` to `z`, such as the Kelvin
+    /// sign (U+212A), is not one; nor is the long s (U+017F).
     English,
     /// `0` to `9` once folded. Other numeric characters (fractions, circled numbers, other scripts' numerals)
     /// are not digits.
@@ -77,13 +79,18 @@ fn is_han_char(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F)
 }
 
+/// `A` to `Z`, `a` to `z`, or their full-width forms (U+FF21..U+FF3A, U+FF41..U+FF5A), as written.
+fn is_english_letter(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}')
+}
+
 /// The class of `c`, whose folded form is `folded` and whose reading is `han`.
 fn class_of(c: char, folded: &[char], han: Option<HanReadings>) -> Class {
     if han.is_some() || is_han_char(c) {
         return Class::Han(han);
     }
     match folded {
-        [f] if f.is_ascii_lowercase() => Class::English,
+        _ if is_english_letter(c) => Class::English,
         [f] if f.is_ascii_digit() => Class::Digit,
         _ => match get_general_category(c).abbreviation().as_bytes()[0] {
             b'P' | b'S' => Class::Skip,

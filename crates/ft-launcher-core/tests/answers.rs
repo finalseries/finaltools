@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use ft_launcher_core::catalog::{CatalogBuilder, RawItem, RawTarget, ScanOutcome, SourceId};
-use ft_launcher_core::matcher::{Form, Matcher};
+use ft_launcher_core::matcher::{Form, Matcher, Tier};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::search::{search, SearchSet};
 use ft_launcher_core::text::Query;
@@ -211,7 +211,7 @@ fn the_mixed_form_passes_over_symbols_between_units_and_stops_at_anything_else()
 }
 
 /// REQ-83 names the characters passed over: general categories P, S and Z, and the White_Space property.
-/// Every Unicode scalar value that is neither Han nor an English letter or digit after REQ-41 folding is
+/// Every Unicode scalar value that is neither Han nor an English letter or digit as written (the seventeenth entry) is
 /// passed over by word initials exactly when it is one of them (`ab` on `ax?by`, which no literal match finds).
 #[test]
 fn exactly_punctuation_symbols_separators_and_white_space_are_passed_over() {
@@ -220,9 +220,7 @@ fn exactly_punctuation_symbols_separators_and_white_space_are_passed_over() {
     let mut m = Matcher::new();
     let q = Query::parse("ab").unwrap();
     for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
-        let mut folded = Vec::new();
-        ft_launcher_core::text::fold_into(c, &mut folded);
-        if matches!(folded[..], [f] if f.is_ascii_alphanumeric()) {
+        if c.is_ascii_alphanumeric() || ft_launcher_core::text::full_width_to_ascii(c) != c {
             continue;
         }
         let name = IndexedName::new(&format!("ax{c}by"));
@@ -236,4 +234,121 @@ fn exactly_punctuation_symbols_separators_and_white_space_are_passed_over() {
         checked += 1;
     }
     assert!(checked > 1_000_000, "{checked}");
+}
+
+/// The best match of `q` on `name` when it is through the mixed form: its tier and highlights.
+fn mixed(q: &str, name: &str) -> Option<(Tier, Vec<u32>)> {
+    Matcher::new()
+        .match_name(&Query::parse(q).unwrap(), &IndexedName::new(name))
+        .filter(|m| m.form == Form::Mixed)
+        .map(|m| (m.tier, m.highlights))
+}
+
+/// The fifteenth entry, answered on 2026-12-04: the present behaviour stays. In the mixed form a run of punctuation and
+/// symbols between two units is passed over or typed whole as written; separate runs each on their own; a
+/// part of one run is neither. Anything else between two units stops the match, typed or not (REQ-83).
+#[test]
+fn gap_15_a_run_of_marks_between_units_is_passed_over_or_typed_whole() {
+    let kept: &[(&str, &str)] = &[
+        ("Office·助手", "officezs"),
+        ("Office·助手", "office·zs"),
+        ("Office··助手", "officezs"),
+        ("Office··助手", "office··zs"),
+        ("Office · 助手", "office·zs"),
+        ("Office·助手·Pro", "officezspro"),
+        ("Office·助手·Pro", "office·zspro"),
+        ("Office·助手·Pro", "officezs·pro"),
+        ("Office·助手·Pro", "office·zs·pro"),
+    ];
+    for (name, q) in kept {
+        assert_eq!(mixed(q, name).map(|m| m.0), Some(Tier::Prefix), "{q} on {name}");
+    }
+    let none: &[(&str, &str)] = &[
+        ("Office··助手", "office·zs"),
+        ("Office·-助手", "office-zs"),
+        ("Office·-助手", "office·zs"),
+        ("QQ½音乐", "qqyy"),
+        ("QQ½音乐", "qq½yy"),
+    ];
+    for (name, q) in none {
+        assert_eq!(mixed(q, name), None, "{q} on {name}");
+    }
+}
+
+/// The sixteenth entry, answered on 2026-12-04: the characters of N after its last unit, whatever their class,
+/// may be left out of Q, and typing them as written still matches; they are one run, left out or typed whole
+/// (the lead's ruling). Such a match is at the prefix level (REQ-86) and marks only what Q used (REQ-51). A
+/// prefix of the mixed form is still not a match.
+#[test]
+fn gap_16_the_characters_after_the_last_unit_may_be_left_out_whole() {
+    let used = |n: u32| (0..n).collect::<Vec<u32>>();
+    let kept: &[(&str, &str, Vec<u32>)] = &[
+        ("QQ音乐!", "qqyy", used(4)),
+        ("QQ音乐!", "qqyinyue", used(4)),
+        ("QQ音乐!", "qqyy!", used(5)),
+        ("QQ音乐é", "qqyy", used(4)),
+        ("QQ音乐é", "qqyyé", used(5)),
+        ("QQ音乐 ②", "qqyy", used(4)),
+        ("QQ音乐 ②", "qqyy②", vec![0, 1, 2, 3, 5]),
+        ("QQ音乐!?", "qqyy", used(4)),
+        ("QQ音乐!?", "qqyy!?", used(6)),
+        ("音乐QQ½", "yyqq", used(4)),
+        ("Office·助手!", "office·zs", used(9)),
+        ("Office·助手!", "officezs!", vec![0, 1, 2, 3, 4, 5, 7, 8, 9]),
+    ];
+    for (name, q, marks) in kept {
+        assert_eq!(mixed(q, name), Some((Tier::Prefix, marks.clone())), "{q} on {name}");
+    }
+    let none: &[(&str, &str)] = &[
+        ("QQ音乐!?", "qqyy!"),
+        ("QQ音乐!?", "qqyy?"),
+        ("QQ音乐!", "qqy"),
+        ("QQ音乐!", "qqyin"),
+        ("QQ音乐é", "qqyye"),
+    ];
+    for (name, q) in none {
+        assert_eq!(mixed(q, name), None, "{q} on {name}");
+    }
+}
+
+/// The seventeenth entry, answered on 2026-12-04: an English letter is `A` to `Z`, `a` to `z` or one of their
+/// full-width forms, judged on the character as written in N. The Kelvin sign and the long s are Other
+/// characters: they start no word and stop a match (REQ-81 to REQ-83). Literal matching and the query's
+/// folding are unchanged.
+#[test]
+fn gap_17_english_letters_are_a_to_z_and_their_full_width_forms_as_written() {
+    use ft_launcher_core::name::Class;
+    let class = |c: char| IndexedName::new(&c.to_string()).chars[0].class.clone();
+    for c in ['A', 'Z', 'a', 'z', '\u{FF21}', '\u{FF3A}', '\u{FF41}', '\u{FF5A}'] {
+        assert_eq!(class(c), Class::English, "U+{:04X}", c as u32);
+    }
+    for c in ['\u{212A}', '\u{017F}', '\u{0130}', 'é'] {
+        assert_eq!(class(c), Class::Other, "U+{:04X}", c as u32);
+    }
+    let none: &[(&str, &str)] = &[
+        ("\u{212A}elvin Tools", "kt"),
+        ("\u{212A}音乐", "kyy"),
+        ("\u{212A}音乐", "\u{212A}yy"),
+        ("Tool\u{212A}it", "tk"),
+        ("QQ\u{212A}音乐", "qqkyy"),
+        ("\u{017F}tar Tools", "st"),
+    ];
+    for (name, q) in none {
+        assert_eq!(form(q, name), None, "{q} on {name}");
+    }
+    let kept: &[(&str, &str, Form)] = &[
+        // Full-width letters are English letters.
+        ("Ｖｉｓｕａｌ Ｓｔｕｄｉｏ", "vs", Form::WordInitials),
+        ("\u{FF31}\u{FF31}音乐", "qqyy", Form::Mixed),
+        // Literal matching folds both sides as before: the Kelvin sign is `k`, the long s stays itself.
+        ("\u{212A}elvin Tools", "kelvin", Form::Literal),
+        ("\u{212A}elvin Tools", "\u{212A}elvin", Form::Literal),
+        ("\u{017F}tar Tools", "\u{017F}tar", Form::Literal),
+        // A Kelvin sign typed in Q is a `k`.
+        ("Kelvin Tools", "\u{212A}t", Form::WordInitials),
+    ];
+    for (name, q, f) in kept {
+        assert_eq!(form(q, name).map(|x| x.0), Some(*f), "{q} on {name}");
+    }
+    assert_eq!(form("star", "\u{017F}tar Tools"), None);
 }

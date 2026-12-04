@@ -333,6 +333,38 @@ fn check_x(id: &str) {
     }
 }
 
+// ---- 4.14 the mixed form and English letters on CAT-E -----------------------------------------------------
+
+fn check_y(id: &str) {
+    let row = y_row(id);
+    let rows = cat_e();
+    let mut h = Harness::with_rows(rows.clone());
+    let got = h.search(&row.query);
+    match &row.expect {
+        YExpect::Members { must, must_not } => {
+            assert!(!must.is_empty() || !must_not.is_empty(), "{id}: names rows");
+            for m in must {
+                assert!(got.contains(m), "{id}: {m} missing from {got:?}");
+            }
+            for m in must_not {
+                assert!(!got.contains(m), "{id}: {m} must not be in {got:?}");
+            }
+        }
+        YExpect::Order { first, then } => assert!(pos(&got, first) < pos(&got, then), "{id}: {first} before {then} in {got:?}"),
+        YExpect::Marks { row: rid, marked, unmarked } => {
+            let name = rows.iter().find(|r| r.id == *rid).unwrap_or_else(|| panic!("{id}: {rid} is in CAT-E")).name.clone();
+            let r = h.s.view().rows.iter().find(|r| *r.entry.name.display == *name).unwrap_or_else(|| panic!("{id}: {rid} not found in {got:?}")).clone();
+            assert_eq!(r.alias, None, "{id}");
+            assert_eq!(r.highlights, marked_indices(&name, &Marked::Pieces(marked.clone())), "{id}: marked");
+            for u in unmarked {
+                for i in marked_indices(&name, &Marked::Pieces(vec![u.clone()])) {
+                    assert!(!r.highlights.contains(&i), "{id}: {u} must not be marked");
+                }
+            }
+        }
+    }
+}
+
 // ---- 4.13 entry behaviour ---------------------------------------------------------------------------------
 
 /// Hides the window if it is shown, summons it and clears the input: the pinned and recent areas as a user
@@ -1152,6 +1184,28 @@ vectors! {
     x_33 { check_x("X-33") }
     x_34 { check_x("X-34") }
 
+    // 4.14
+    y_01 { check_y("Y-01") }
+    y_02 { check_y("Y-02") }
+    y_03 { check_y("Y-03") }
+    y_04 { check_y("Y-04") }
+    y_05 { check_y("Y-05") }
+    y_06 { check_y("Y-06") }
+    y_07 { check_y("Y-07") }
+    y_08 { check_y("Y-08") }
+    y_09 { check_y("Y-09") }
+    y_10 { check_y("Y-10") }
+    y_11 { check_y("Y-11") }
+    y_12 { check_y("Y-12") }
+    y_13 { check_y("Y-13") }
+    y_14 { check_y("Y-14") }
+    y_15 { check_y("Y-15") }
+    y_16 { check_y("Y-16") }
+    y_17 { check_y("Y-17") }
+    y_18 { check_y("Y-18") }
+    y_19 { check_y("Y-19") }
+    y_20 { check_y("Y-20") }
+
     // 4.13
     n_01 {
         let mut h = Harness::cat_a();
@@ -1375,6 +1429,32 @@ fn every_section_4_12_row_has_a_test() {
     let tested = 34;
     let x: Vec<String> = x_rows().into_iter().map(|r| r.id).collect();
     assert_eq!(x, (1..=tested).map(|i| format!("X-{i:02}")).collect::<Vec<_>>());
+}
+
+/// Every id in the 4.14 tables has a test above.
+#[test]
+fn every_section_4_14_row_has_a_test() {
+    let tested = 20;
+    let y: Vec<String> = y_rows().into_iter().map(|r| r.id).collect();
+    assert_eq!(y, (1..=tested).map(|i| format!("Y-{i:02}")).collect::<Vec<_>>());
+}
+
+/// CAT-E as parsed holds the characters 4.14 names: the Kelvin sign in E07 and the long s in E08 (both written
+/// as JSON escapes in the spec), and full-width letters for every letter of E04.
+#[test]
+fn cat_e_holds_the_characters_section_4_14_names() {
+    let ch = |u: u32| char::from_u32(u).unwrap();
+    let rows = cat_e();
+    let name = |id: &str| rows.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("{id}")).name.clone();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(name("E07").chars().next(), Some(ch(0x212A)), "{:?}", name("E07"));
+    assert!(!name("E07").contains('K'));
+    assert_eq!(name("E08").chars().filter(|&c| c == ch(0x017F)).count(), 1, "{:?}", name("E08"));
+    assert!(!name("E08").contains("Mist"));
+    let e04 = name("E04");
+    let letters: Vec<char> = e04.chars().filter(|&c| !(ch(0x4E00)..=ch(0x9FFF)).contains(&c)).collect();
+    assert_eq!(letters.len(), 6, "{e04:?}");
+    assert!(letters.iter().all(|&c| (ch(0xFF21)..=ch(0xFF5A)).contains(&c)), "{e04:?}");
 }
 
 /// Every vector id of 4.13 has a test above.
