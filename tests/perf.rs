@@ -383,17 +383,26 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let registered = registered.expect("the log says the hotkey is registered");
-            let h = find(ft_launcher_win::instance::CLASS, &title).expect("the launcher window");
-            let m = Measured { child, hwnd: h, edit: edit_of(h) };
+            // The launcher writes the log line when it registers the hotkey and names its window a little later,
+            // so the window is looked up inside the timed wait, not once here: a single lookup missed it on a
+            // cold first start. The hotkey is still pressed right after the log line.
             send(&[(VK_CONTROL, false), (VK_MENU, false), (VK_SHIFT, false), (VK_F9, false)]);
+            let mut m = Measured { child, hwnd: HWND::default(), edit: HWND::default() };
             let mut at = None;
             while t0.elapsed() < Duration::from_secs(5) {
-                if m.ready() {
+                if m.hwnd.is_invalid() {
+                    if let Some(h) = find(ft_launcher_win::instance::CLASS, &title) {
+                        m.hwnd = h;
+                        m.edit = edit_of(h);
+                    }
+                }
+                if !m.hwnd.is_invalid() && m.ready() {
                     at = Some(t0.elapsed());
                     break;
                 }
             }
             send(&[(VK_F9, true), (VK_SHIFT, true), (VK_MENU, true), (VK_CONTROL, true)]);
+            assert!(!m.hwnd.is_invalid(), "the launcher window, named within 5 s of its start");
             let at = at.expect("summoned after start");
             send_text("微");
             assert!(wait_until(WAIT, || m.text() == "微"), "typed after start");
