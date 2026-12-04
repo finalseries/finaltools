@@ -368,6 +368,8 @@ fn main() {
         for _ in 0..samples {
             desk.focus_editor();
             let before = std::fs::read_to_string(&log).map(|t| t.len()).unwrap_or(0);
+            // A person at the desk waits here, not inside the timed part.
+            kit::quiet_desk();
             let t0 = Instant::now();
             let child = ChildGuard::spawn(Command::new(&exe).arg("--data-dir").arg(&data));
             let title = ft_launcher_win::instance::window_title(&data);
@@ -479,6 +481,8 @@ fn main() {
         let mut times = Vec::new();
         for c in &chars {
             m.summon();
+            // A person at the desk waits here, not inside the timed part.
+            kit::quiet_desk();
             let t0 = Instant::now();
             send_text(&c.to_string());
             let v = frames(&m, &mut scr, t0, Duration::from_millis(600));
@@ -536,6 +540,8 @@ fn main() {
             let rect = m.rect();
             let mask = m.mask();
             let shown = scr.hash(rect, mask);
+            // A person at the desk waits here, not inside the timed part.
+            kit::quiet_desk();
             let t0 = Instant::now();
             send(&[(VK_RETURN, false), (VK_RETURN, true)]);
             while is_shown(m.hwnd) && t0.elapsed() < Duration::from_secs(2) {}

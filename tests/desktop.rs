@@ -441,6 +441,28 @@ fn o03_a_user_folder_opens_in_the_file_manager() {
     assert!(opened, "O-03: a file manager window on the folder");
 }
 
+/// The kit's clicks: one input batch moves the pointer to the exact pixel and presses there, so a person's
+/// mouse cannot move the pointer between the two. Every pixel of a band of the editor is reached exactly.
+#[test]
+fn the_kits_clicks_land_on_the_exact_pixel() {
+    use ft_launcher_win::windows::Win32::Foundation::{POINT, RECT};
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    let _one = serial();
+    let desk = Desk::new();
+    let mut r = RECT::default();
+    // SAFETY: plain query on the editor probe's window.
+    unsafe { GetWindowRect(desk.editor, &mut r).unwrap() };
+    let y0 = r.top + 60;
+    for (i, x) in (r.left + 10..r.right - 10).enumerate() {
+        let y = y0 + (i % 40) as i32;
+        kit::pointer_to(x, y);
+        let mut p = POINT::default();
+        // SAFETY: plain query.
+        unsafe { GetCursorPos(&mut p).unwrap() };
+        assert_eq!((p.x, p.y), (x, y), "the pointer after an absolute move to ({x}, {y})");
+    }
+}
+
 /// O-05: the target file is gone: a failure notice, the program goes on, and the recent area gains nothing.
 #[test]
 fn o05_a_missing_target_fails_visibly_and_records_nothing() {

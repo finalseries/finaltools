@@ -17,7 +17,7 @@ use ft_launcher_core::persist::{encode_settings, encode_user_data, SETTINGS_FILE
 use ft_launcher_core::settings::{Hotkey, Settings};
 use ft_launcher_core::user::UserData;
 use ft_launcher_win::windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
-use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
 use ft_launcher_win::windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -25,6 +25,7 @@ use ft_launcher_win::windows::Win32::System::Com::{
 use ft_launcher_win::windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use ft_launcher_win::windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use ft_launcher_win::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -187,6 +188,34 @@ fn image_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// A window for a failure message: handle, process id and image name, class, title, and whether it is shown.
+pub fn describe_window(h: HWND) -> String {
+    if h.is_invalid() {
+        return "none".into();
+    }
+    let pid = pid_of(h);
+    let image = image_of(pid).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    // Only a window this test drives is named by its title; another window's title stays private.
+    let title = if driven(h) { format!("{:?}", title_of(h)) } else { "(not shown: not a test window)".into() };
+    format!("{:?} pid {pid} {image} class {:?} title {title} shown {}", h.0, class_of(h), is_shown(h))
+}
+
+/// What the desk looks like now, for a failure message: the foreground window and the window under the pointer.
+pub fn desk_report() -> String {
+    let mut p = POINT::default();
+    // SAFETY: plain query.
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    format!(
+        "foreground: {}; pointer at ({}, {}) over: {}",
+        describe_window(foreground()),
+        p.x,
+        p.y,
+        describe_window(window_at(p.x, p.y))
+    )
+}
+
 /// Whether a window belongs to a process this test drives: one it registered, or a probe copy in one of the
 /// test folders (an app the launcher opened).
 pub fn driven(h: HWND) -> bool {
@@ -210,9 +239,13 @@ pub fn driven(h: HWND) -> bool {
 fn refuse(what: &str, h: HWND) -> ! {
     REFUSED.store(true, Ordering::SeqCst);
     panic!(
-        "{what}: the window is {:?} ({}), not one this test drives; no input was injected, and none will be",
-        title_of(h),
-        class_of(h)
+        "{what}: the window is {}, not one this test drives; no input was injected, and none will be
+{}
+timeline:
+{}",
+        describe_window(h),
+        person_report(),
+        timeline()
     );
 }
 
@@ -237,6 +270,222 @@ fn check_point(x: i32, y: i32) {
     if !driven(h) {
         refuse("before a click", h);
     }
+}
+
+// ------------------------------------------------------------------------------------------------ watch
+
+/// What happened on the desk since the current desk was set up, for failure messages: every foreground change,
+/// every key and button event with whether it was injected or came from a person's device, and the kit's own
+/// steps. Recorded by a thread of this process with out-of-context hooks; nothing here changes any input.
+static TIMELINE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TIMELINE_START: Mutex<Option<Instant>> = Mutex::new(None);
+static PHYSICAL_MOVE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Input from a person's own keyboard and mouse since the current desk was set up, and what they hold now.
+struct Person {
+    events: u32,
+    keys: u32,
+    first_ms: Option<u128>,
+    last: Option<Instant>,
+    /// The keys a person holds down now, by virtual key; kept in memory only, never written anywhere.
+    keys_down: Vec<u32>,
+    /// The mouse buttons a person holds down now, one bit per button message pair.
+    buttons_down: u32,
+}
+
+static PERSON: Mutex<Person> = Mutex::new(Person { events: 0, keys: 0, first_ms: None, last: None, keys_down: Vec::new(), buttons_down: 0 });
+
+fn since_start_ms() -> u128 {
+    TIMELINE_START.lock().unwrap_or_else(|p| p.into_inner()).map_or(0, |t| t.elapsed().as_millis())
+}
+
+/// What a person's device just did.
+enum Held {
+    Nothing,
+    Key { vk: u32, down: bool },
+    Button { bit: u32, down: bool },
+}
+
+/// Counts one event from a person's device and keeps what they hold down.
+fn person_input(key: bool, held: Held) {
+    let at = since_start_ms();
+    let mut p = PERSON.lock().unwrap_or_else(|p| p.into_inner());
+    p.events += 1;
+    p.keys += u32::from(key);
+    p.first_ms.get_or_insert(at);
+    p.last = Some(Instant::now());
+    match held {
+        Held::Nothing => {}
+        Held::Key { vk, down: true } => {
+            if !p.keys_down.contains(&vk) {
+                p.keys_down.push(vk);
+            }
+        }
+        Held::Key { vk, down: false } => p.keys_down.retain(|k| *k != vk),
+        Held::Button { bit, down: true } => p.buttons_down |= bit,
+        Held::Button { bit, down: false } => p.buttons_down &= !bit,
+    }
+}
+
+/// How long a person must have left the keyboard and mouse alone before the kit injects anything.
+const QUIET: Duration = Duration::from_millis(1500);
+/// How long the kit waits for that before it gives up.
+const QUIET_WAIT: Duration = Duration::from_secs(300);
+
+/// Waits until a person has left the keyboard and mouse alone for [`QUIET`] and holds no key or button, so
+/// the test's injected input does not interleave with theirs (a person's pointer move between the kit's
+/// pointer placement and its click sent the click to another window). Fails the test, injecting nothing
+/// more, when that does not happen within [`QUIET_WAIT`].
+pub fn quiet_desk() {
+    start_watch();
+    let started = Instant::now();
+    let mut said = false;
+    loop {
+        let busy = {
+            let p = PERSON.lock().unwrap_or_else(|p| p.into_inner());
+            !p.keys_down.is_empty() || p.buttons_down != 0 || p.last.is_some_and(|t| t.elapsed() < QUIET)
+        };
+        if !busy {
+            if said {
+                note(&format!("kit: the desk is quiet after {} ms", started.elapsed().as_millis()));
+            }
+            return;
+        }
+        if !said {
+            note("kit: a person is using the keyboard or mouse; waiting until they stop");
+            said = true;
+        }
+        if started.elapsed() > QUIET_WAIT {
+            REFUSED.store(true, Ordering::SeqCst);
+            panic!("a person kept using the keyboard or mouse for {QUIET_WAIT:?}; nothing more is injected\ntimeline:\n{}", timeline());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Keys the test has pressed and not yet released: no waiting in the middle of its own chord.
+static KIT_HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// For a failure message: whether a person used the keyboard or mouse during this test.
+pub fn person_report() -> String {
+    let p = PERSON.lock().unwrap_or_else(|p| p.into_inner());
+    match p.first_ms {
+        None => "No input from a person's keyboard or mouse during this test.".into(),
+        Some(first) => format!(
+            "A PERSON used the keyboard or mouse during this test: {} events ({} of them keys), the first at +{first} ms. A person's input and the test's injected input share one keyboard state, one pointer and one foreground; see the timeline.",
+            p.events, p.keys
+        ),
+    }
+}
+
+/// Whether a person typed during this test: then text the launcher shows may be theirs, and is not printed.
+pub fn person_typed() -> bool {
+    PERSON.lock().unwrap_or_else(|p| p.into_inner()).keys > 0
+}
+
+pub fn note(what: &str) {
+    let ms = since_start_ms();
+    let mut t = TIMELINE.lock().unwrap_or_else(|p| p.into_inner());
+    if t.len() < 2000 {
+        t.push(format!("+{ms:>6} ms {what}"));
+    }
+}
+
+/// The recorded timeline, one event per line.
+pub fn timeline() -> String {
+    TIMELINE.lock().unwrap_or_else(|p| p.into_inner()).join("
+")
+}
+
+fn restart_timeline() {
+    start_watch();
+    *TIMELINE_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    TIMELINE.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    let mut p = PERSON.lock().unwrap_or_else(|p| p.into_inner());
+    (p.events, p.keys, p.first_ms) = (0, 0, None);
+}
+
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    note(&format!("foreground -> {}", describe_window(hwnd)));
+}
+
+unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: the system passes a KBDLLHOOKSTRUCT for this hook.
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        let dir = if matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP) { "up" } else { "down" };
+        if k.flags.0 & LLKHF_INJECTED.0 != 0 {
+            note(&format!("key injected vk {:#04x} scan {:#x} {dir}", k.vkCode, k.scanCode));
+        } else {
+            // Which key a person pressed is not recorded, only that one was.
+            person_input(true, Held::Key { vk: k.vkCode, down: dir == "down" });
+            note(&format!("key PHYSICAL {dir}"));
+        }
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: the system passes an MSLLHOOKSTRUCT for this hook.
+        let m = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        let injected = m.flags & LLMHF_INJECTED != 0;
+        let msg = wp.0 as u32;
+        if msg == WM_MOUSEMOVE {
+            if !injected {
+                person_input(false, Held::Nothing);
+                let mut at = PHYSICAL_MOVE_AT.lock().unwrap_or_else(|p| p.into_inner());
+                if at.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                    *at = Some(Instant::now());
+                    drop(at);
+                    note(&format!("pointer PHYSICAL move to ({}, {})", m.pt.x, m.pt.y));
+                }
+            }
+        } else {
+            let source = if injected { "injected" } else { "PHYSICAL" };
+            if !injected {
+                let held = match msg {
+                    WM_LBUTTONDOWN => Held::Button { bit: 1, down: true },
+                    WM_LBUTTONUP => Held::Button { bit: 1, down: false },
+                    WM_RBUTTONDOWN => Held::Button { bit: 2, down: true },
+                    WM_RBUTTONUP => Held::Button { bit: 2, down: false },
+                    WM_MBUTTONDOWN => Held::Button { bit: 4, down: true },
+                    WM_MBUTTONUP => Held::Button { bit: 4, down: false },
+                    WM_XBUTTONDOWN => Held::Button { bit: 8, down: true },
+                    WM_XBUTTONUP => Held::Button { bit: 8, down: false },
+                    _ => Held::Nothing,
+                };
+                person_input(false, held);
+            }
+            note(&format!("button {source} message {msg:#x} at ({}, {})", m.pt.x, m.pt.y));
+        }
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// Starts the recording thread once for the test process.
+fn start_watch() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: hooks owned by this thread, which pumps messages for them until the process ends.
+            unsafe {
+                let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
+                let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0);
+                let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), None, 0);
+                let _ = tx.send(());
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    });
 }
 
 // ------------------------------------------------------------------------------------------------ input
@@ -265,21 +514,40 @@ pub fn unicode_input(u: u16, up: bool) -> INPUT {
 
 fn send_raw(inputs: &[INPUT]) {
     // SAFETY: injecting input structures built here.
-    unsafe {
-        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if n as usize != inputs.len() {
+        note(&format!("SendInput injected {n} of {} events", inputs.len()));
     }
 }
 
-/// Keys, after checking the foreground window.
+/// Keys, after a quiet desk (unless the test is in the middle of its own chord) and checking the foreground
+/// window.
 pub fn send_keys(inputs: &[INPUT]) {
+    if KIT_HELD.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+        quiet_desk();
+    }
     check_keys();
     send_raw(inputs);
+    let mut held = KIT_HELD.lock().unwrap_or_else(|p| p.into_inner());
+    for i in inputs {
+        // SAFETY: every input this kit builds for keys is a keyboard input.
+        let ki = unsafe { i.Anonymous.ki };
+        if i.r#type != INPUT_KEYBOARD || ki.dwFlags.contains(KEYEVENTF_UNICODE) {
+            continue;
+        }
+        if ki.dwFlags.contains(KEYEVENTF_KEYUP) {
+            held.retain(|v| *v != ki.wVk.0);
+        } else if !held.contains(&ki.wVk.0) {
+            held.push(ki.wVk.0);
+        }
+    }
 }
 
 const MODIFIERS: [VIRTUAL_KEY; 3] = [VK_CONTROL, VK_MENU, VK_SHIFT];
 
 /// Ctrl+Alt+Shift with `vk`, paced like a person presses it; returns right after the last key is released.
 fn chord_keys(vk: VIRTUAL_KEY) {
+    note(&format!("kit: chord Ctrl+Alt+Shift+{:#04x}, foreground {}", vk.0, describe_window(foreground())));
     let mut down: Vec<INPUT> = MODIFIERS.iter().map(|m| key_input(*m, false)).collect();
     down.push(key_input(vk, false));
     send_keys(&down);
@@ -355,7 +623,37 @@ fn mouse(flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
+/// A button event that first moves the pointer to the screen point (x, y). Sent in one `SendInput` batch,
+/// nothing a person does with their mouse can come between the move and the button: the system does not
+/// intersperse other input with a batch.
+fn mouse_at(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    // SAFETY: plain queries.
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    };
+    // The smallest normalised value whose pixel is the wanted one.
+    let norm = |v: i32, origin: i32, size: i32| (((i64::from(v - origin) << 16) + i64::from(size) - 1) / i64::from(size)) as i32;
+    let mut i = mouse(flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+    i.Anonymous.mi.dx = norm(x, left, width);
+    i.Anonymous.mi.dy = norm(y, top, height);
+    i
+}
+
+/// Moves the pointer to (x, y) the way a click does, without pressing anything; for the kit's own test.
+pub fn pointer_to(x: i32, y: i32) {
+    quiet_desk();
+    check_point(x, y);
+    send_raw(&[mouse_at(x, y, MOUSE_EVENT_FLAGS(0))]);
+}
+
 pub fn click_at(x: i32, y: i32, right: bool) {
+    quiet_desk();
+    note(&format!("kit: click at ({x}, {y}) over {}", describe_window(window_at(x, y))));
     check_point(x, y);
     // SAFETY: moving the pointer.
     unsafe {
@@ -364,9 +662,9 @@ pub fn click_at(x: i32, y: i32, right: bool) {
     std::thread::sleep(Duration::from_millis(30));
     check_point(x, y);
     if right {
-        send_raw(&[mouse(MOUSEEVENTF_RIGHTDOWN), mouse(MOUSEEVENTF_RIGHTUP)]);
+        send_raw(&[mouse_at(x, y, MOUSEEVENTF_RIGHTDOWN), mouse_at(x, y, MOUSEEVENTF_RIGHTUP)]);
     } else {
-        send_raw(&[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)]);
+        send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTDOWN), mouse_at(x, y, MOUSEEVENTF_LEFTUP)]);
     }
     std::thread::sleep(Duration::from_millis(50));
 }
@@ -382,20 +680,22 @@ pub fn click_client(hwnd: HWND, x: i32, y: i32, right: bool) {
 
 /// Presses at a screen point, moves by (dx, dy) in steps, and releases.
 pub fn drag(x: i32, y: i32, dx: i32, dy: i32) {
+    quiet_desk();
+    note(&format!("kit: drag from ({x}, {y}) by ({dx}, {dy})"));
     check_point(x, y);
     // SAFETY: moving the pointer and injecting button events.
     unsafe {
         let _ = SetCursorPos(x, y);
         std::thread::sleep(Duration::from_millis(50));
         check_point(x, y);
-        send_raw(&[mouse(MOUSEEVENTF_LEFTDOWN)]);
+        send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTDOWN)]);
         for i in 1..=10 {
             std::thread::sleep(Duration::from_millis(20));
             let _ = SetCursorPos(x + dx * i / 10, y + dy * i / 10);
             send_raw(&[mouse(MOUSEEVENTF_MOVE)]);
         }
         std::thread::sleep(Duration::from_millis(50));
-        send_raw(&[mouse(MOUSEEVENTF_LEFTUP)]);
+        send_raw(&[mouse_at(x + dx, y + dy, MOUSEEVENTF_LEFTUP)]);
     }
     std::thread::sleep(Duration::from_millis(100));
 }
@@ -597,6 +897,8 @@ impl Desk {
             let _ = GetCursorPos(&mut saved_pointer);
         }
         let saved_window = foreground();
+        restart_timeline();
+        note(&format!("desk: foreground {}", describe_window(saved_window)));
         let title = format!("ft-probe editor {}", std::process::id());
         // Guarded from the start: a failed wait below still ends the editor.
         let editor_child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["editor", &title, "120", "120"]));
@@ -617,7 +919,17 @@ impl Desk {
     /// Clicks the editor to the front.
     pub fn focus_editor(&self) {
         click_client(self.editor, 200, 100, false);
-        assert!(wait_until(WAIT, || foreground() == self.editor), "the editor probe in front");
+        assert!(
+            wait_until(WAIT, || foreground() == self.editor),
+            "the editor probe in front; {}
+editor {}; {}
+timeline:
+{}",
+            person_report(),
+            describe_window(self.editor),
+            desk_report(),
+            timeline()
+        );
     }
 
     pub fn editor_text(&self) -> String {
@@ -632,13 +944,22 @@ pub fn front_editor_if_needed() {
     }
     let editor = HWND(DESK_EDITOR.load(Ordering::SeqCst) as *mut _);
     if !editor.is_invalid() {
+        note("kit: the foreground is not driven; clicking the editor");
         click_client(editor, 200, 100, false);
-        wait_until(WAIT, || foreground() == editor);
+        let front = wait_until(WAIT, || foreground() == editor);
+        note(&format!("kit: editor in front {front}"));
     }
 }
 
 impl Drop for Desk {
     fn drop(&mut self) {
+        // For a series run: one line per test saying whether a person's input arrived during it.
+        if let Ok(path) = std::env::var("FT_DESKTOP_PERSON_LOG") {
+            let name = std::thread::current().name().unwrap_or("?").to_string();
+            let line = format!("{name}: {}
+", person_report());
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        }
         // Only when the editor is really under the point: a drop must never click the operator's windows.
         let mut p = POINT { x: 200, y: 100 };
         // SAFETY: plain conversion.
@@ -652,7 +973,7 @@ impl Drop for Desk {
             }
             std::thread::sleep(Duration::from_millis(30));
             if driven(window_at(p.x, p.y)) {
-                send_raw(&[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)]);
+                send_raw(&[mouse_at(p.x, p.y, MOUSEEVENTF_LEFTDOWN), mouse_at(p.x, p.y, MOUSEEVENTF_LEFTUP)]);
                 wait_until(Duration::from_secs(2), || foreground() == self.editor);
             }
         }
@@ -868,9 +1189,22 @@ impl Launcher {
             last.as_ref().is_some_and(&pred)
         });
         let log = std::fs::read_to_string(&self.log).unwrap_or_default();
-        assert!(ok, "{what}: not reached within {within:?}; last state {last:#?}
+        let shown_state = match &last {
+            Some(s) if person_typed() => {
+                let mut s = s.clone();
+                s.text = "(withheld: a person typed during this test)".into();
+                format!("{s:#?}")
+            }
+            other => format!("{other:#?}"),
+        };
+        assert!(ok, "{what}: not reached within {within:?}; {}
+last state {shown_state}
+launcher window: {}
+{}
+timeline:
+{}
 launcher log:
-{log}");
+{log}", person_report(), describe_window(self.hwnd), desk_report(), timeline());
         last.unwrap()
     }
 
@@ -892,7 +1226,10 @@ launcher log:
         front_editor_if_needed();
         hotkey();
         let s = self.wait_shown("summoned", |_| true);
-        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the launcher in front");
+        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the launcher in front; {}
+{}
+timeline:
+{}", person_report(), desk_report(), timeline());
         s
     }
 
