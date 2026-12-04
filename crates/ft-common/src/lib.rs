@@ -4,6 +4,7 @@
 pub mod matcher;
 pub mod name;
 pub mod pathkey;
+pub mod placement;
 pub mod reading;
 pub mod summon;
 pub mod text;
