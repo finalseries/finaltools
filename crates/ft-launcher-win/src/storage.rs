@@ -1,0 +1,258 @@
+//! The data folder: settings and user data files. A file that does not parse is set aside under another
+//! name, never deleted, and the program starts from defaults; a file that exists but cannot be read is never
+//! replaced either. Writes go through a temporary file and an atomic replace, on a writer thread that holds at
+//! most the newest snapshot of each file and tries a failed write again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ft_launcher_core::persist::{
+    decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError, SETTINGS_FILE, USER_DATA_FILE,
+};
+use ft_launcher_core::settings::Settings;
+use ft_launcher_core::user::UserData;
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+use crate::util::{guarded, log, take_co_string};
+
+/// `%LOCALAPPDATA%\FinalTools\launcher`.
+pub fn default_data_dir() -> PathBuf {
+    // SAFETY: the returned string is owned by us and freed by `take_co_string`.
+    let base = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }
+        .map(|p| unsafe { take_co_string(p) })
+        .unwrap_or_default();
+    PathBuf::from(base).join("FinalTools").join("launcher")
+}
+
+/// The newest contents not yet on disk, one per file, for the writer thread.
+#[derive(Clone)]
+enum Snapshot {
+    Settings(Settings),
+    UserData(UserData),
+}
+
+impl Snapshot {
+    fn encode(&self) -> String {
+        match self {
+            Snapshot::Settings(s) => encode_settings(s),
+            Snapshot::UserData(u) => encode_user_data(u),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    /// At most one snapshot per file: a newer save replaces the one waiting.
+    files: BTreeMap<&'static str, Snapshot>,
+    /// Files that exist but could not be read or set aside at start: before the first write over one, it is
+    /// set aside under another name, so data that could not be read is never replaced.
+    protect: BTreeSet<&'static str>,
+    stop: bool,
+}
+
+struct Shared {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+}
+
+/// After a failed write, the writer tries again after this long, doubling up to `RETRY_MAX`.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+pub struct Store {
+    dir: PathBuf,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> io::Result<Store> {
+        std::fs::create_dir_all(dir)?;
+        let shared = Arc::new(Shared { pending: Mutex::new(Pending::default()), wake: Condvar::new() });
+        let inner = shared.clone();
+        let folder = dir.to_path_buf();
+        let thread = std::thread::Builder::new().name("writer".into()).spawn(move || writer(&folder, &inner))?;
+        Ok(Store { dir: dir.to_path_buf(), shared, thread: Some(thread) })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        self.load_file(SETTINGS_FILE, decode_settings)
+    }
+
+    pub fn load_user_data(&self) -> UserData {
+        self.load_file(USER_DATA_FILE, decode_user_data)
+    }
+
+    pub fn save_settings(&self, s: &Settings) {
+        self.write(SETTINGS_FILE, Snapshot::Settings(s.clone()));
+    }
+
+    pub fn save_user_data(&self, u: &UserData) {
+        self.write(USER_DATA_FILE, Snapshot::UserData(u.clone()));
+    }
+
+    fn write(&self, name: &'static str, snapshot: Snapshot) {
+        if let Ok(mut p) = self.shared.pending.lock() {
+            p.files.insert(name, snapshot);
+            self.shared.wake.notify_one();
+        }
+    }
+
+    fn load_file<T: Default>(&self, name: &'static str, decode: fn(&str) -> Result<T, LoadError>) -> T {
+        let (value, protect) = load(&self.dir.join(name), decode);
+        if protect {
+            if let Ok(mut p) = self.shared.pending.lock() {
+                p.protect.insert(name);
+            }
+        }
+        value
+    }
+}
+
+impl Drop for Store {
+    /// Finishes every pending write, trying a failed one once more.
+    fn drop(&mut self) {
+        if let Ok(mut p) = self.shared.pending.lock() {
+            p.stop = true;
+            self.shared.wake.notify_one();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Writes one file; a protected file is set aside first.
+fn write_one(dir: &Path, name: &str, text: &str, protected: bool) -> io::Result<()> {
+    let path = dir.join(name);
+    if protected && path.exists() {
+        let aside = set_aside(&path);
+        if aside == path {
+            return Err(io::Error::other("the unreadable file could not be set aside"));
+        }
+        log(&format!("{} was set aside as {} before the first save", path.display(), aside.display()));
+    }
+    write_replace(&path, text)
+}
+
+fn writer(dir: &Path, shared: &Shared) {
+    let mut retry: Option<Duration> = None;
+    loop {
+        let (batch, protect, stop) = {
+            let Ok(mut p) = shared.pending.lock() else { return };
+            while p.files.is_empty() && !p.stop {
+                p = match shared.wake.wait(p) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            (std::mem::take(&mut p.files), p.protect.clone(), p.stop)
+        };
+        let mut failed = Vec::new();
+        for (name, snapshot) in batch {
+            // One file is one job: a panic while writing it counts as a failed write, kept to try again.
+            match guarded("write", || write_one(dir, name, &snapshot.encode(), protect.contains(name))).unwrap_or_else(|| Err(io::Error::other("the write panicked"))) {
+                Ok(()) => {
+                    if let Ok(mut p) = shared.pending.lock() {
+                        p.protect.remove(name);
+                    }
+                }
+                Err(e) => {
+                    log(&format!("write {name} failed: {e}; kept to try again"));
+                    failed.push((name, snapshot));
+                }
+            }
+        }
+        if let Ok(mut p) = shared.pending.lock() {
+            for (name, snapshot) in failed.iter().cloned() {
+                // A newer snapshot saved meanwhile wins.
+                p.files.entry(name).or_insert(snapshot);
+            }
+        }
+        if stop {
+            if !failed.is_empty() {
+                // At shutdown: one more try of whatever is still pending.
+                let (last, protect) = shared
+                    .pending
+                    .lock()
+                    .map(|mut p| (std::mem::take(&mut p.files), p.protect.clone()))
+                    .unwrap_or_default();
+                for (name, snapshot) in last {
+                    let written = guarded("write", || write_one(dir, name, &snapshot.encode(), protect.contains(name)));
+                    if let Err(e) = written.unwrap_or_else(|| Err(io::Error::other("the write panicked"))) {
+                        log(&format!("write {name} failed at shutdown: {e}; the change is lost"));
+                    }
+                }
+            }
+            return;
+        }
+        if failed.is_empty() {
+            retry = None;
+        } else {
+            let wait = retry.map_or(RETRY_FIRST, |r| (r * 2).min(RETRY_MAX));
+            retry = Some(wait);
+            if let Ok(p) = shared.pending.lock() {
+                // Wakes early only to stop; a save made meanwhile is written with the retry.
+                let _ = shared.wake.wait_timeout_while(p, wait, |p| !p.stop);
+            }
+        }
+    }
+}
+
+fn write_replace(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The stored value, and whether the file exists but could neither be used nor set aside, so the first save
+/// must set it aside first.
+fn load<T: Default>(path: &Path, decode: fn(&str) -> Result<T, LoadError>) -> (T, bool) {
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| LoadError::Unreadable),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (T::default(), false),
+        Err(e) => {
+            log(&format!("read {} failed: {e}; starting from defaults; the file is kept", path.display()));
+            return (T::default(), true);
+        }
+    };
+    match text.and_then(|t| decode(&t)) {
+        Ok(v) => (v, false),
+        Err(why) => {
+            let aside = set_aside(path);
+            if aside == path {
+                log(&format!("{} could not be used ({why:?}) nor set aside yet; starting from defaults", path.display()));
+                return (T::default(), true);
+            }
+            log(&format!("{} could not be used ({why:?}); kept as {}; starting from defaults", path.display(), aside.display()));
+            (T::default(), false)
+        }
+    }
+}
+
+/// Renames `path` to `<name>.unreadable-<seconds>[-n]` and returns the new path; returns `path` itself when
+/// it could not be renamed.
+pub fn set_aside(path: &Path) -> PathBuf {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut n = 0;
+    loop {
+        let suffix = if n == 0 { format!("{name}.unreadable-{secs}") } else { format!("{name}.unreadable-{secs}-{n}") };
+        let target = path.with_file_name(suffix);
+        if !target.exists() {
+            return match std::fs::rename(path, &target) {
+                Ok(()) => target,
+                Err(_) => path.to_path_buf(),
+            };
+        }
+        n += 1;
+    }
+}

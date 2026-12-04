@@ -1,7 +1,51 @@
 [package]
 name = "finaltools"
 version = "0.0.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
-description = "Placeholder package: gives the dependency gate a workspace to check until the implementation starts."
+description = "FinalTools: summon a search box with a hotkey and open local apps, files and folders."
+
+[dependencies]
+ft-launcher-core = { path = "crates/ft-launcher-core", version = "0.0.0" }
+ft-launcher-win = { path = "crates/ft-launcher-win", version = "0.0.0" }
+
+[features]
+# Test-only switches of the launcher binary and the desktop tests. Release builds do not enable it.
+desktop-tests = ["ft-launcher-win/desktop-tests"]
+
+[[bin]]
+name = "finaltools"
+path = "src/main.rs"
+
+[[bin]]
+name = "ft-probe"
+path = "src/bin/ft-probe.rs"
+required-features = ["desktop-tests"]
+
+[[test]]
+name = "desktop"
+path = "tests/desktop.rs"
+required-features = ["desktop-tests"]
+
+# The phase 4 measurements: run on purpose against a release launcher, never by `cargo test` alone.
+[[test]]
+name = "perf"
+path = "tests/perf.rs"
+harness = false
+test = false
+required-features = ["desktop-tests"]
+
+[workspace]
+members = ["crates/ft-launcher-core", "crates/ft-launcher-win"]
+resolver = "3"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+codegen-units = 1
+lto = true

@@ -1,0 +1,22 @@
+//! Windows adapters for the launcher.
+
+pub mod app;
+pub mod dialogs;
+pub mod icons;
+pub mod indexer;
+pub mod instance;
+pub mod launch;
+pub mod live;
+/// Test builds only: where the process's private bytes are, for the memory measurement.
+#[cfg(feature = "desktop-tests")]
+pub mod memprobe;
+pub mod monitors;
+pub mod render;
+pub mod sources;
+pub mod storage;
+pub mod theme;
+pub mod util;
+
+/// Test builds only: the `windows` crate, for the probe and the desktop tests.
+#[cfg(feature = "desktop-tests")]
+pub use windows;
