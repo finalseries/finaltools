@@ -15,7 +15,8 @@ pub mod render;
 pub mod sources;
 pub mod storage;
 pub mod theme;
-pub mod util;
+
+pub use ft_win_common::util;
 
 /// Test builds only: the `windows` crate, for the probe and the desktop tests.
 #[cfg(feature = "desktop-tests")]

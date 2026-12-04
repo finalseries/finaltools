@@ -1,0 +1,12 @@
+[package]
+name = "ft-win-common"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Windows helpers the FinalTools modules share: the log, panic capture, COM apartments, file replacement."
+
+[dependencies.windows]
+version = "0.101"
+features = ["Win32_System_Com"]
