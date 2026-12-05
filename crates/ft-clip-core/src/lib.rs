@@ -12,4 +12,6 @@ pub mod capture;
 pub mod content;
 pub mod history;
 pub mod model;
+pub mod search;
+pub mod session;
 pub mod settings;

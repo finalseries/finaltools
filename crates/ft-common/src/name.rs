@@ -99,6 +99,24 @@ fn class_of(c: char, folded: &[char], han: Option<HanReadings>) -> Class {
     }
 }
 
+/// The folded text of `display` with every white space removed: [`IndexedName::flat`] built alone, with the
+/// same steps as [`IndexedName::new`] (REQ-41 folding, white space judged on the character as written). The
+/// literal form (REQ-42, REQ-48) searches this text, so a name too long to index whole can still be searched
+/// literally.
+pub fn flat(display: &str) -> String {
+    let mut flat = String::with_capacity(display.len());
+    let mut buf = Vec::new();
+    for c in display.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        buf.clear();
+        fold_into(c, &mut buf);
+        flat.extend(buf.iter());
+    }
+    flat
+}
+
 impl IndexedName {
     pub fn new(display: &str) -> IndexedName {
         let chars: Vec<char> = display.chars().collect();
