@@ -55,7 +55,7 @@ fn main() {
         ("Han, reading initials", "行".repeat(4096), "x".repeat(4096)),
     ];
     for (label, name, q) in cases {
-        let set = set_of(&[name.clone()]);
+        let set = set_of(std::slice::from_ref(&name));
         let (ms, n) = worst(&set, &q, 20);
         println!(
             "one name of {} characters, query of {} characters ({label}): worst {ms:.3} ms, {n} hits",

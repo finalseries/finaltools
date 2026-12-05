@@ -344,7 +344,7 @@ fn the_launcher_asks_for_the_segment_heap() {
     let text = unsafe {
         let module = LoadLibraryExW(&HSTRING::from(exe), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).expect("the executable maps");
         // The application manifest: resource type 24, id 1.
-        let res = FindResourceW(Some(module), PCWSTR(1 as *const u16), PCWSTR(24 as *const u16));
+        let res = FindResourceW(Some(module), PCWSTR(std::ptr::without_provenance(1)), PCWSTR(24 as *const u16));
         assert!(!res.is_invalid(), "the executable has no application manifest");
         let data = LoadResource(Some(module), res).expect("the manifest loads");
         let bytes = std::slice::from_raw_parts(LockResource(data) as *const u8, SizeofResource(Some(module), res) as usize);
