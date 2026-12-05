@@ -7,6 +7,14 @@
 //! the formats it synthesises at the close after those a program put. A `CF_DIB` or `CF_DIBV5` is decoded by
 //! the pure reader ([`ft_clip_core::dib`]); a layout that reader does not decode, and a `CF_BITMAP`, are read
 //! through the bitmap handle with `GetDIBits`.
+//!
+//! **Alpha through the handle** (REQ-221, and the code owner's ruling that a 56-byte V3 header is not recognised):
+//! [`header_alpha`] applies REQ-221 to the header the clipboard gave: alpha is declared only by a 32-bit
+//! `BI_RGB` or `BI_BITFIELDS` bitmap with a V4 or V5 header whose alpha mask is not 0. Every other picture read
+//! through the handle (a V3 header, a 40-byte header, a `CF_BITMAP` a program put) is fully opaque.
+//!
+//! **Zero sides** (REQ-217, REQ-240): a bitmap with a width or height of 0 is passed to the core's `classify`
+//! with that size, and `classify` alone decides that it is no bitmap.
 
 use ft_clip_core::capture::{classify, sensitive, shape_amount, within_limit, Clipboard, Shape, Skip};
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, PathKind, TextBody, TextShape};
@@ -39,8 +47,6 @@ pub(crate) const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
 pub(crate) enum ReadResult {
     /// Not collected at ② to ④, or not readable (REQ-204).
     Skipped(Skip),
-    /// A bitmap of a kind the spec leaves open; see [`unsettled_bitmap`].
-    Unsettled,
     /// Admitted past ② to ④ and copied out.
     Captured(Captured),
 }
@@ -67,14 +73,6 @@ impl Captured {
     }
 }
 
-/// **Placeholder for a case the core's bitmap reader does not decode yet.** A V4 or V5 header that gives a
-/// non-zero alpha mask under `BI_RGB` (REQ-221; [`DibError::AlphaUnsettled`] from the reader). Until the reader
-/// returns such a picture with its alpha, the copy is routed here: it is not collected, the clipboard is not
-/// changed, and nothing about its content is logged. This is the one place to remove when the reader does.
-pub(crate) fn unsettled_bitmap(_case: DibError) -> ReadResult {
-    ReadResult::Unsettled
-}
-
 /// Reads the open clipboard through stages ② to ④ (REQ-214) and copies out the chosen content. Stage ① is the
 /// caller's: with recording off the clipboard is never opened.
 pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
@@ -89,11 +87,6 @@ pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
         Ok(k) => k,
         Err(skip) => return ReadResult::Skipped(skip),
     };
-    if kind == Kind::Image {
-        if let Picture::Unsettled(case) = picture {
-            return unsettled_bitmap(case);
-        }
-    }
     if !within_limit(kind, shape_amount(&shape, kind), settings) {
         return ReadResult::Skipped(Skip::TooLarge);
     }
@@ -126,13 +119,11 @@ enum Picture {
     None,
     /// A `CF_DIB` or `CF_DIBV5` the pure reader decodes.
     Dib(u32, u32, u32),
-    /// Through the `CF_BITMAP` handle: width and height.
-    Handle(u32, u32),
-    /// A standard bitmap whose width or height is 0: not a valid picture, so not a bitmap at all for the
-    /// classification (REQ-217, REQ-240).
-    ZeroSize,
-    /// The case [`unsettled_bitmap`] stands for.
-    Unsettled(DibError),
+    /// Through the `CF_BITMAP` handle: width, height, and whether the fourth byte is alpha.
+    Handle(u32, u32, Alpha),
+    /// A standard bitmap whose width or height is 0, as the header or the handle gives it; `classify` decides
+    /// what that means (REQ-217).
+    Empty(u32, u32),
     /// Present but not readable.
     Unreadable,
 }
@@ -178,12 +169,11 @@ impl Live {
     fn shape_and_picture(&self) -> (Shape, Picture) {
         let picture = self.picture();
         let bitmap = match picture {
-            // REQ-217: a bitmap of zero width or height does not count as a bitmap; whatever else the copy
-            // holds is classified without it (text by REQ-218, else not collected by REQ-215).
-            Picture::None | Picture::ZeroSize => None,
-            Picture::Dib(_, w, h) | Picture::Handle(w, h) => Some((w, h)),
-            // Present, so the classification sees a bitmap; its size is not used past the classification.
-            Picture::Unsettled(_) | Picture::Unreadable => Some((0, 0)),
+            Picture::None => None,
+            Picture::Dib(_, w, h) | Picture::Handle(w, h, _) | Picture::Empty(w, h) => Some((w, h)),
+            // Present, so the classification sees a bitmap: a nominal 1 x 1, never used past the classification,
+            // since reading the picture fails (REQ-204's unreadable copy).
+            Picture::Unreadable => Some((1, 1)),
         };
         let text = self.handle(cf::UNICODETEXT).and_then(|h| {
             // SAFETY: a clipboard block while the clipboard is open.
@@ -205,23 +195,25 @@ impl Live {
         let first = self.formats.iter().map(|(f, _)| *f).find(|f| [cf::DIBV5, cf::DIB, cf::BITMAP].contains(f));
         match first {
             None => Picture::None,
-            Some(cf::BITMAP) => self.through_handle(),
+            // A bitmap handle a program put has no header that declares alpha.
+            Some(cf::BITMAP) => self.through_handle(Alpha::Padding),
             Some(format) => {
-                let Some(h) = self.handle(format) else { return self.through_handle() };
+                let Some(h) = self.handle(format) else { return self.through_handle(Alpha::Padding) };
                 // SAFETY: a clipboard block while the clipboard is open.
                 let Some(l) = (unsafe { Locked::new(h) }) else { return Picture::Unreadable };
                 match dib::peek(l.bytes()) {
                     Ok(info) => Picture::Dib(format, info.width, info.height),
-                    Err(DibError::Empty) => Picture::ZeroSize,
-                    Err(e @ DibError::AlphaUnsettled) => Picture::Unsettled(e),
-                    Err(DibError::Header(_) | DibError::Layout) => self.through_handle(),
+                    Err(DibError::Empty) => Picture::Empty(0, 0),
+                    Err(DibError::Header(_) | DibError::Layout) => self.through_handle(header_alpha(l.bytes())),
                     Err(_) => Picture::Unreadable,
                 }
             }
         }
     }
 
-    fn through_handle(&self) -> Picture {
+    /// The picture behind the `CF_BITMAP` handle, with the alpha [`header_alpha`] found for the header the
+    /// clipboard gave, if any.
+    fn through_handle(&self, alpha: Alpha) -> Picture {
         let Some(h) = self.handle(cf::BITMAP) else { return Picture::Unreadable };
         let mut bm = BITMAP::default();
         // SAFETY: `bm` is a valid out buffer of the size given.
@@ -230,9 +222,9 @@ impl Live {
             return Picture::Unreadable;
         }
         if bm.bmWidth == 0 || bm.bmHeight == 0 {
-            return Picture::ZeroSize;
+            return Picture::Empty(bm.bmWidth as u32, bm.bmHeight.unsigned_abs());
         }
-        Picture::Handle(bm.bmWidth as u32, bm.bmHeight.unsigned_abs())
+        Picture::Handle(bm.bmWidth as u32, bm.bmHeight.unsigned_abs(), alpha)
     }
 
     fn read_kind(&self, kind: Kind, picture: Picture, image_limit: u64) -> Option<Content> {
@@ -251,9 +243,9 @@ impl Live {
                     let l = unsafe { Locked::new(h) }?;
                     dib::read(l.bytes(), image_limit).ok().map(Content::Image)
                 }
-                Picture::Handle(w, h) if metered(w, h) <= image_limit => {
+                Picture::Handle(w, h, alpha) if metered(w, h) <= image_limit => {
                     let hbm = self.handle(cf::BITMAP)?;
-                    bitmap_pixels(HBITMAP(hbm.0), w, h).map(Content::Image)
+                    bitmap_pixels(HBITMAP(hbm.0), w, h, alpha).map(Content::Image)
                 }
                 _ => None,
             },
@@ -317,9 +309,27 @@ fn registered_name(id: u32) -> Option<String> {
     (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
 }
 
-/// A device-dependent bitmap's pixels as 32-bit top-down rows. Such a bitmap has no header that declares an
-/// alpha channel, so the fourth byte is padding (REQ-221).
-fn bitmap_pixels(hbm: HBITMAP, width: u32, height: u32) -> Option<ImageBody> {
+/// REQ-221 applied to the header of a `CF_DIB` or `CF_DIBV5` block the pure reader did not decode: alpha is
+/// declared only by a 32-bit bitmap, compression `BI_RGB` or `BI_BITFIELDS`, with a V4 (108-byte) or V5
+/// (124-byte) header whose alpha mask is not 0. Every other header, the 56-byte V3 header included (the code
+/// owner's ruling: it is not recognised), declares none.
+pub(crate) fn header_alpha(block: &[u8]) -> Alpha {
+    let u32_at = |at: usize| block.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let bpp = block.get(14..16).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let declared = matches!(u32_at(0), Some(108 | 124))
+        && bpp == Some(32)
+        && matches!(u32_at(16), Some(dib::BI_RGB | dib::BI_BITFIELDS))
+        && u32_at(52).is_some_and(|m| m != 0);
+    if declared {
+        Alpha::Declared
+    } else {
+        Alpha::Padding
+    }
+}
+
+/// A bitmap's pixels through its handle, as 32-bit top-down rows; the fourth byte is alpha only when `alpha`
+/// says the clipboard's header declared it, and padding otherwise (REQ-221).
+fn bitmap_pixels(hbm: HBITMAP, width: u32, height: u32, alpha: Alpha) -> Option<ImageBody> {
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -346,5 +356,38 @@ fn bitmap_pixels(hbm: HBITMAP, width: u32, height: u32) -> Option<ImageBody> {
     if lines <= 0 || lines as u32 != height {
         return None;
     }
-    ImageBody::new(width, height, px, Alpha::Padding)
+    ImageBody::new(width, height, px, alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header of `size` bytes with depth, compression and alpha mask set.
+    fn header(size: u32, bpp: u16, compression: u32, alpha_mask: u32) -> Vec<u8> {
+        let mut h = vec![0u8; size as usize];
+        h[0..4].copy_from_slice(&size.to_le_bytes());
+        h[14..16].copy_from_slice(&bpp.to_le_bytes());
+        h[16..20].copy_from_slice(&compression.to_le_bytes());
+        if size >= 56 {
+            h[52..56].copy_from_slice(&alpha_mask.to_le_bytes());
+        }
+        h
+    }
+
+    #[test]
+    fn header_alpha_follows_req_221_and_the_v3_ruling() {
+        let a = 0xFF00_0000;
+        for size in [108, 124] {
+            for compression in [dib::BI_RGB, dib::BI_BITFIELDS] {
+                assert_eq!(header_alpha(&header(size, 32, compression, a)), Alpha::Declared, "{size} {compression}");
+                assert_eq!(header_alpha(&header(size, 32, compression, 0)), Alpha::Padding, "mask 0");
+            }
+            assert_eq!(header_alpha(&header(size, 24, dib::BI_RGB, a)), Alpha::Padding, "not 32 bits");
+            assert_eq!(header_alpha(&header(size, 32, 4, a)), Alpha::Padding, "another compression");
+        }
+        assert_eq!(header_alpha(&header(56, 32, dib::BI_BITFIELDS, a)), Alpha::Padding, "a V3 header is not recognised");
+        assert_eq!(header_alpha(&header(40, 32, dib::BI_RGB, a)), Alpha::Padding, "no alpha mask field");
+        assert_eq!(header_alpha(&[124, 0, 0]), Alpha::Padding, "too short to say");
+    }
 }

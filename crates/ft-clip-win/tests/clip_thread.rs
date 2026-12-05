@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_clip_core::capture::Decision;
-use ft_clip_core::content::{Content, TextBody};
+use ft_clip_core::content::{Alpha, Content, ImageBody, TextBody};
 use ft_clip_core::history::{Refusal, Written};
 use ft_clip_core::model::Measure;
 use ft_clip_core::settings::{ClipSettings, TakeMode};
@@ -74,6 +74,19 @@ fn text_of(c: Option<Content>) -> String {
 
 fn text(s: &str) -> Content {
     Content::Text(TextBody::new(s.encode_utf16().collect()))
+}
+
+/// A row of the spec's tables by its first cell.
+fn spec_row(id: &str) -> Vec<&'static str> {
+    const SPEC: &str = include_str!("../../../specs/02-clipboard.md");
+    let rows: Vec<Vec<&str>> = SPEC
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .map(|l| l.trim().trim_matches('|').split('|').map(str::trim).collect::<Vec<&str>>())
+        .filter(|c| c[0] == id)
+        .collect();
+    assert_eq!(rows.len(), 1, "rows of {id}");
+    rows.into_iter().next().unwrap()
 }
 
 // ---- S3: a racing writer ------------------------------------------------------------------------------------
@@ -710,21 +723,98 @@ isolated! {
         assert_eq!(clip::reading(clip::paths), Some(paths.to_vec()));
     }
 
-    // ---- what the spec leaves open (labelled placeholders) -------------------------------------------------
-
-    /// PLACEHOLDER, not required behaviour: a V5 header with a non-zero alpha mask and `BI_RGB` rows. REQ-221 of
-    /// 定稿 3 says it declares alpha (CD-15), which the core's reader does not decode yet; until it does, checked
-    /// only that it does not panic, adds nothing and leaves the clipboard as it is.
-    fn placeholder_an_alpha_mask_without_bit_fields_adds_nothing() {
+    /// REQ-243 (定稿 3): a take that finds a kept text unreadable leaves the clipboard as it was, sends no paste,
+    /// and removes the item as a delete does, here from the pinned zone; the rest of the history stays.
+    fn req_243_a_take_of_a_damaged_text_removes_it() {
+        let piece = "长文本 kept in a file of its own ";
+        let long = piece.repeat(400);
         let mut k = Kit::new();
-        let mut v5 = ft_clip_core::dib::write(&picture(2, 4, 4), ft_clip_core::dib::Form::V5).unwrap();
-        v5[16..20].copy_from_slice(&0u32.to_le_bytes());
-        let n = k.writer.put(vec![Fmt::Raw(cf::DIBV5, v5)]);
-        let o = k.update(n);
-        assert!(!matches!(o, UpdateOutcome::Decided(Decision::Added(_))), "{o:?}");
-        assert_eq!(clip::seq(), n);
-        assert_eq!(k.readouts().total, 0);
-        assert!(matches!(k.copy_text("next"), UpdateOutcome::Decided(Decision::Added(_))));
+        assert!(matches!(k.copy("long", vec![Fmt::Text(long.clone())]), UpdateOutcome::Decided(Decision::Added(_))));
+        k.pin("long").unwrap();
+        k.tick();
+        assert!(matches!(k.copy_text("after"), UpdateOutcome::Decided(Decision::Added(_))));
+        let held: Vec<_> = text_found(k.data.path(), piece).into_iter().filter(|p| p.to_string_lossy().contains("blobs")).collect();
+        assert_eq!(held.len(), 1, "the text's own file");
+        let mut b = std::fs::read(&held[0]).unwrap();
+        b[100] ^= 0x20;
+        std::fs::write(&held[0], &b).unwrap();
+        let seq = clip::seq();
+        let r = k.take_in("long", TakeMode::Paste);
+        assert_eq!(r.result, Err(Refusal::TextDamaged));
+        assert!(r.write.is_none() && !r.paste, "nothing written, no paste");
+        assert_eq!(clip::seq(), seq, "the clipboard is not touched");
+        assert_eq!(clip::reading(clip::text).as_deref(), Some("after"));
+        assert_eq!(k.zones(), (vec![], vec!["after".to_string()]), "removed from the pinned zone");
+        assert!(!held[0].exists(), "its kept text is deleted as a delete deletes it");
+    }
+
+    // ---- alpha by REQ-221 (定稿 3) ---------------------------------------------------------------------------
+
+    /// CD-15's automated part (plan 4.1: M, with the H part two items and G3's alpha of 128 kept): `CF_DIBV5`
+    /// with `BI_RGB` and an alpha mask of `0xFF000000` declares alpha, so G3 (fourth byte 128) and G4 (255) are
+    /// two items, and the take writes G3 with its alpha.
+    fn cd_15_two_items_and_g3_alpha_kept_after_take() {
+        let cell = spec_row("CD-15")[1];
+        assert!(cell.contains("BI_RGB") && cell.contains("0xFF000000") && cell.contains("128") && cell.contains("255"), "{cell}");
+        let with_alpha = |a: u8| {
+            let base = opaque(15, 16, 12);
+            let px: Vec<u8> = base.pixels().chunks(4).flat_map(|p| [p[0], p[1], p[2], a]).collect();
+            ImageBody::new(16, 12, px, Alpha::Declared).unwrap()
+        };
+        let v5_bi_rgb = |i: &ImageBody| {
+            let mut b = ft_clip_core::dib::write(i, ft_clip_core::dib::Form::V5).unwrap();
+            b[16..20].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(&b[52..56], &0xFF00_0000u32.to_le_bytes(), "the alpha mask");
+            Fmt::Raw(cf::DIBV5, b)
+        };
+        let (g3, g4) = (with_alpha(128), with_alpha(255));
+        let mut k = Kit::new();
+        assert!(matches!(k.copy("G3", vec![v5_bi_rgb(&g3)]), UpdateOutcome::Decided(Decision::Added(_))));
+        k.tick();
+        assert!(matches!(k.copy("G4", vec![v5_bi_rgb(&g4)]), UpdateOutcome::Decided(Decision::Added(_))), "a different alpha is different content");
+        assert_eq!(k.readouts().image, 2);
+        assert!(k.take("G3").result.is_ok());
+        let (_, _, rows) = clip::reading(clip::bitmap).unwrap();
+        assert_eq!(rows, g3.pixels(), "G3 with its alpha of 128");
+    }
+
+    /// The code owner's ruling: a 56-byte V3 header is not recognised, so its alpha mask declares nothing. The
+    /// pure reader refuses that header size; the picture comes through the bitmap handle and is fully opaque,
+    /// its colours kept. Windows makes no bitmap of its own from such a header (`CF_BITMAP` and `CF_DIBV5` are
+    /// listed but give nothing), so the writer here puts the handle beside the block, as a program that offers
+    /// both does; the block alone gives no picture and nothing is recorded.
+    fn a_v3_header_is_read_through_the_handle_and_opaque() {
+        let pic = opaque(31, 10, 6);
+        let rows: Vec<u8> = pic.pixels().chunks(4).flat_map(|p| [p[0], p[1], p[2], 128]).collect();
+        let mut block = Vec::new();
+        for v in [56u32, 10, 6] {
+            block.extend_from_slice(&v.to_le_bytes());
+        }
+        block[8..12].copy_from_slice(&(-6i32).to_le_bytes());
+        block.extend_from_slice(&1u16.to_le_bytes());
+        block.extend_from_slice(&32u16.to_le_bytes());
+        block.extend_from_slice(&3u32.to_le_bytes());
+        block.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        block.extend_from_slice(&[0; 16]);
+        for m in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000] {
+            block.extend_from_slice(&m.to_le_bytes());
+        }
+        assert_eq!(block.len(), 56);
+        block.extend_from_slice(&rows);
+        assert!(matches!(ft_clip_core::dib::peek(&block), Err(ft_clip_core::dib::DibError::Header(56))), "the pure reader refuses it");
+        let mut k = Kit::new();
+        assert!(!matches!(k.copy("V3 alone", vec![Fmt::Raw(cf::DIB, block.clone())]), UpdateOutcome::Decided(Decision::Added(_))));
+        assert_eq!(k.zones(), (vec![], vec![]), "the block alone records nothing");
+        k.tick();
+        let handle = Fmt::Bitmap { width: 10, height: 6, rows: rows.clone() };
+        assert!(matches!(k.copy("V3", vec![Fmt::Raw(cf::DIB, block), handle]), UpdateOutcome::Decided(Decision::Added(_))), "{:?}", k.seen);
+        match k.content("V3") {
+            Some(Content::Image(i)) => {
+                assert_eq!((i.width(), i.height()), (10, 6));
+                assert_eq!(i.pixels(), pic.pixels(), "opaque, colours kept");
+            }
+            _ => panic!("no picture"),
+        }
     }
 
     // ---- 定稿 3 ---------------------------------------------------------------------------------------------

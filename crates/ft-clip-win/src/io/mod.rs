@@ -93,8 +93,6 @@ pub enum UpdateOutcome {
     Own,
     /// Not collected before the engine was asked (REQ-214 ① to ④), or the content could not be read.
     Skipped(Skip),
-    /// A bitmap the core's reader does not decode yet; not collected (see `io::read::unsettled_bitmap`).
-    Unsettled,
     /// The clipboard stayed busy past the read deadline; the copy is given up (REQ-204).
     GaveUp,
     /// The engine decided it (REQ-214 ⑤, ⑥).
@@ -612,7 +610,6 @@ impl IoWindow {
     fn deliver(&self, n: u32, result: ReadResult) {
         match result {
             ReadResult::Skipped(s) => self.emit(n, UpdateOutcome::Skipped(s)),
-            ReadResult::Unsettled => self.emit(n, UpdateOutcome::Unsettled),
             ReadResult::Captured(captured) => (self.sink)(FromIo::Copy { seq: n, captured }),
         }
     }

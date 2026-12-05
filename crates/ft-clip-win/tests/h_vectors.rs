@@ -149,7 +149,7 @@ fn zero_size(id: &str) {
     let block = clip::dib(w, h, 32, 0, &[]);
     let k = ck(id, vec![Fmt::Raw(clip::cf::DIB, block.clone())]);
     assert_eq!(skips(&k).len(), 1, "{id}: {:?}", k.seen);
-    assert!(k.snapshot().normal.is_empty() && k.snapshot().pinned.is_empty(), "{id}: no placeholder");
+    assert!(k.snapshot().normal.is_empty() && k.snapshot().pinned.is_empty(), "{id}: no placeholder item");
     let held = clip::reading(|| clip::data(clip::cf::DIB)).expect("the bitmap is still on the clipboard");
     assert_eq!(&held[..block.len()], &block[..], "{id}: the clipboard holds the same content");
 }
@@ -858,6 +858,55 @@ isolated! {
         assert!(added(k.copy_text("resumed")));
         assert_eq!(k.normal(), strings(&["resumed", "existing"]));
     }
+    fn cr_08() {
+        // Two ways to make the history unreadable without deleting it, as the store's own test of CR-08 does:
+        // the log's head (the start sets the log aside) and the records themselves (the log stays in place).
+        for head in [true, false] {
+            let mut k = Kit::new();
+            for t in ["k1", "k2", "k3"] {
+                assert!(added(k.copy_text(t)), "{t}");
+                k.tick();
+            }
+            k.stop();
+            let dir = k.data.path().join("clipboard");
+            let path = dir.join("history.log");
+            let mut log = fs::read(&path).unwrap();
+            if head {
+                log[0] ^= 0xFF;
+                log[24] ^= 0xFF;
+            } else {
+                for t in ["k1", "k2", "k3"] {
+                    let needle: Vec<u8> = t.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                    let at = log.windows(needle.len()).position(|w| w == needle).expect("the record");
+                    log[at] ^= 0x20;
+                }
+            }
+            fs::write(&path, &log).unwrap();
+            k.restart();
+            assert_eq!(k.engine().open_report().set_aside.is_some(), head, "head: {head}");
+            assert_eq!(k.zones(), (vec![], vec![]), "the history is empty; head: {head}");
+            let r1 = k.readouts().disk_bytes;
+            k.stop();
+            // Taken away where the start left it: the set-aside file beside the log. Damage inside the log is
+            // not separable from it; the start's compaction dropped it there already.
+            let aside: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("history.log.unreadable-"))
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(aside.len(), usize::from(head));
+            for a in &aside {
+                fs::remove_file(a).unwrap();
+            }
+            k.restart();
+            assert_eq!(k.zones(), (vec![], vec![]));
+            let r2 = k.readouts().disk_bytes;
+            assert_eq!(r1, r2, "R1 = R2; head: {head}");
+            k.tick();
+            assert!(added(k.copy_text("k4")), "collecting goes on; head: {head}");
+        }
+    }
     fn cr_05_rounds_01_to_08() { cr_05_rounds(1..=8) }
     fn cr_05_rounds_09_to_16() { cr_05_rounds(9..=16) }
     fn cr_05_rounds_17_to_24() { cr_05_rounds(17..=24) }
@@ -901,10 +950,7 @@ fn cr_05_rounds(rounds: std::ops::RangeInclusive<u32>) {
     }
 }
 
-/// Spec ids newer than plan 4.1's table that this file proves at the H layer.
-const ADDED_AFTER_PLAN: &[&str] = &["CK-19", "CK-20"];
-
-/// The H ids of plan 4.1, read from its table, plus [`ADDED_AFTER_PLAN`], each with a test above.
+/// The H ids of plan 4.1, read from its table, each with a test above.
 #[test]
 fn every_h_vector_of_plan_4_1_has_a_test() {
     const PLAN: &str = include_str!("../../../docs/02-clipboard/plan.md");
@@ -935,12 +981,6 @@ fn every_h_vector_of_plan_4_1_has_a_test() {
     let count_row = PLAN.lines().find(|l| l.starts_with("| **Count")).expect("the count row");
     let h_count = first_number(count_row.split('|').nth(3).unwrap()) as usize;
     assert_eq!(want.len(), h_count, "the H ids add up to the table's count: {want:?}");
-    // Ids that 定稿 3 of the spec added after plan 4.1 was written, proven here because their observable is the
-    // history after a real copy (plan 4.1's rule). Each must be an id of the spec.
-    for id in ADDED_AFTER_PLAN {
-        assert!(spec::spec_ids(&id[..2]).contains(&id.to_string()), "{id} is in the spec");
-        want.push(id.to_string());
-    }
     // The tests of this file, by the id each names.
     let mut tested: Vec<String> = SRC
         .lines()

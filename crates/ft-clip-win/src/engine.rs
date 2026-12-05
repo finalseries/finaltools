@@ -339,13 +339,6 @@ impl Clipboard for Admitted<'_> {
     }
 }
 
-/// The refusal of a take whose kept text or path list cannot be read back. Which notice the user then sees is
-/// one of the questions the spec has open (REQ-243, REQ-247); here the take only fails without touching the
-/// clipboard, and the item is left as it is.
-fn body_unreadable() -> Refusal {
-    Refusal::StoreFailed
-}
-
 impl Core {
     fn run(mut self, rx: Receiver<Msg>) {
         loop {
@@ -456,9 +449,12 @@ impl Core {
     /// The content a take writes, and how many gone paths it leaves out (REQ-243, REQ-245).
     fn prepare(&mut self, id: ItemId, kind: Kind) -> Result<(WriteContent, u32), Refusal> {
         match kind {
-            Kind::Text => self.store.text(id).map(|t| (WriteContent::Text(t), 0)).map_err(|_| body_unreadable()),
+            // REQ-243: a kept text found unreadable is refused as damaged, and the core's take removes it.
+            Kind::Text => self.store.text(id).map(|t| (WriteContent::Text(t), 0)).map_err(|_| Refusal::TextDamaged),
             Kind::Files => {
-                let list: Vec<String> = self.store.files(id).map_err(|_| body_unreadable())?.paths().iter().map(|p| p.path.clone()).collect();
+                // A path list is read at start with the log (REQ-247); one the store cannot give back now fails the
+                // take as REQ-286 says: the item and the clipboard as they were.
+                let list: Vec<String> = self.store.files(id).map_err(|_| Refusal::StoreFailed)?.paths().iter().map(|p| p.path.clone()).collect();
                 let exist = paths::exist(&list);
                 let skipped = file_take(&exist)?;
                 let kept = list.into_iter().zip(exist).filter(|(_, e)| *e).map(|(p, _)| p).collect();
