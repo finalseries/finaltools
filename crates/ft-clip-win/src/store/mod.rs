@@ -12,8 +12,10 @@
 //!   aside under another name and a new one started; a log that cannot be opened or read at all is left in
 //!   place and set aside by the first write, as the launcher does with its files (REQ-247).
 //! - **Reading** an item's content checks it: a large text against the digest of its addition, pixels against
-//!   their checksum with [`PixelCheck`] (REQ-243). A damaged body is reported as [`Unavailable`]; what the user
-//!   is shown for it is not decided here.
+//!   their checksum with [`PixelCheck`] (REQ-243). A damaged body is reported as [`Unavailable`] and never
+//!   confirms a copy. A text found so is then removed through `History::text_damaged`, which kills its records
+//!   and blob like a delete; an image found so stays and is refused (REQ-243).
+//! - **The disk readout** ([`FileStore::disk_bytes`]) counts the current history only (REQ-298, REQ-247).
 //! - **Compaction** writes the core's compacted log under a temporary name and renames it over the old one.
 
 mod disk;
@@ -348,9 +350,10 @@ impl FileStore {
         &self.sources
     }
 
-    /// What the store occupies on disk: the log and every file of `blobs\` (REQ-298).
+    /// What the current history occupies on disk: each held item's records and blob files (REQ-298). Data the
+    /// start could not read, in the log or set aside beside it, is never counted (REQ-247).
     pub fn disk_bytes(&self) -> u64 {
-        self.disk.disk_bytes()
+        self.ledger.held_bytes(|name| self.disk.blob_len(name))
     }
 
     /// The bytes of the log's live item records, which a compaction keeps.

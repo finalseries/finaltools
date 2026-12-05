@@ -68,7 +68,8 @@ fn req_217_header_variants_are_read_or_refused_by_rule() {
     };
     let mut planes = with(header(40, 2, 2, 32, BI_RGB, 0), &rows(12, 2));
     planes[12] = 2;
-    const UNSETTLED: &str = "not settled by the spec: REQ-221 counts an alpha mask, P20 names bV5AlphaMask, neither says whether a mask counts without bit fields; the reader does not decide";
+    const DECLARED: &str = "REQ-221: 32 bits, BI_RGB or BI_BITFIELDS alike, an alpha mask field that is not 0";
+    const NOT_32: &str = "REQ-221: only a 32-bit bitmap declares alpha; the mask is ignored and the picture is opaque";
     let cases: Vec<(&str, &str, Vec<u8>, Want)> = vec![
         // Read: plan 1.4 gives the pure reader the uncompressed and bit-field layouts. Alpha by REQ-221.
         ("INFO RGB 32", "plan 1.4 uncompressed; REQ-221: no alpha mask, so padding", with(header(40, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
@@ -82,18 +83,19 @@ fn req_217_header_variants_are_read_or_refused_by_rule() {
         ("V4 BITFIELDS 32 + alpha mask", "REQ-221: the header gives an alpha mask; format: the 108-byte V4 header holds the masks", with(vheader(108, 3, 2, 32, BI_BITFIELDS, ARGB), &rows(12, 2)), Ok((3, 2, d))),
         ("V5 BITFIELDS 32 + alpha mask", "REQ-221: the header gives an alpha mask (bV5AlphaMask, P20 as the spec names it)", with(vheader(124, 3, 2, 32, BI_BITFIELDS, ARGB), &rows(12, 2)), Ok((3, 2, d))),
         ("V5 BITFIELDS 32, alpha mask 0", "REQ-221: no alpha mask, so padding", with(vheader(124, 3, 2, 32, BI_BITFIELDS, RGB), &rows(12, 2)), Ok((3, 2, p))),
-        ("V5 BITFIELDS 16 + alpha mask", "REQ-221: the header gives an alpha mask, at any depth", with(vheader(124, 3, 2, 16, BI_BITFIELDS, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Ok((3, 2, d))),
+        ("V5 BITFIELDS 16 + alpha mask", NOT_32, with(vheader(124, 3, 2, 16, BI_BITFIELDS, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Ok((3, 2, p))),
         ("V5 RGB 32, alpha mask 0", "REQ-221: no alpha mask, so padding", with(vheader(124, 3, 2, 32, BI_RGB, [0; 4]), &rows(12, 2)), Ok((3, 2, p))),
         ("INFO RGB 32 top-down", "plan 1.4 uncompressed; format: a negative height is top-down", with(header(40, 3, -2, 32, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
         ("INFO RGB 32, colour table", "plan 1.4 uncompressed; format: biClrUsed table entries precede the rows", with(header(40, 3, 2, 32, BI_RGB, 2), &with(vec![0; 8], &rows(12, 2))), Ok((3, 2, p))),
-        // Not decided: an alpha mask without bit fields, at every depth, V4 and V5.
-        ("V5 RGB 32, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
-        ("V4 RGB 32, alpha mask set", UNSETTLED, with(vheader(108, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
-        ("V5 RGB 32, only an alpha mask", UNSETTLED, with(vheader(124, 3, 2, 32, BI_RGB, [0, 0, 0, 0xFF00_0000]), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
-        ("V5 RGB 24, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 24, BI_RGB, ARGB), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
-        ("V5 RGB 16, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 16, BI_RGB, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Err(DibError::AlphaUnsettled)),
-        ("V4 RGB 8, alpha mask set", UNSETTLED, with(vheader(108, 3, 2, 8, BI_RGB, ARGB), &with(vec![9; 1024], &rows(4, 2))), Err(DibError::AlphaUnsettled)),
-        ("V5 RGB 1, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 1, BI_RGB, ARGB), &with(vec![9; 8], &[0; 8])), Err(DibError::AlphaUnsettled)),
+        // An alpha mask without bit fields (settled by final 3 of the spec): declared at 32 bits, V4 and
+        // V5 alike; at any other depth the mask is ignored.
+        ("V5 RGB 32, alpha mask set", DECLARED, with(vheader(124, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Ok((3, 2, d))),
+        ("V4 RGB 32, alpha mask set", DECLARED, with(vheader(108, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Ok((3, 2, d))),
+        ("V5 RGB 32, only an alpha mask", DECLARED, with(vheader(124, 3, 2, 32, BI_RGB, [0, 0, 0, 0xFF00_0000]), &rows(12, 2)), Ok((3, 2, d))),
+        ("V5 RGB 24, alpha mask set", NOT_32, with(vheader(124, 3, 2, 24, BI_RGB, ARGB), &rows(12, 2)), Ok((3, 2, p))),
+        ("V5 RGB 16, alpha mask set", NOT_32, with(vheader(124, 3, 2, 16, BI_RGB, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Ok((3, 2, p))),
+        ("V4 RGB 8, alpha mask set", NOT_32, with(vheader(108, 3, 2, 8, BI_RGB, ARGB), &with(vec![9; 1024], &rows(4, 2))), Ok((3, 2, p))),
+        ("V5 RGB 1, alpha mask set", NOT_32, with(vheader(124, 3, 2, 1, BI_RGB, ARGB), &with(vec![9; 8], &[0; 8])), Ok((3, 2, p))),
         // Refused: a header size the reader does not take, so the adapter goes through the bitmap handle
         // (plan 1.4). Format: CF_DIB holds a 40-byte header, CF_DIBV5 a 124-byte one; the 12, 52, 56 and other
         // sizes are the reader's choice to refuse, reported as a departure.
@@ -119,8 +121,11 @@ fn req_217_header_variants_are_read_or_refused_by_rule() {
         // Refused: not a picture the header describes.
         ("planes 2", "format: one plane", planes, Err(DibError::Malformed)),
         ("negative width", "format: the width is positive", with(header(40, -3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Malformed)),
-        ("width 0", "not settled by the spec; the reader does not decide", with(header(40, 0, 2, 32, BI_RGB, 0), &[]), Err(DibError::Empty)),
-        ("height 0", "not settled by the spec", header(40, 3, 0, 32, BI_RGB, 0), Err(DibError::Empty)),
+        // Refused: REQ-217, a side of 0 is no valid picture, whatever else the header says.
+        ("width 0", "REQ-217: not a bitmap", with(header(40, 0, 2, 32, BI_RGB, 0), &[]), Err(DibError::Empty)),
+        ("height 0", "REQ-217: not a bitmap", header(40, 3, 0, 32, BI_RGB, 0), Err(DibError::Empty)),
+        ("V5 width 0, alpha mask set", "REQ-217: not a bitmap", vheader(124, 0, 2, 32, BI_RGB, ARGB), Err(DibError::Empty)),
+        ("width 0, compressed", "REQ-217: decided before the layout", header(40, 0, 2, 8, 1, 0), Err(DibError::Empty)),
         // Refused: shorter than it says.
         ("empty", "the bytes hold no header", vec![], Err(DibError::Truncated)),
         ("header cut", "", header(40, 3, 2, 32, BI_RGB, 0)[..39].to_vec(), Err(DibError::Truncated)),
@@ -205,6 +210,36 @@ fn cp_09_declared_alpha_is_kept() {
     }
     let image = read(&v5, LIMIT).unwrap();
     assert!(image.pixels().chunks_exact(4).enumerate().all(|(i, p)| p == [10, 20, 30, i as u8]));
+}
+
+// REQ-221: with BI_RGB and a non-zero alpha mask the alpha is declared and kept, every value of it, the colours
+// in their standard places; the same bytes under a 40-byte header are opaque.
+#[test]
+fn req_221_bi_rgb_with_an_alpha_mask_keeps_alpha() {
+    for (size, mask, want) in [(124, 0xFF00_0000u32, None), (108, 0xFF00_0000, None), (124, 0, Some(255u8))] {
+        let mut v = vheader(size, 256, 1, 32, BI_RGB, [0, 0, 0, mask]);
+        for a in 0..=255u8 {
+            v.extend_from_slice(&[10, 20, 30, a]);
+        }
+        let image = read(&v, LIMIT).unwrap();
+        assert!(image.pixels().chunks_exact(4).enumerate().all(|(i, p)| p == [10, 20, 30, want.unwrap_or(i as u8)]), "{size} {mask:#x}");
+    }
+    let mut info = header(40, 256, 1, 32, BI_RGB, 0);
+    for a in 0..=255u8 {
+        info.extend_from_slice(&[10, 20, 30, a]);
+    }
+    assert!(read(&info, LIMIT).unwrap().pixels().chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+}
+
+// REQ-221: a 16-bit bitmap is never one with alpha, so an alpha mask in its header leaves every pixel opaque and
+// its colours as the colour masks give them.
+#[test]
+fn req_221_a_16_bit_alpha_mask_is_ignored() {
+    // One pixel 0xFFFF: every colour bit set, and the top bit, which the alpha mask names.
+    let v5 = with(vheader(124, 1, 1, 16, BI_BITFIELDS, [0x7C00, 0x03E0, 0x001F, 0x8000]), &[0xFF, 0xFF, 0, 0]);
+    assert_eq!(read(&v5, LIMIT).unwrap().pixels(), &[255, 255, 255, 255]);
+    let v5 = with(vheader(124, 1, 1, 16, BI_BITFIELDS, [0x7C00, 0x03E0, 0x001F, 0x8000]), &[0x00, 0x00, 0, 0]);
+    assert_eq!(read(&v5, LIMIT).unwrap().pixels(), &[0, 0, 0, 255]);
 }
 
 // REQ-217: the other layouts decode to the right colours: rows bottom-up or top-down, 24-bit, 5-5-5 and 5-6-5

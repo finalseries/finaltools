@@ -33,18 +33,24 @@ pub fn query_of_units(units: &[u16]) -> Option<Query> {
     Query::parse(&shown(units))
 }
 
-/// A line feed, a carriage return or a tab: the characters REQ-260 shows as spaces and REQ-267 joins.
-fn is_break(c: char) -> bool {
+/// A carriage return, a line feed or a tab: the characters REQ-267 joins into one space in the search name.
+fn is_name_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\t')
 }
 
-/// REQ-267: the text with white space trimmed from both ends, each run of line breaks and tabs one space.
+/// The characters a summary shows as spaces (REQ-260): its seven line breaks (CR, LF, U+000B, U+000C, U+0085,
+/// U+2028, U+2029) and the tab. The five beyond CR and LF stay as they are in the search name (REQ-267).
+fn is_shown_break(c: char) -> bool {
+    is_name_break(c) || matches!(c, '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// REQ-267: the text with white space trimmed from both ends, each run of CRs, LFs and tabs one space.
 pub fn text_name(units: &[u16]) -> String {
     let s = shown(units);
     let mut out = String::with_capacity(s.len());
     let mut in_run = false;
     for c in s.trim().chars() {
-        if is_break(c) {
+        if is_name_break(c) {
             if !in_run {
                 out.push(' ');
             }
@@ -158,7 +164,7 @@ pub fn text_row(units: &[u16], marks: &[u32]) -> RowText {
     // The displayed character each search-name character comes from.
     let mut from = Vec::with_capacity(end - start);
     for i in start..end {
-        if !(is_break(chars[i]) && i > start && is_break(chars[i - 1])) {
+        if !(is_name_break(chars[i]) && i > start && is_name_break(chars[i - 1])) {
             from.push(i);
         }
     }
@@ -181,8 +187,8 @@ pub fn text_row(units: &[u16], marks: &[u32]) -> RowText {
     RowText { text: at.text, marks, cut_before: at.start > start, cut_after: at.end < end }
 }
 
-/// A piece of the summary text from display index `start`: at most [`SUMMARY_UNITS`] UTF-16 units, line
-/// breaks and tabs shown as spaces, a CR LF pair as one space (REQ-260).
+/// A piece of the summary text from display index `start`: at most [`SUMMARY_UNITS`] UTF-16 units, the seven
+/// line breaks and the tab shown as spaces, a CR LF pair as one space (REQ-260).
 struct Window {
     start: usize,
     /// One past the last display index inside.
@@ -201,7 +207,7 @@ fn window(chars: &[char], start: usize) -> Window {
     while i < chars.len() {
         let c = chars[i];
         let crlf = c == '\r' && chars.get(i + 1) == Some(&'\n');
-        let shown = if is_break(c) { ' ' } else { c };
+        let shown = if is_shown_break(c) { ' ' } else { c };
         if units + shown.len_utf16() > SUMMARY_UNITS {
             break;
         }

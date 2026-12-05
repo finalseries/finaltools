@@ -33,7 +33,8 @@ pub trait Clipboard {
 pub struct Shape {
     /// Disk paths in the file list; 0 when there is none (REQ-215, REQ-216).
     pub file_paths: u32,
-    /// A standard bitmap format (`CF_BITMAP`, `CF_DIB` or `CF_DIBV5`) and its size in pixels (REQ-217).
+    /// A standard bitmap format (`CF_BITMAP`, `CF_DIB` or `CF_DIBV5`) and its size in pixels (REQ-217). One
+    /// with a width or height of 0 is not a valid picture and does not count as a bitmap.
     pub bitmap: Option<(u32, u32)>,
     /// Plain text (REQ-218).
     pub text: Option<TextShape>,
@@ -78,12 +79,14 @@ pub fn sensitive(clip: &impl Clipboard) -> bool {
         || (clip.has(CAN_INCLUDE_IN_HISTORY) && clip.data(CAN_INCLUDE_IN_HISTORY).as_deref() != Some(&[1, 0, 0, 0]))
 }
 
-/// ③ REQ-216 to REQ-219, first match wins.
+/// ③ REQ-216 to REQ-219, first match wins. A bitmap with a side of 0 is no bitmap: the rest of the content
+/// decides, as if it were absent (REQ-217).
 pub fn classify(shape: &Shape) -> Result<Kind, Skip> {
     let text_blank = shape.text.is_none_or(|t| t.blank);
+    let bitmap = shape.bitmap.is_some_and(|(w, h)| w > 0 && h > 0);
     if shape.file_paths > 0 {
         Ok(Kind::Files)
-    } else if shape.bitmap.is_some() && text_blank {
+    } else if bitmap && text_blank {
         Ok(Kind::Image)
     } else if !text_blank {
         Ok(Kind::Text)

@@ -355,12 +355,12 @@ In place of each crate considered:
 | A date and time crate | `std::time` for stored instants, the system's local-time conversion for display |
 | A Unicode segmentation or width crate | Not needed: REQ-263 counts code points, and `char::is_whitespace` is the White_Space property 01 already uses |
 
-## 3. Spec questions and where final 2 answers them
+## 3. Spec questions and where final 2 and final 3 answer them
 
-Ten behaviours the plan needed were not determined by final 1. Final 2 of `specs/02-clipboard.md` settles all ten;
-the plan follows its text.
+Ten behaviours the plan needed were not determined by final 1. Final 2 of `specs/02-clipboard.md` settles all ten.
+Five more, met while building on final 2 (questions 11 to 15), are settled by final 3. The plan follows its text.
 
-| # | Question | Answered by (final 2) |
+| # | Question | Answered by (final 2 unless marked) |
 | --- | --- | --- |
 | 1 | Is a picture offered only in a registered format such as `PNG` a bitmap picture? | REQ-217 (only `CF_BITMAP`, `CF_DIB`, `CF_DIBV5` count); CK-18 |
 | 2 | Is the fourth byte of a 32-bit bitmap whose header declares no alpha channel part of the picture? | REQ-221, REQ-223 (padding; opaque; not compared); CD-14, CP-09 |
@@ -372,6 +372,11 @@ the plan follows its text.
 | 8 | Are two missing paths that differ only in case the same path? | REQ-223 (the same, also for separators); CD-13 |
 | 9 | In what order do removals run when several rules apply at once? | REQ-232, REQ-237 (expired, image total, item count); CG-19 |
 | 10 | What happens when a take emptied the clipboard and then failed to write? | REQ-286 (clipboard empty, no paste, notice, item unchanged, not a copy); CP-17 |
+| 11 | Is a standard bitmap whose width or height is 0 an image item? | Final 3: REQ-217, REQ-240 (no: it is no bitmap; no item, no placeholder, the rest of the content decides); CK-19, CK-20 |
+| 12 | Does a non-zero alpha mask declare alpha when the compression is `BI_RGB`? | Final 3: REQ-221 (yes: 32 bits, `BI_RGB` or `BI_BITFIELDS` alike, an alpha mask field of a V4 or V5 header that is not 0; nothing else declares alpha); CD-15 |
+| 13 | What happens when a text item's saved content is found unreadable only after start? | Final 3: REQ-243, REQ-247, REQ-235, REQ-286 (listed until found; found at preview or take: clipboard untouched, no paste, window stays, notice, the item removed from either zone as a delete removes it); CI-09, CI-10 |
+| 14 | Which characters are line breaks in a summary, and does that change the search? | Final 3: REQ-260, REQ-267 (CR, LF, U+000B, U+000C, U+0085, U+2028, U+2029 shown as spaces; the search name joins only CR and LF runs); CQ-34 |
+| 15 | Does data unreadable at start and left on disk count in the disk readout? | Final 3: REQ-298, REQ-247 (no: the readout counts the current history only, its items with their image caches); CR-08 |
 
 Raised by the plans, but already decided by the spec; the plan makes the stated choice:
 
@@ -391,9 +396,10 @@ the over-limit state, since REQ-241 belongs to stage 6 of REQ-214; a paste that 
 Implementation-defined choices made here, not gaps: the default hotkey, the keys of 1.6, the pin limit of 100, the
 file-list default of 100, the setting ranges, the deadlines (read 800 ms, write 500 ms, existence check of a file
 list 500 ms off the clipboard thread, which is REQ-216's deadline for telling a file from a folder, delete 2 s,
-clear 10 s, expiry 60 s, REQ-234's declared time), the window size, source shown by name, `disk_bytes` as the sum of
-file lengths, and the method CP-17 asks the implementation notes to give for making a write fail after the clipboard
-was emptied (the fault switch of 4.1).
+clear 10 s, expiry 60 s, REQ-234's declared time), the window size, source shown by name, `disk_bytes` as the
+lengths of the current items' content-bearing records and blob files (final 3's REQ-298 counts the current history
+only; the log's head and bookkeeping records are no item's), and the method CP-17 asks the implementation notes to
+give for making a write fail after the clipboard was emptied (the fault switch of 4.1).
 
 ## 4. Tests and acceptance
 
@@ -409,27 +415,27 @@ copies, real files or a restart: H. Anything the window shows (rows, preview, di
 or what another program receives (an editor's text, a folder's files): D. The CQ filter is the core matcher's answer
 over stated names, which the window only draws: C, with D smoke. Expiry runs on H with a clock-offset file, the one
 input not taken from the real system, since an automated run must not move the operator's clock. M only where no
-automated layer reaches. Separately, **C holds a test of the pure logic of every vector**, one per id (182, count
+automated layer reaches. Separately, **C holds a test of the pure logic of every vector**, one per id (189, count
 checked against the spec): the classification of a format list, the zone order after an operation sequence, the take
 outcome, the session's answer to a key, the geometry. Those C tests are a floor, not the proof counted here.
 
 | Group | C | H | D | M |
 | --- | --- | --- | --- | --- |
-| CK-01 to CK-18 | | 01, 03 to 16, 18 | 02, 17 | |
+| CK-01 to CK-20 | | 01, 03 to 16, 18 to 20 | 02, 17 | |
 | CS-01 to CS-10 | | all | | |
-| CD-01 to CD-14 | | 01 to 13 | | 14 |
+| CD-01 to CD-15 | | 01 to 13 | | 14, 15 |
 | CL-01 to CL-10 | | all (05 to 10 with the clock offset) | | |
 | CG-01 to CG-19 | | 03 to 19 | 01, 02 | |
-| CI-01 to CI-08 | | | all | |
-| CQ-01 to CQ-33 | 01 to 32 | | 33 | |
+| CI-01 to CI-10 | | | all | |
+| CQ-01 to CQ-34 | 01 to 32 | | 33, 34 | |
 | CW-01 to CW-11 | | | all | |
 | CN-01 to CN-08 | | | all | |
 | CP-01 to CP-17 | | | 01 to 04, 06, 07, 10 to 17 | 05, 08, 09 |
 | CT-01 to CT-11 | | 11 | 01 to 10 | |
-| CR-01 to CR-07 | | 02 to 05, 07 | 01, 06 | |
+| CR-01 to CR-08 | | 02 to 05, 07, 08 | 01, 06 | |
 | CM-01 to CM-05 | | | 01, 02, 03, 05 | 04 |
 | D-01 to D-11, history window | | | 01 to 06, 08 | 07, 09, 10, 11 |
-| **Count (182)** | **32** | **72** | **69** | **9** |
+| **Count (189)** | **32** | **75** | **72** | **10** |
 
 The D rows that carry the judgement: CK-02 pastes into a rich edit control that applies no style and reads back plain
 `标题` with no bold run and no link; CG-01 scrolls the preview to the end, checks the last line, pastes into the editor
@@ -445,7 +451,7 @@ Not reachable by an automated layer:
 | Vector | Reason | Automated part |
 | --- | --- | --- |
 | CP-05 | the origin must run elevated, which needs the consent prompt | the paste path with an origin that ignores input (D) |
-| CP-08, CP-09, CD-14 | the observable is a real image editor's picture; a probe that reads the clipboard like an editor could pass where an editor fails | H reads back every written format pixel-exact, alpha included; for CD-14, one item and alpha 255 throughout |
+| CP-08, CP-09, CD-14, CD-15 | the observable is a real image editor's picture; a probe that reads the clipboard like an editor could pass where an editor fails | H reads back every written format pixel-exact, alpha included; for CD-14, one item and alpha 255 throughout; for CD-15, two items and G3's alpha of 128 kept |
 | CM-04, D-11 | two monitors with different scaling, and a judgement of sharpness | scaling arithmetic and re-layout on a DPI change (C) |
 | D-07, D-09, D-10 | unplugging a monitor, changing scaling, moving the taskbar on the operator's system | the geometry on LAYOUT-1 (C) |
 

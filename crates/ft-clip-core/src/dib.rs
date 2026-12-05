@@ -10,12 +10,16 @@
 //! profile data, whose place relative to the rows the bytes alone do not settle. Refusing those is this
 //! reader's choice, not the spec's.
 //!
-//! **Alpha (REQ-221).** REQ-221: alpha exists only when the header declares an alpha channel, "for example the
-//! header gives an alpha mask". So a V4 or V5 header with bit fields and a non-zero alpha mask is read with its
-//! alpha, and a header that gives no alpha mask (every 40-byte header, and a zero mask) is fully opaque, its
-//! 32-bit padding byte included, read as 255. A V4 or V5 header that gives a non-zero alpha mask while its
-//! compression is not bit fields is [`DibError::AlphaUnsettled`]: the spec does not say whether that mask
-//! declares an alpha channel, and the reader does not decide it.
+//! **Zero sides (REQ-217, REQ-240).** A bitmap whose header gives a width or height of 0 is not a valid picture:
+//! it does not count as a bitmap, so the copy is not an image item. The reader says so with [`DibError::Empty`]
+//! before it looks at anything else in the header.
+//!
+//! **Alpha (REQ-221).** A bitmap declares an alpha channel exactly when it is 32 bits per pixel, its compression
+//! is `BI_RGB` or `BI_BITFIELDS`, and its header has an alpha mask field (`BITMAPV4HEADER`, `BITMAPV5HEADER`)
+//! whose value is not 0. Both compressions count alike: with `BI_RGB` the colours sit in their standard places
+//! and the alpha mask gives the alpha bits. Every other bitmap (a 40-byte header, a zero mask, any depth other
+//! than 32) has no alpha channel: the mask is ignored and the picture is fully opaque, its 32-bit padding byte
+//! included, read as 255.
 //!
 //! **Hostile sizes.** Every size is computed in 64 bits with overflow checks. The rows, the masks and the
 //! colour table must lie inside the bytes given before anything is allocated, and the only allocation, the
@@ -44,14 +48,9 @@ pub enum DibError {
     Malformed,
     /// A layout the pure reader does not decode (see the module).
     Layout,
-    /// A width or height of zero. The spec does not say whether such a bitmap is an image item; the reader
-    /// does not decide it.
+    /// A width or height of zero: not a valid picture, so not a bitmap the copy can be collected as (REQ-217,
+    /// REQ-240).
     Empty,
-    /// A V4 or V5 header that gives a non-zero alpha mask while its compression is not bit fields, at any bit
-    /// depth. REQ-221 says alpha exists when the header declares an alpha channel, for example by giving an
-    /// alpha mask; the spec leaves open whether a mask given with another compression declares one, so the
-    /// reader does not decide it.
-    AlphaUnsettled,
     /// The metered size is above the caller's limit.
     TooLarge,
 }
@@ -139,6 +138,9 @@ pub fn peek(dib: &[u8]) -> Result<DibInfo, DibError> {
     let bpp = u16_at(h, 14);
     let compression = u32_at(h, 16);
     let clr_used = u32_at(h, 32);
+    if width == 0 || height == 0 {
+        return Err(DibError::Empty);
+    }
     if planes != 1 || width < 0 {
         return Err(DibError::Malformed);
     }
@@ -149,12 +151,9 @@ pub fn peek(dib: &[u8]) -> Result<DibInfo, DibError> {
     if hsize == V5 && u32_at(h, 116) != 0 {
         return Err(DibError::Layout);
     }
-    if width == 0 || height == 0 {
-        return Err(DibError::Empty);
-    }
-    if hsize >= V4 && compression != BI_BITFIELDS && u32_at(h, 52) != 0 {
-        return Err(DibError::AlphaUnsettled);
-    }
+    // REQ-221: only a 32-bit bitmap with an alpha mask field that is not 0 declares alpha; the compression is
+    // BI_RGB or BI_BITFIELDS here.
+    let alpha_mask = if hsize >= V4 && bpp == 32 { u32_at(h, 52) } else { 0 };
 
     let mut after_header = hsize;
     let masks: [u32; 4] = match (compression, bpp) {
@@ -163,9 +162,9 @@ pub fn peek(dib: &[u8]) -> Result<DibInfo, DibError> {
             after_header += 12;
             [u32_at(m, 0), u32_at(m, 4), u32_at(m, 8), 0]
         }
-        (BI_BITFIELDS, _) => [u32_at(h, 40), u32_at(h, 44), u32_at(h, 48), u32_at(h, 52)],
+        (BI_BITFIELDS, _) => [u32_at(h, 40), u32_at(h, 44), u32_at(h, 48), alpha_mask],
         (_, 16) => [0x7C00, 0x03E0, 0x001F, 0],
-        (_, 24 | 32) => [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0],
+        (_, 24 | 32) => [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, alpha_mask],
         // A palette: the colours come from the table.
         _ => [0; 4],
     };
@@ -177,7 +176,7 @@ pub fn peek(dib: &[u8]) -> Result<DibInfo, DibError> {
     if overlap {
         return Err(DibError::Layout);
     }
-    let alpha = if compression == BI_BITFIELDS && hsize >= V4 && masks[3] != 0 { Alpha::Declared } else { Alpha::Padding };
+    let alpha = if alpha_mask != 0 { Alpha::Declared } else { Alpha::Padding };
 
     let entries: u64 = if bpp <= 8 && clr_used == 0 { 1 << bpp } else { u64::from(clr_used) };
     let table_at = after_header as u64;

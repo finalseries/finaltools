@@ -62,7 +62,8 @@ fn req_207_a_restart_keeps_every_kind_its_order_pin_and_source() {
         copy(&mut history, &mut store, &lone, T0.plus(4));
         history.pin(t, T0.plus(5), &mut store).unwrap();
         before = (zones(&mut history, &store), readouts(&mut history, &store));
-        assert_eq!(before.1.disk_bytes, bytes_on_disk(dir.path()), "disk_bytes is the folder's size");
+        assert_eq!(before.1.disk_bytes, history_bytes(dir.path(), &held_ids(&mut history)), "disk_bytes is the history's size");
+        assert!(before.1.disk_bytes < bytes_on_disk(dir.path()), "the log's head and bookkeeping do not count (REQ-298)");
     }
     let Opened { mut store, mut history, report } = open(dir.path());
     assert_eq!(report.damage, Default::default());
@@ -129,7 +130,7 @@ fn req_246_a_failed_append_is_cut_back_and_changes_nothing() {
         assert_eq!(copy(&mut history, &mut store, &text("lost-text"), T0.plus(1)), Decision::StoreFailed, "cut at {cut}");
         assert_eq!(snapshot(dir.path()), files_before, "files as before, cut at {cut}");
         assert_eq!(zones(&mut history, &store), zones_before);
-        assert_eq!(store.disk_bytes(), bytes_on_disk(dir.path()));
+        assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)));
     }
     watch.clear();
     assert!(matches!(copy(&mut history, &mut store, &text("after"), T0.plus(2)), Decision::Added(_)));
@@ -163,7 +164,7 @@ fn req_246_a_failure_at_any_step_of_an_image_capture_changes_nothing() {
         assert_eq!(d, Decision::StoreFailed, "{label} {nth} {fault:?}");
         assert_eq!(snapshot(dir.path()), files_before, "files as before after {label} {nth} {fault:?}");
         assert_eq!(zones(&mut history, &store).1, vec!["kept"]);
-        assert_eq!(store.disk_bytes(), bytes_on_disk(dir.path()));
+        assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)));
     }
 }
 
@@ -269,6 +270,8 @@ fn req_247_flipped_and_cut_bytes_cost_only_the_damaged_records() {
     assert_eq!(normal[..4], ["rec-D".to_string(), big.clone(), label(&Content::Image(pic.clone())), "rec-A".to_string()]);
     assert_eq!(normal.len(), 7);
     assert!(text_found(dir.path(), "rec-E").is_empty(), "the torn tail is cut away");
+    // The damaged records stay in the log, uncounted (REQ-247, REQ-298).
+    assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)));
     assert!(store.writable());
     assert!(matches!(copy(&mut history, &mut store, &text("rec-F"), T0.plus(7)), Decision::Added(_)));
     drop((store, history));
@@ -324,7 +327,7 @@ fn req_247_a_log_that_cannot_be_opened_is_set_aside_by_the_first_write() {
     drop((store, history));
     let Opened { store, mut history, .. } = open(dir.path());
     assert_eq!(zones(&mut history, &store).1, vec![label(&Content::Image(picture(4, 10, 10)))]);
-    assert_eq!(store.disk_bytes(), bytes_on_disk(dir.path()) - fs::metadata(aside[0].path()).unwrap().len());
+    assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)), "the set-aside log does not count");
 }
 
 // ---- REQ-243, REQ-230, thumbnails --------------------------------------------------------------------------------
@@ -359,6 +362,95 @@ fn req_243_damaged_pixels_are_unavailable_and_never_confirm_a_copy() {
     assert!(store.is_unavailable(id));
 }
 
+/// REQ-243: a large text whose blob is damaged after start reads as unavailable and never confirms a copy. Found so,
+/// the history removes it from either zone, which kills its records and its blob; the readout no longer counts it
+/// and a restart does not bring it back. The other items are untouched.
+#[test]
+fn req_243_a_damaged_large_text_is_unavailable_and_its_removal_deletes_it() {
+    for pinned in [false, true] {
+        let dir = TempDir::new("text-blob");
+        let big = large(if pinned { "damaged-pinned" } else { "damaged-normal" });
+        let Opened { mut store, mut history, .. } = open(dir.path());
+        let id = id_of(copy(&mut history, &mut store, &text(&big), T0));
+        copy(&mut history, &mut store, &text("c"), T0.plus(1));
+        if pinned {
+            history.pin(id, T0.plus(2), &mut store).unwrap();
+        }
+        let blob = dir.path().join("blobs").join(BlobName::new(id, BlobKind::Text).file_name());
+        let mut bytes = fs::read(&blob).unwrap();
+        let n = bytes.len();
+        bytes[n / 2] ^= 0x01;
+        fs::write(&blob, &bytes).unwrap();
+        // Not checked in advance: still held and listed; found when read.
+        assert_eq!(held_ids(&mut history).len(), 2);
+        assert!(store.text(id).is_err() && store.content(id).is_err());
+        let again = copy(&mut history, &mut store, &text(&big), T0.plus(3));
+        assert!(matches!(again, Decision::Added(new) if new != id), "a damaged body never confirms a copy");
+        let with_copy = held_ids(&mut history);
+        let readout = |h: &mut History, s: &FileStore| readouts(h, s);
+        let before = readout(&mut history, &store);
+        assert_eq!(history.text_damaged(id, T0.plus(4), &mut store), Ok(()));
+        let after = readout(&mut history, &store);
+        assert_eq!(after.total, before.total - 1);
+        assert_eq!(held_ids(&mut history).len(), with_copy.len() - 1);
+        assert_eq!(after.disk_bytes, history_bytes(dir.path(), &held_ids(&mut history)));
+        assert!(!blob.exists(), "its blob is deleted as for a delete");
+        drop((store, history));
+        let Opened { store, mut history, report } = open(dir.path());
+        assert_eq!(report.damage, Default::default());
+        assert_eq!(zones(&mut history, &store), (vec![], vec![big.clone(), "c".to_string()]), "pinned: {pinned}");
+    }
+}
+
+/// CR-08 on files (REQ-247, REQ-298): data that cannot be read at start and stays in the folder does not count,
+/// so the readout is the same once it is taken away. Two ways to make it unreadable: the log's head (the log is
+/// set aside) and the records themselves (the log stays in place).
+#[test]
+fn cr_08_unreadable_data_left_in_the_folder_does_not_count() {
+    for head in [true, false] {
+        let dir = TempDir::new("cr-08");
+        {
+            let Opened { mut store, mut history, .. } = open(dir.path());
+            store.put_source(SourceId(1), "app").unwrap();
+            for (i, k) in ["k1", "k2", "k3"].iter().enumerate() {
+                copy(&mut history, &mut store, &text(k), T0.plus(i as i64));
+            }
+        }
+        let path = dir.path().join("history.log");
+        let mut log = fs::read(&path).unwrap();
+        if head {
+            log[0] ^= 0xFF;
+            log[24] ^= 0xFF;
+        } else {
+            for k in ["k1", "k2", "k3"] {
+                let at = find(&log, &utf16(k));
+                log[at] ^= 0x20;
+            }
+        }
+        fs::write(&path, &log).unwrap();
+        let r1 = {
+            let Opened { store, mut history, report } = open(dir.path());
+            assert_eq!(report.set_aside.is_some(), head);
+            assert_eq!(report.compacted, !head, "damage inside the log: dropped by the start's compaction");
+            assert_eq!(held_ids(&mut history), vec![], "the history is empty");
+            readouts(&mut history, &store).disk_bytes
+        };
+        // Taken away where the start left it beside the log: the set-aside file. Damage inside the log is not
+        // separable from it; the start's compaction already dropped it there.
+        let aside: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("history.log.unreadable-")).collect();
+        assert_eq!(aside.len(), usize::from(head));
+        for a in &aside {
+            fs::remove_file(a.path()).unwrap();
+        }
+        let Opened { mut store, mut history, .. } = open(dir.path());
+        assert_eq!(held_ids(&mut history), vec![]);
+        let r2 = readouts(&mut history, &store).disk_bytes;
+        assert_eq!(r1, r2, "R1 = R2, head: {head}");
+        assert_eq!(r1, 0, "an empty history occupies nothing");
+        assert!(matches!(copy(&mut history, &mut store, &text("k4"), T0.plus(5)), Decision::Added(_)), "collecting goes on");
+    }
+}
+
 #[test]
 fn req_261_thumbnails_keep_the_aspect_and_are_rebuilt_when_missing() {
     let dir = TempDir::new("thumbs");
@@ -387,13 +479,13 @@ fn req_261_thumbnails_keep_the_aspect_and_are_rebuilt_when_missing() {
     let th = dir.path().join("blobs").join(BlobName::new(id, BlobKind::Thumb).file_name());
     let built = fs::read(&th).unwrap();
     fs::remove_file(&th).unwrap();
-    let Opened { mut store, report, .. } = open(dir.path());
+    let Opened { mut store, mut history, report } = open(dir.path());
     assert_eq!(report.thumbs_rebuilt, 1);
     assert_eq!(fs::read(&th).unwrap(), built);
     fs::write(&th, b"broken").unwrap();
     assert_eq!(store.thumbnail(id).ok().unwrap().pixels(), t.pixels(), "rebuilt on demand");
     assert_eq!(fs::read(&th).unwrap(), built);
-    assert_eq!(store.disk_bytes(), bytes_on_disk(dir.path()));
+    assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)));
 }
 
 // ---- compaction, cause ------------------------------------------------------------------------------------------
@@ -418,7 +510,7 @@ fn compaction_goes_through_a_temporary_file_and_keeps_the_history() {
     assert!(trace.windows(2).any(|w| w == [step::LOG_WRITE, step::LOG_RENAME]), "{trace:?}");
     assert!(store.log_len() < full / 2);
     assert!(!dir.path().join("history.log.tmp").exists());
-    assert_eq!(store.disk_bytes(), bytes_on_disk(dir.path()));
+    assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)));
     let before = zones(&mut history, &store);
     for i in 0..30 {
         assert!(text_found(dir.path(), &format!("compact-{i:02}")).is_empty());
