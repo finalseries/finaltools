@@ -157,6 +157,12 @@ impl History {
         h
     }
 
+    /// Ids below `next` are never assigned from now on: a store that has seen them, even only in removed
+    /// records, passes its lowest unused id here after a replay.
+    pub fn reserve_ids(&mut self, next: ItemId) {
+        self.next_id = self.next_id.max(next.0);
+    }
+
     pub fn settings(&self) -> &ClipSettings {
         &self.settings
     }
