@@ -17,9 +17,7 @@ mod kit;
 mod spec;
 
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -236,29 +234,14 @@ impl Steps {
     }
 }
 
-/// A process the test starts and ends, standing for another application in the foreground (CD-06): the
-/// system's command processor, waiting on its input, with no window.
-struct Other(Child);
+/// A process the test starts on the private desktop and ends, standing for another application in the
+/// foreground (CD-06): the system's command processor, waiting on its hidden console, with no window.
+struct Other(kit::station::Started);
 
 impl Other {
     fn start() -> Other {
         let exe = Path::new(&std::env::var("SystemRoot").expect("the system folder")).join("System32").join("cmd.exe");
-        let child = Command::new(exe)
-            .arg("/q")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .expect("start the other application");
-        Other(child)
-    }
-}
-
-impl Drop for Other {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        Other(kit::station::Started::new(&exe, "/q /k"))
     }
 }
 

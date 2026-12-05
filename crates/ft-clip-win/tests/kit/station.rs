@@ -9,16 +9,19 @@
 //! The parent never opens a clipboard. It reads the operator's clipboard sequence number before and after each
 //! child, and fails the test when the number changed.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::StationsAndDesktops::{
     CreateDesktopW, CreateWindowStationW, GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW,
     OpenWindowStationW, SetProcessWindowStation, SetThreadDesktop, DESKTOP_CONTROL_FLAGS, HDESK, UOI_NAME,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetCurrentThreadId, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+};
 
 /// `WINSTA_ALL_ACCESS`.
 const WINSTA_ALL_ACCESS: u32 = 0x37F;
@@ -108,4 +111,43 @@ pub fn join_named(winsta: &str, desk: &str) {
 
 pub fn station() -> &'static Station {
     STATION.get().expect("the private station")
+}
+
+/// A program the test starts on the private station and desktop and ends when dropped. It cannot join by
+/// itself, so the station and desktop are named in its start-up information (`lpDesktop`), the explicit way
+/// to place a process the test does not build.
+pub struct Started(PROCESS_INFORMATION);
+
+impl Started {
+    /// Starts `exe` with `args` and no window; fails when it is not running a moment later.
+    pub fn new(exe: &Path, args: &str) -> Started {
+        let st = station();
+        let mut desktop: Vec<u16> = format!("{}\\{}", st.winsta_name, st.desk_name).encode_utf16().chain([0]).collect();
+        let mut line: Vec<u16> = format!("\"{}\" {args}", exe.display()).encode_utf16().chain([0]).collect();
+        let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: every buffer outlives the call; the handles returned are closed by `Drop`.
+        unsafe {
+            CreateProcessW(&HSTRING::from(exe.as_os_str()), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_NO_WINDOW, None, PCWSTR::null(), &si, &mut pi)
+                .expect("start the program on the private desktop");
+            assert_eq!(WaitForSingleObject(pi.hProcess, 300), WAIT_TIMEOUT, "the program runs on the private desktop");
+        }
+        Started(pi)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.0.dwProcessId
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // SAFETY: the handles of the process this test started, ended and closed once.
+        unsafe {
+            let _ = TerminateProcess(self.0.hProcess, 0);
+            let _ = WaitForSingleObject(self.0.hProcess, 5_000);
+            let _ = CloseHandle(self.0.hThread);
+            let _ = CloseHandle(self.0.hProcess);
+        }
+    }
 }
