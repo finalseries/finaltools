@@ -7,4 +7,5 @@ pub mod pathkey;
 pub mod placement;
 pub mod reading;
 pub mod summon;
+pub mod surface;
 pub mod text;
