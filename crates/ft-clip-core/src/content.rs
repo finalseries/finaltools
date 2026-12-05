@@ -251,7 +251,7 @@ impl Hasher {
     fn units(&mut self, u: &[u16]) {
         let mut chunks = u.chunks_exact(4);
         for c in &mut chunks {
-            self.word(u64::from(c[0]) | u64::from(c[1]) << 16 | u64::from(c[2]) << 32 | u64::from(c[3]) << 48);
+            self.word(u64::from(c[0]) | (u64::from(c[1]) << 16) | (u64::from(c[2]) << 32) | (u64::from(c[3]) << 48));
         }
         let mut last = 0u64;
         for (i, &unit) in chunks.remainder().iter().enumerate() {

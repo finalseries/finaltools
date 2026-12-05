@@ -4,7 +4,7 @@
 //! [`Store`], and applies it only when the store kept it. Replaying the kept changes in order rebuilds the same
 //! history ([`History::replay`]), which is how a restart restores it (REQ-207).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map, BTreeMap, HashMap};
 
 use crate::capture::{screen, Clipboard, Decision};
 use crate::content::Content;
@@ -303,10 +303,12 @@ impl History {
     pub fn apply(&mut self, change: &Change) {
         match change.op {
             Op::Add { id, at, source, hash, measure } => {
-                if !self.entries.contains_key(&id) {
-                    let stamp = self.tick();
+                if let hash_map::Entry::Vacant(slot) = self.entries.entry(id) {
+                    // `self.tick()` inlined: it would borrow all of `self` while `slot` holds `self.entries`.
+                    let stamp = Order(self.next_order);
+                    self.next_order += 1;
                     self.normal.insert(stamp, id);
-                    self.entries.insert(id, Entry { id, zone: Zone::Normal, stamp, last_used: at, source, hash, measure });
+                    slot.insert(Entry { id, zone: Zone::Normal, stamp, last_used: at, source, hash, measure });
                     self.next_id = self.next_id.max(id.0 + 1);
                 }
             }

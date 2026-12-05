@@ -97,7 +97,7 @@ fn alone(t: Target) -> (SearchSet, String) {
         }
         Target::AliasedA03 => {
             let r = row("A03");
-            let catalog = snapshot(raw_items(&[r.clone()]));
+            let catalog = snapshot(raw_items(std::slice::from_ref(&r)));
             let key = catalog.entries[0].key.clone();
             user.set_aliases(&key, vec!["编辑器".into()]);
             (SearchSet::new(&catalog, &user, &HashSet::new()), r.name)

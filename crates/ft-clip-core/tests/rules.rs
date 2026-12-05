@@ -5,8 +5,8 @@ mod common;
 use common::*;
 use ft_clip_core::capture::{Decision, Skip, CAN_INCLUDE_IN_HISTORY};
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, PathIdentity, PathKind, TextBody, TextShape};
-use ft_clip_core::history::{file_take, Refusal, Written};
-use ft_clip_core::model::{ContentHash, Time};
+use ft_clip_core::history::{file_take, Change, History, Op, Refusal, Written};
+use ft_clip_core::model::{ContentHash, ItemId, Time};
 use ft_clip_core::settings::{ClipSettings, Setting, MB, PIN_LIMIT};
 
 fn text(s: &str) -> Content {
@@ -118,7 +118,7 @@ fn a_damaged_image_does_not_dedupe() {
 /// REQ-236.
 #[test]
 fn the_pinned_zone_has_a_limit_of_at_least_three() {
-    assert!(PIN_LIMIT >= 3);
+    const { assert!(PIN_LIMIT >= 3) };
     let mut h = H::set_up(|s| s.max_items = 10_000);
     for i in 0..=PIN_LIMIT {
         h.copy_text(&format!("p{i}"));
@@ -128,6 +128,32 @@ fn the_pinned_zone_has_a_limit_of_at_least_three() {
     }
     assert_eq!(h.pin(&format!("p{PIN_LIMIT}")), Err(Refusal::PinnedFull));
     assert_eq!(h.readouts().pinned as usize, PIN_LIMIT);
+}
+
+/// REQ-247: applying an add for an id the history already holds changes nothing, not even the order clock;
+/// an add for a new id still puts it at the front.
+#[test]
+fn an_add_of_a_held_id_changes_nothing() {
+    let mut h = H::new();
+    h.copy_text("a");
+    h.now = h.now.plus(1_000);
+    h.copy_text("b");
+    let Op::Add { source, hash, measure, .. } = h.store.log[0].op.clone() else { panic!("the first change adds") };
+    let b = h.id("b");
+    let c = ItemId(b.0 + 1);
+    let add_c = Change { op: Op::Add { id: c, at: h.now, source, hash, measure }, removed: vec![] };
+    let expected = History::replay(*h.h.settings(), h.store.log.iter().chain([&add_c]));
+    let before = (h.entry("a"), h.entry("b"));
+
+    h.h.apply(&Change { op: Op::Add { id: b, at: h.now.plus(5_000), source, hash, measure }, removed: vec![] });
+    assert_eq!((h.entry("a"), h.entry("b")), before);
+    assert_eq!(h.normal(), strings(&["b", "a"]));
+
+    h.h.apply(&add_c);
+    h.labels.insert(c, "c".to_string());
+    assert_eq!(h.normal(), strings(&["c", "b", "a"]));
+    let mut expected = H { h: expected, store: h.store.clone(), now: h.now, labels: h.labels.clone() };
+    assert_eq!(h.entry("c"), expected.entry("c"), "the held id did not tick the order clock");
 }
 
 /// REQ-243, REQ-245, REQ-286: a take that fails leaves the item where it was, with its time.
