@@ -5,9 +5,16 @@ mod common;
 
 use common::*;
 use ft_clip_core::capture::{Decision, Skip, CAN_INCLUDE_IN_HISTORY};
-use ft_clip_core::content::{Alpha, ImageBody, PathKind};
-use ft_clip_core::history::{Refusal, Written};
+use ft_clip_core::content::{Alpha, Content, ImageBody, PathKind};
+use ft_clip_core::dib::{self, DibError, Form, BI_RGB};
+use ft_clip_core::history::{Op, Refusal, Written};
+use ft_clip_core::settings::ClipSettings;
 use ft_clip_core::model::{Kind, Measure, SourceId, Time, Zone};
+use ft_clip_core::store::blob::Listed;
+use ft_clip_core::store::frame::{LogHead, Sync};
+use ft_clip_core::store::ledger::record_frame;
+use ft_clip_core::store::load::load;
+use ft_clip_core::store::record::{Cause, Record};
 
 use PathKind::{File, Folder, Unknown};
 
@@ -58,6 +65,45 @@ fn ck(id: &str, clip: FakeClip) -> H {
 }
 
 const REPORT: &str = r"D:\资料\报告 2026.txt";
+
+/// A standard bitmap of `w` × `h` pixels at 32 bits under a 124-byte header (`CF_DIBV5`) with `BI_RGB`, the
+/// standard colour masks and `alpha_mask`, rows bottom-up, each pixel's fourth byte `fourth`. `w` × `h` may be 0.
+fn dib_v5(w: i32, h: i32, alpha_mask: u32, fourth: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 124];
+    let put = |b: &mut Vec<u8>, at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+    put(&mut b, 0, &124u32.to_le_bytes());
+    put(&mut b, 4, &w.to_le_bytes());
+    put(&mut b, 8, &h.to_le_bytes());
+    put(&mut b, 12, &1u16.to_le_bytes());
+    put(&mut b, 14, &32u16.to_le_bytes());
+    put(&mut b, 16, &BI_RGB.to_le_bytes());
+    for (i, m) in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, alpha_mask].iter().enumerate() {
+        put(&mut b, 40 + 4 * i, &m.to_le_bytes());
+    }
+    for i in 0..(w.max(0) * h.unsigned_abs() as i32) as usize {
+        b.extend_from_slice(&[i as u8, (i * 3) as u8, (i * 7) as u8, fourth]);
+    }
+    b
+}
+
+/// CK-19, CK-20: a standard bitmap whose header gives a side of 0, and nothing else, is not collected; the
+/// reader gives no picture for it, and with text beside it the text decides (REQ-217).
+fn ck_zero_side(id: &str) {
+    let cell = row(id)[1];
+    let w = number_after(cell, "宽为") as u32;
+    let hh = number_after(cell, "高为") as u32;
+    assert!(w == 0 || hh == 0, "{id}: {cell}");
+    let clip = FakeClip::new().bitmap(w, hh);
+    let mut h = ck(id, clip.clone());
+    assert_eq!(h.copy("again", &clip), Decision::Skipped(Skip::Unsupported), "{id}");
+    assert_eq!(h.zones(), (vec![], vec![]), "{id}: no item, no placeholder");
+    assert_eq!(dib::peek(&dib_v5(w as i32, hh as i32, 0, 0)), Err(DibError::Empty), "{id}");
+    // The other content decides as if no bitmap were there.
+    assert!(added(h.copy("text", &clip.clone().text("x"))), "{id}");
+    assert_eq!(h.entry("text").unwrap().kind(), Kind::Text, "{id}");
+    assert_eq!(h.copy("blank", &clip.clone().text("  ")), Decision::Skipped(Skip::Blank), "{id}");
+    assert_eq!(h.readouts().image, 0, "{id}");
+}
 
 // ---- 4.2 ----------------------------------------------------------------------------------------------------
 
@@ -451,6 +497,11 @@ vectors! {
         let mut h = ck("CK-18", FakeClip::new().named("PNG"));
         assert_eq!(h.copy("x", &FakeClip::new().named("PNG")), Decision::Skipped(Skip::Unsupported));
     }
+    ck_19 { ck_zero_side("CK-19") }
+    ck_20 {
+        assert!(row("CK-20")[2].contains("同 CK-19"));
+        ck_zero_side("CK-20")
+    }
 
     cs_01 { cs("CS-01") }
     cs_02 { cs("CS-02") }
@@ -541,6 +592,27 @@ vectors! {
         assert_eq!(h.readouts().total, 1);
         // What a take writes back is fully opaque.
         assert!(h.store.pixels_of(h.id("G1")).chunks(4).all(|p| p[3] == 255));
+    }
+    cd_15 {
+        let c = row("CD-15");
+        assert!(c[1].contains("CF_DIBV5") && c[1].contains("BI_RGB") && c[1].contains("0xFF000000"), "{}", c[1]);
+        assert_eq!(first_number(&c[1][c[1].find("全为").unwrap()..]), 128);
+        assert!(c[2].starts_with("历史共 2 条图片项"), "{}", c[2]);
+        // Both bitmaps through the reader: BI_RGB with an alpha mask that is not 0 declares alpha (REQ-221).
+        let g3 = dib::read(&dib_v5(16, 16, 0xFF00_0000, 128), u64::MAX).unwrap();
+        let g4 = dib::read(&dib_v5(16, 16, 0xFF00_0000, 255), u64::MAX).unwrap();
+        let mut h = H::new();
+        assert!(added(h.copy_image("G3", g3)));
+        tick(&mut h);
+        assert!(added(h.copy_image("G4", g4)), "alpha differs, so the content differs");
+        assert_eq!(h.readouts().image, 2);
+        assert_eq!(h.normal(), strings(&["G4", "G3"]));
+        // Taking G3 writes its picture back with its alpha: half transparent, as copied.
+        h.take("G3").unwrap();
+        let Content::Image(kept) = &h.store.bodies[&h.id("G3")] else { panic!() };
+        assert!(kept.pixels().chunks(4).all(|p| p[3] == 128));
+        let written = dib::read(&dib::write(kept, Form::V5).unwrap(), u64::MAX).unwrap();
+        assert!(written.pixels() == kept.pixels());
     }
 
     cl_01 { cl_sequence("CL-01") }
@@ -783,6 +855,43 @@ vectors! {
         assert!(added(h.copy_text("after")));
         assert_eq!(h.normal(), strings(&["after"]));
     }
+    cr_08 {
+        let c = row("CR-08");
+        assert!(c[2].contains("R1 = R2"), "{}", c[2]);
+        // k1, k2, k3 as the store's log keeps them, beside a source name.
+        let mut h = H::new();
+        for k in ["k1", "k2", "k3"] {
+            assert!(added(h.copy_text(k)));
+            tick(&mut h);
+        }
+        let sync = Sync::new([0x5A, 0x17, 0xC3, 0x08, 0x91, 0x6E, 0x2D, 0xF4]).unwrap();
+        let mut log = LogHead { sync }.encode().to_vec();
+        log.extend(record_frame(sync, &Record::Source { id: SourceId(1), name: "app".into() }).unwrap());
+        for change in &h.store.log {
+            let Op::Add { id, .. } = change.op else { continue };
+            let r = Record::from_change(change, h.store.bodies.get(&id), Cause::Delete).unwrap();
+            log.extend(record_frame(sync, &r).unwrap());
+        }
+        let listing: Vec<Listed> = Vec::new();
+        assert_eq!(load(&log, &listing).ok().unwrap().ledger.len(), 3, "readable before the damage");
+        // The data made unreadable without removing it: one byte of each text flipped.
+        for k in ["k1", "k2", "k3"] {
+            let needle: Vec<u8> = k.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let at = log.windows(needle.len()).position(|w| w == needle).unwrap();
+            log[at] ^= 0x20;
+        }
+        let first = load(&log, &listing).ok().unwrap();
+        let mut started = first.history(ClipSettings::default());
+        assert_eq!(started.at(T0, &mut h.store).normal().count(), 0, "the history is empty");
+        let r1 = first.ledger.held_bytes(|_| 0);
+        // The data taken away: a store that starts from nothing.
+        let second = load(&LogHead { sync }.encode(), &listing).ok().unwrap();
+        let r2 = second.ledger.held_bytes(|_| 0);
+        assert_eq!(r1, r2, "R1 = R2");
+        // Collecting goes on.
+        let d = started.collect(&FakeClip::new().text("k4"), h.now, &mut h.store);
+        assert!(added(d));
+    }
 }
 
 /// Every id of the groups this crate decides has a test above, and no test names an id the spec lacks.
@@ -794,7 +903,7 @@ fn every_vector_of_the_core_groups_has_a_test() {
         let ours: Vec<String> = tested.iter().filter(|t| t.starts_with(&format!("{group}-"))).cloned().collect();
         assert_eq!(ours, spec, "{group}");
     }
-    assert_eq!(tested.len(), 89);
+    assert_eq!(tested.len(), 93);
 }
 
 /// The CS table holds the format data the tests above read from it.

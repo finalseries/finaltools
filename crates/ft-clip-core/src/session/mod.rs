@@ -214,7 +214,8 @@ pub enum Event {
     Found { generation: u64, hits: Vec<Hit> },
     /// The outcome of the take last requested.
     TakeDone(Result<Written, Refusal>),
-    /// A pin, unpin, delete or clear did not happen.
+    /// A pin, unpin, delete or clear did not happen, or the preview found a text damaged and the engine removed
+    /// it (REQ-243).
     Refused(Refusal),
 }
 

@@ -9,7 +9,8 @@ use ft_clip_core::content::{FilePath, PathKind};
 use ft_clip_core::search::names::{files_row, path_name, text_name, text_row, SUMMARY_UNITS};
 use ft_clip_core::search::Filter;
 use ft_clip_core::session::layout::{fit, kept_thumbnail, layout, place, SURFACE};
-use ft_clip_core::session::{Effect, Event, Key, MenuItem, Mods, Session};
+use ft_clip_core::history::Refusal;
+use ft_clip_core::session::{Effect, Event, Key, MenuItem, Mods, Notice, Session};
 use ft_common::placement::Dpi;
 use ft_common::summon::SummonPosition;
 use window::*;
@@ -233,4 +234,41 @@ fn a_menu_choice_for_a_gone_item_does_nothing() {
 /// Mark ranges as (start, end) pairs.
 fn spans(marks: &[std::ops::Range<u32>]) -> Vec<(u32, u32)> {
     marks.iter().map(|r| (r.start, r.end)).collect()
+}
+
+/// REQ-260, REQ-267: the summary shows all seven line breaks and the tab as spaces; the search name joins only
+/// runs of CR, LF and tab, so U+000B, U+000C, U+0085, U+2028 and U+2029 stay in it, and the marks still land
+/// on the characters shown.
+#[test]
+fn the_summary_shows_seven_line_breaks_as_spaces_and_the_name_keeps_five_of_them() {
+    let t = u("x\u{0B}\u{0C}y\u{85}\u{2028}\u{2029}z\r\n\tw");
+    assert_eq!(text_row(&t, &[]).text, "x  y   z  w");
+    assert_eq!(text_name(&t), "x\u{0B}\u{0C}y\u{85}\u{2028}\u{2029}z w");
+    // At either end they are white space, trimmed as REQ-267 trims, and the summary starts after them.
+    assert_eq!(text_name(&u("\u{2028}a\u{85}")), "a");
+    assert_eq!(text_row(&u("\u{2029}\u{0B}a"), &[]).text, "a");
+    // The name's `w` is index 9; on the row it is index 10 (the CR LF is one space, the tab another).
+    let r = text_row(&t, &[9]);
+    assert_eq!(spans(&r.marks), [(10, 11)]);
+    // The name's `z` is index 7, the same on the row.
+    assert_eq!(spans(&text_row(&t, &[7]).marks), [(7, 8)]);
+}
+
+/// REQ-243, CI-10: a take refused because the text is damaged keeps the window with a notice; the engine's next
+/// publication no longer has the item, and the highlight moves as after a delete.
+#[test]
+fn a_take_of_a_damaged_text_keeps_the_window_and_the_item_leaves_the_list() {
+    let mut w = five();
+    w.key(Key::Down);
+    assert_eq!(w.highlighted(), Some((2, "beta".to_string())));
+    w.write = Err(Refusal::TextDamaged);
+    let from = w.log.len();
+    w.key(Key::Enter);
+    let fx = w.log[from..].to_vec();
+    assert!(fx.contains(&Effect::Notify(Notice::Refused(Refusal::TextDamaged))), "{fx:?}");
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Hide { .. } | Effect::Paste)));
+    assert!(w.s.visible());
+    w.publish();
+    assert_eq!(w.rows(), vec!["alpha", "gamma", "delta", "epsilon"]);
+    assert_eq!(w.highlighted(), Some((2, "gamma".to_string())));
 }

@@ -262,3 +262,46 @@ impl ft_clip_win::store::Probe for Watch {
 
 /// The entry a [`Watch`] makes for an OS flush.
 pub const FLUSH: &str = "flush";
+
+/// The ids of every item of the history at [`T0`], pinned then normal.
+pub fn held_ids(h: &mut History) -> Vec<ItemId> {
+    let v = h.at(T0, &mut Untouched);
+    v.pinned().chain(v.normal()).map(|e| e.id()).collect()
+}
+
+/// REQ-298 read from the folder: for each of `ids`, the whole frames of its live addition and of its newest live
+/// refresh with paths in `history.log`, and every finished file of `blobs\` named for it. Nothing else in the
+/// folder counts.
+pub fn history_bytes(dir: &Path, ids: &[ItemId]) -> u64 {
+    use ft_clip_core::store::blob::BlobName;
+    use ft_clip_core::store::frame::{LogHead, Scanned, Scanner, HEADER_LEN, TRAILER_LEN};
+    use ft_clip_core::store::record::Record;
+    let log = fs::read(dir.join("history.log")).unwrap_or_default();
+    let mut add: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut paths: BTreeMap<u64, u64> = BTreeMap::new();
+    if let Ok(head) = LogHead::decode(&log) {
+        for s in Scanner::new(&log, head) {
+            let Scanned::Live { header, payload, .. } = s else { continue };
+            let frame = (HEADER_LEN + TRAILER_LEN) as u64 + u64::from(header.len);
+            match Record::decode(header.kind, header.id, payload) {
+                Ok(Record::Add { id, .. }) => {
+                    add.insert(id.0, frame);
+                }
+                Ok(Record::Refresh { id, paths: Some(_), .. }) => {
+                    paths.insert(id.0, frame);
+                }
+                _ => {}
+            }
+        }
+    }
+    let blobs: u64 = fs::read_dir(dir.join("blobs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = BlobName::parse(&e.file_name().to_string_lossy())?;
+            (!name.temp && ids.contains(&name.id)).then(|| e.metadata().map(|m| m.len()).unwrap_or(0))
+        })
+        .sum();
+    ids.iter().map(|id| add.get(&id.0).copied().unwrap_or(0) + paths.get(&id.0).copied().unwrap_or(0)).sum::<u64>() + blobs
+}

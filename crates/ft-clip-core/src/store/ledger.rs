@@ -204,6 +204,16 @@ impl Ledger {
         self.items.values().map(|l| l.add.frame_len() + l.paths.map_or(0, |p| p.frame_len())).sum()
     }
 
+    /// REQ-298: what the current history occupies on disk, each item's content-bearing records
+    /// ([`Ledger::live_bytes`]) and its blob files, whose lengths `blob_len` gives by file name (0 for a file
+    /// that is not there). Nothing else in the folder counts: not data that could not be read at start and
+    /// stays on disk (REQ-247), nor the records of removed items, nor the log's own head and bookkeeping, so
+    /// the readout depends on the history alone.
+    pub fn held_bytes(&self, blob_len: impl Fn(&str) -> u64) -> u64 {
+        let blobs: u64 = self.items.iter().flat_map(|(id, l)| l.body.blobs().iter().map(|k| blob_len(&BlobName::new(*id, *k).file_name()))).sum();
+        self.live_bytes() + blobs
+    }
+
     /// Notes a record appended whole at `at` and returns the kills it calls for, in the order to run them:
     /// one per id of its intent, then the refresh with paths it supersedes.
     /// `frame_len` is the length of the appended bytes.

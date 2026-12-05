@@ -119,9 +119,9 @@ impl Disk {
         self.lens.iter().map(|(name, len)| Listed { name: name.clone(), len: *len }).collect()
     }
 
-    /// The log and every file of `blobs\` the store knows of (REQ-298).
-    pub(crate) fn disk_bytes(&self) -> u64 {
-        self.log_len + self.lens.values().sum::<u64>()
+    /// The length of a file of `blobs\` as the store knows it; 0 when there is none.
+    pub(crate) fn blob_len(&self, name: &str) -> u64 {
+        self.lens.get(name).copied().unwrap_or(0)
     }
 
     pub(crate) fn blob_path(&self, name: &str) -> PathBuf {

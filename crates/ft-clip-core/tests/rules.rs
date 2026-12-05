@@ -247,3 +247,74 @@ fn order_ignores_the_clock() {
     h.copy_text("early");
     assert_eq!(h.normal(), strings(&["early", "late"]));
 }
+
+/// REQ-243 (CI-09, CI-10 as pure logic): a text whose kept content turns out damaged stays listed until the
+/// program finds it. Found by a take, the take is refused and the item removed as a delete removes it, from
+/// either zone (REQ-235); the readouts no longer count it; the other items are untouched; its content is gone.
+#[test]
+fn a_damaged_text_found_by_a_take_is_removed_from_either_zone() {
+    for pinned in [false, true] {
+        let mut h = H::new();
+        h.copy_text("L");
+        h.now = h.now.plus(1_000);
+        h.copy_text("c");
+        if pinned {
+            h.pin("L").unwrap();
+        }
+        let l = h.id("L");
+        let before = h.zones();
+        // Not looked at yet: still listed, as before.
+        h.store.damaged.insert(l);
+        assert_eq!(h.zones(), before);
+        assert_eq!(h.take_with("L", Err(Refusal::TextDamaged)), Err(Refusal::TextDamaged));
+        assert_eq!(h.zones(), (vec![], strings(&["c"])), "pinned: {pinned}");
+        assert_eq!(h.readouts().total, 1);
+        assert!(!h.store.bodies.contains_key(&l), "its content is deleted as for a delete (REQ-290)");
+        assert_eq!(h.take("c"), Ok(Written { skipped_paths: 0 }));
+        // A restart does not bring it back.
+        assert_eq!(h.restart().zones(), (vec![], strings(&["c"])));
+    }
+}
+
+/// REQ-243: found by the preview, the same removal; only a text item is removed this way. An image whose pixels
+/// are damaged stays and is refused, and a refusal of another kind removes nothing.
+#[test]
+fn a_damaged_text_found_by_the_preview_is_removed_and_nothing_else_is() {
+    let mut h = H::new();
+    h.copy_text("L");
+    h.copy_image("I", picture(1, 4, 4));
+    h.pin("I").unwrap();
+    let (l, i) = (h.id("L"), h.id("I"));
+    let now = h.now;
+    assert_eq!(h.h.text_damaged(l, now, &mut h.store), Ok(()));
+    assert_eq!(h.zones(), (strings(&["I"]), vec![]));
+    assert_eq!(h.h.text_damaged(l, now, &mut h.store), Err(Refusal::Gone));
+    assert_eq!(h.h.text_damaged(i, now, &mut h.store), Err(Refusal::Gone), "an image is not removed");
+    assert_eq!(h.take_with("I", Err(Refusal::TextDamaged)), Err(Refusal::TextDamaged));
+    assert_eq!(h.take_with("I", Err(Refusal::ImageUnavailable)), Err(Refusal::ImageUnavailable));
+    assert_eq!(h.zones(), (strings(&["I"]), vec![]));
+    // A store that cannot record the removal does not keep the damaged item listed.
+    h.copy_text("M");
+    h.store.fail = true;
+    let m = h.id("M");
+    assert_eq!(h.h.text_damaged(m, now, &mut h.store), Ok(()));
+    assert_eq!(h.zones(), (strings(&["I"]), vec![]));
+}
+
+/// REQ-217: a bitmap with a side of 0 is no bitmap, whatever else is on the clipboard; the size the shape gives
+/// is what decides, before anything is read.
+#[test]
+fn a_bitmap_with_a_side_of_zero_is_no_bitmap() {
+    for (w, hh) in [(0, 480), (640, 0), (0, 0)] {
+        let mut h = H::new();
+        let clip = FakeClip::new().bitmap(w, hh);
+        assert_eq!(h.copy("b", &clip), Decision::Skipped(Skip::Unsupported));
+        assert_eq!(clip.reads.get(), 1, "the shape only");
+        assert!(matches!(h.copy("t", &clip.clone().text("text")), Decision::Added(_)));
+        assert_eq!(h.readouts().text, 1);
+        let files = clip.clone().files(&[(r"D:\t\a.txt", PathKind::File)]);
+        assert!(matches!(h.copy("f", &files), Decision::Added(_)));
+    }
+    assert!(ImageBody::new(0, 4, Vec::new(), Alpha::Declared).is_none());
+    assert!(ImageBody::new(4, 0, Vec::new(), Alpha::Padding).is_none());
+}

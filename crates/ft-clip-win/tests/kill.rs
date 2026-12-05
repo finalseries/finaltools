@@ -18,8 +18,8 @@
 //!
 //! **After every restart:** the zones, read back item by item (text, paths with kinds, pixels), equal the
 //! expected ones: those before the operation while its deciding record is not yet appended, those after it
-//! once it is; the readouts equal those of the expected history and `disk_bytes` equals the size of the
-//! folder; no temporary file is left; and no text or 32-byte window of pixels of a removed item (or of a
+//! once it is; the readouts equal those of the expected history and `disk_bytes` equals what the history's
+//! items occupy in the folder (REQ-298); no temporary file is left; and no text or 32-byte window of pixels of a removed item (or of a
 //! capture that did not happen) is found in any file of the folder, as UTF-8 or as UTF-16.
 
 mod support;
@@ -436,7 +436,7 @@ fn restart(scenario: Scenario, dir: &Path) -> (Opened, (Vec<String>, Vec<String>
 
 /// Checks the folder after a restart against what the kill point should have left.
 fn check(scenario: Scenario, dir: &Path, n: usize, after: bool, expect: &Expect) -> Result<(), String> {
-    let (opened, z, r) = restart(scenario, dir);
+    let (mut opened, z, r) = restart(scenario, dir);
     let at = format!("{} killed after {n} steps", scenario.name());
     if opened.report.recovery_incomplete {
         return Err(format!("{at}: recovery incomplete"));
@@ -444,7 +444,7 @@ fn check(scenario: Scenario, dir: &Path, n: usize, after: bool, expect: &Expect)
     if z != expect.zones {
         return Err(format!("{at}: zones {:?}, expected {:?}", short(&z), short(&expect.zones)));
     }
-    let disk = bytes_on_disk(dir);
+    let disk = history_bytes(dir, &held_ids(&mut opened.history));
     if r != (Readouts { disk_bytes: disk, ..expect.readouts }) || r.disk_bytes != disk {
         return Err(format!("{at}: readouts {r:?}, expected {:?} with disk_bytes {disk}", expect.readouts));
     }
