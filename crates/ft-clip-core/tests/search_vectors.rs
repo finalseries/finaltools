@@ -384,6 +384,41 @@ vectors! {
         assert_eq!(t.units(), &units[..]);
         assert_eq!(h.entry("T").unwrap().kind(), Kind::Text);
     }
+    cq_34 {
+        let c = row("CQ-34");
+        // The content as the row lists it: code spans are letters, U+XXXX one character each.
+        let content: Vec<char> = c[1][..c[1].find('；').unwrap()]
+            .split('、')
+            .flat_map(|part| match code_spans(part).pop() {
+                Some(span) => span.chars().collect::<Vec<_>>(),
+                None => {
+                    let at = part.find("U+").unwrap_or_else(|| panic!("{part}"));
+                    vec![char::from_u32(u32::from_str_radix(&part[at + 2..at + 6], 16).unwrap()).unwrap()]
+                }
+            })
+            .collect();
+        let text: String = content.iter().collect();
+        assert_eq!(text, "a\u{0B}b\u{0C}c\u{85}d\u{2028}e\u{2029}f\ng");
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut h = H::new();
+        h.copy("T", &FakeClip::new().units(units.clone()));
+        // The row: all seven line breaks shown as spaces (REQ-260).
+        let summary = code_spans(c[2]).remove(0);
+        assert_eq!(summary, "a b c d e f g");
+        assert_eq!(text_row(&units, &[]).text, summary);
+        // The search name joins only the line feed; the other five stay as they are (REQ-267).
+        let body = h.store.bodies[&h.id("T")].clone();
+        assert_eq!(search_names(&body), vec!["a\u{0B}b\u{0C}c\u{85}d\u{2028}e\u{2029}f g".to_string()]);
+        let q = code_spans(c[1]).pop().unwrap();
+        assert_eq!(q, "g");
+        assert_eq!(found(&mut h, &q, Filter::All), vec!["T"]);
+        // The row marks the `g` it shows.
+        assert_eq!(marked(&row_of(&mut h, "T", &q)), vec!["g"]);
+        // What a copy-only take writes is the kept text, the six characters unchanged (REQ-220).
+        h.take("T").unwrap();
+        let Content::Text(t) = &h.store.bodies[&h.id("T")] else { panic!() };
+        assert_eq!(t.units(), &units[..]);
+    }
 }
 
 /// Every CQ id of the spec has a test above.
@@ -391,5 +426,5 @@ vectors! {
 fn every_cq_vector_has_a_test() {
     let tested: Vec<String> = TESTED.iter().map(|t| t.to_uppercase().replace('_', "-")).collect();
     assert_eq!(tested, spec_ids("CQ"));
-    assert_eq!(tested.len(), 33);
+    assert_eq!(tested.len(), 34);
 }

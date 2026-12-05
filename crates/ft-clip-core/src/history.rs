@@ -23,8 +23,8 @@ pub trait Store {
     /// the new file list for a copy that refreshes a file item (REQ-225); otherwise `None`. Content of every id
     /// in `change.removed` is to be deleted (REQ-234, REQ-290, REQ-294).
     ///
-    /// On an error the history stays as it was, except for an expiry and the refresh after a successful take:
-    /// those record what has already happened, and are applied either way.
+    /// On an error the history stays as it was, except for an expiry, the refresh after a successful take and
+    /// the removal of a text found damaged: those record what has already happened, and are applied either way.
     fn record(&mut self, change: &Change, content: Option<&Content>) -> Result<(), StoreFailed>;
 
     /// Why the next change whose op is [`Op::Remove`] removes; the history says so right before it records one.
@@ -67,6 +67,9 @@ pub enum Refusal {
     PinnedFull,
     /// The image's kept pixels are missing or damaged (REQ-243).
     ImageUnavailable,
+    /// The text's kept content is missing or damaged, found when it was to be shown or taken (REQ-243). Unlike
+    /// the other refusals this one removes the item, from either zone (REQ-235, REQ-286).
+    TextDamaged,
     /// Every path of the file item is gone (REQ-245).
     AllPathsGone,
     /// The clipboard stayed busy past the write deadline (REQ-286).
@@ -293,8 +296,27 @@ impl History {
         Ok(())
     }
 
+    /// REQ-243: a text item whose kept content the preview or a take found missing or damaged. It is removed
+    /// as a delete removes it (REQ-290), whichever zone it is in (REQ-235); the removal is applied even when
+    /// the store cannot record it, since the content is already lost. Any other kind is left as it is and
+    /// refused with [`Refusal::Gone`]: an image with damaged pixels stays ([`Refusal::ImageUnavailable`]).
+    pub fn text_damaged(&mut self, id: ItemId, now: Time, store: &mut impl Store) -> Result<(), Refusal> {
+        let e = self.live(id, now)?;
+        if e.measure.kind() != Kind::Text {
+            return Err(Refusal::Gone);
+        }
+        let mut removed = vec![id];
+        removed.extend(self.removals(now, &self.settings, None, &[id]));
+        let change = Change { op: Op::Remove, removed };
+        store.removal_cause(Cause::Delete);
+        let _ = store.record(&change, None);
+        self.apply(&change);
+        Ok(())
+    }
+
     /// REQ-229, REQ-279 to REQ-286. `write` puts the item back on the system clipboard and reports what
-    /// happened; only a successful write refreshes the item. A refusal leaves the item as it was.
+    /// happened; only a successful write refreshes the item. A refusal leaves the item as it was, except
+    /// [`Refusal::TextDamaged`] for a text item, which removes it ([`History::text_damaged`]).
     pub fn take(
         &mut self,
         id: ItemId,
@@ -303,7 +325,15 @@ impl History {
         write: impl FnOnce(&Entry) -> Result<Written, Refusal>,
     ) -> Result<Written, Refusal> {
         let e = self.live(id, now)?;
-        let written = write(e)?;
+        let written = match write(e) {
+            Ok(w) => w,
+            Err(Refusal::TextDamaged) => {
+                // Only a text item is removed; any other is left as it is.
+                let _ = self.text_damaged(id, now, store);
+                return Err(Refusal::TextDamaged);
+            }
+            Err(r) => return Err(r),
+        };
         let front = (e.zone == Zone::Normal).then_some(Front { id, image_bytes: 0, new: false });
         let removed = self.removals(now, &self.settings, front, &[]);
         let change = Change { op: Op::Refresh { id, at: now, source: None, measure: None }, removed };
@@ -413,7 +443,7 @@ impl History {
     /// The items a change removes under `s`, in REQ-232's order, once `front` (if any) is at the front of the
     /// normal zone and the items of `leaving` are gone: expired items, then normal-zone images from the back
     /// while the image total is over its limit, then normal-zone items from the back while there are more
-    /// than 最大条数. Pinned items never (REQ-235).
+    /// than 最大条数. Pinned items never (REQ-235); a damaged text leaves by [`History::text_damaged`].
     fn removals(&self, now: Time, s: &ClipSettings, front: Option<Front>, leaving: &[ItemId]) -> Vec<ItemId> {
         struct Slot {
             id: ItemId,

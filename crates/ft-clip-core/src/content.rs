@@ -69,9 +69,10 @@ pub struct ImageBody {
 }
 
 impl ImageBody {
-    /// `None` when `pixels` is not exactly width × height × 4 bytes.
+    /// `None` when a side is 0, which is no valid picture (REQ-217), or when `pixels` is not exactly width ×
+    /// height × 4 bytes.
     pub fn new(width: u32, height: u32, mut pixels: Vec<u8>, alpha: Alpha) -> Option<ImageBody> {
-        if pixels.len() as u64 != crate::model::metered(width, height) {
+        if width == 0 || height == 0 || pixels.len() as u64 != crate::model::metered(width, height) {
             return None;
         }
         if alpha == Alpha::Padding {
