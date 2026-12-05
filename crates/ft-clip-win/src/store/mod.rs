@@ -73,6 +73,8 @@ pub trait Probe: Send {
     }
     /// Told when a step of this [`label`] is durable, before the next one begins.
     fn durable(&mut self, _step: &'static str) {}
+    /// Told when the bytes a step wrote were flushed to the disk.
+    fn flushed(&mut self) {}
 }
 
 /// An injected failure, as a full disk gives one.

@@ -259,17 +259,25 @@ impl Disk {
         self.open_log().map(drop)
     }
 
-    fn sync(&self, f: &mut File) -> io::Result<()> {
+    fn sync(&mut self, f: &mut File) -> io::Result<()> {
         if self.flush {
             f.sync_all()?;
+            self.flushed();
         }
         Ok(())
     }
 
-    fn sync_log(&self) -> io::Result<()> {
-        match &self.log {
-            Some(f) if self.flush => f.sync_all(),
-            _ => Ok(()),
+    fn sync_log(&mut self) -> io::Result<()> {
+        if self.flush {
+            self.log.as_ref().ok_or_else(no_log)?.sync_all()?;
+            self.flushed();
+        }
+        Ok(())
+    }
+
+    fn flushed(&mut self) {
+        if let Some(p) = self.probe.as_mut() {
+            p.flushed();
         }
     }
 
