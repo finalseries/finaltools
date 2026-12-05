@@ -469,6 +469,13 @@ impl FileStore {
         Ok(thumb)
     }
 
+    /// Where an image item's pixel file is, with the picture's width and height: what the clipboard thread reads
+    /// when a program asks for a taken image (plan 1.4, render on request). The file is checked as it is read.
+    pub fn pixel_file(&self, id: ItemId) -> Result<(PathBuf, u32, u32), Unavailable> {
+        let (width, height) = self.image_size(id)?;
+        Ok((self.disk.blob_path(&BlobName::new(id, BlobKind::Pixels).file_name()), width, height))
+    }
+
     fn image_size(&self, id: ItemId) -> Result<(u32, u32), Unavailable> {
         match self.ledger.get(id).map(|l| l.body) {
             Some(Where::Image { width, height }) => Ok((width, height)),
