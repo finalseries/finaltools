@@ -100,6 +100,11 @@ fn doomed_files_add() -> Content {
 fn doomed_files_refresh() -> Content {
     files(&[("c:/FT-KILL-DEL/Y.TXT", PathKind::Unknown), (r"C:\ft-kill-del\x.txt", PathKind::Unknown)])
 }
+/// Inline texts that keep the log mostly live, so no compaction runs at the delete or at the restart: a
+/// compaction would remove a dead record's bytes whether or not the kill zeroed them first.
+fn ballast() -> Vec<String> {
+    (0..3).map(|i| format!("<ballast-{i}>").repeat(300)).collect()
+}
 /// The 1,000 texts a clear removes, all marked so one scan finds any of them.
 const CLEARED: &str = "☠clr-";
 
@@ -155,6 +160,9 @@ impl Scenario {
                 put(&mut history, &mut store, &text("keep-2"));
             }
             Scenario::DeleteFiles => {
+                for b in ballast() {
+                    put(&mut history, &mut store, &text(&b));
+                }
                 put(&mut history, &mut store, &doomed_files_add());
                 put(&mut history, &mut store, &text("keep-1"));
                 put(&mut history, &mut store, &doomed_files_refresh());
@@ -215,8 +223,10 @@ impl Scenario {
             (Scenario::FileRefresh, true) => vec![l(&file_second_refresh()), "keep-2".to_string(), "keep-1".to_string()],
             (Scenario::Delete, false) => vec!["keep-2".to_string(), image(doomed_image()), "keep-1".to_string()],
             (Scenario::Delete, true) => vec!["keep-2".to_string(), "keep-1".to_string()],
-            (Scenario::DeleteFiles, false) => vec!["keep-2".to_string(), l(&doomed_files_refresh()), "keep-1".to_string()],
-            (Scenario::DeleteFiles, true) => vec!["keep-2".to_string(), "keep-1".to_string()],
+            (Scenario::DeleteFiles, false) => {
+                [vec!["keep-2".to_string(), l(&doomed_files_refresh()), "keep-1".to_string()], ballast().into_iter().rev().collect()].concat()
+            }
+            (Scenario::DeleteFiles, true) => [vec!["keep-2".to_string(), "keep-1".to_string()], ballast().into_iter().rev().collect()].concat(),
             (Scenario::Clear1000, false) => clear_items().iter().rev().map(label).collect(),
             (Scenario::Clear1000, true) => vec![],
             // REQ-232 with 最大条数 3: the oldest leaves.
@@ -240,9 +250,8 @@ impl Scenario {
             // The refresh, then the kill of the refresh it supersedes.
             Scenario::FileRefresh => [&[APPEND][..], kill_inline].concat(),
             Scenario::Delete => [&[APPEND][..], kill_image].concat(),
-            // Both records zeroed, then both headers dead; the dead records then outweigh the live ones, so
-            // the log is compacted (plan 1.3: more than half).
-            Scenario::DeleteFiles => vec![APPEND, ZERO, ZERO, OVERWRITE, OVERWRITE, LOG_WRITE, LOG_RENAME],
+            // Both records zeroed, then both headers dead.
+            Scenario::DeleteFiles => vec![APPEND, ZERO, ZERO, OVERWRITE, OVERWRITE],
             Scenario::Clear1000 => {
                 // The intent, then one kill per item, most recent first (the removal list's order), then the
                 // compaction the dead records call for.
@@ -539,7 +548,7 @@ fn kill_between_every_two_steps_of_a_delete_of_an_image() {
 
 #[test]
 fn kill_between_every_two_steps_of_a_delete_of_a_refreshed_file_item() {
-    assert_eq!(kill_everywhere(Scenario::DeleteFiles), 8);
+    assert_eq!(kill_everywhere(Scenario::DeleteFiles), 6);
 }
 
 #[test]
