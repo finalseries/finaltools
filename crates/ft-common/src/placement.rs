@@ -69,6 +69,10 @@ pub struct SurfaceSpec {
     pub max_lines: u32,
 }
 
+/// The launcher window's size (01's input window): 640 logical units wide, an input row of 56 and up to 8
+/// result lines of 44.
+pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 56, line_height_dip: 44, max_lines: 8 };
+
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
