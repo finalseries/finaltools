@@ -53,7 +53,10 @@ fn with(mut head: Vec<u8>, tail: &[u8]) -> Vec<u8> {
 /// What a row of the table expects: the size and the alpha rule, or a refusal.
 type Want = Result<(u32, u32, Alpha), DibError>;
 
-// REQ-217, REQ-221, P5, P20, plan 1.4: each header variant is read or refused by a stated rule.
+// REQ-217, REQ-221, plan 1.4: each header variant is read or refused by a stated rule. A rule cites the spec's
+// text or the plan. Where a row also rests on a fact of the bitmap format that `specs/` does not state (P5 and P20
+// are named there only for what the spec's lines say of them), the rule says "format", and the outcome is the
+// reader's choice within plan 1.4: what it does not decode goes to the bitmap-handle fallback.
 #[test]
 fn req_217_header_variants_are_read_or_refused_by_rule() {
     let p = Alpha::Padding;
@@ -63,46 +66,59 @@ fn req_217_header_variants_are_read_or_refused_by_rule() {
         v[116..120].copy_from_slice(&100u32.to_le_bytes());
         with(v, &rows(8, 2))
     };
-    let mut planes = with(header(40, 2, 2, 32, BI_RGB, 0), &rows(8, 2));
+    let mut planes = with(header(40, 2, 2, 32, BI_RGB, 0), &rows(12, 2));
     planes[12] = 2;
+    const UNSETTLED: &str = "not settled by the spec: REQ-221 counts an alpha mask, P20 names bV5AlphaMask, neither says whether a mask counts without bit fields; the reader does not decide";
     let cases: Vec<(&str, &str, Vec<u8>, Want)> = vec![
-        // Read: the headers of CF_DIB and CF_DIBV5 (P5, P20), uncompressed or bit fields (plan 1.4).
-        ("INFO RGB 32", "P5; REQ-221: no alpha declared", with(header(40, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
-        ("INFO RGB 24", "P5", with(header(40, 3, 2, 24, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
-        ("INFO RGB 16", "P5", with(header(40, 3, 2, 16, BI_RGB, 0), &rows(8, 2)), Ok((3, 2, p))),
-        ("INFO RGB 8", "P5; plan 1.4 uncompressed", with(header(40, 3, 2, 8, BI_RGB, 0), &with(vec![9; 1024], &rows(4, 2))), Ok((3, 2, p))),
-        ("INFO RGB 4", "P5", with(header(40, 3, 2, 4, BI_RGB, 0), &with(vec![9; 64], &[0; 8])), Ok((3, 2, p))),
-        ("INFO RGB 1", "P5", with(header(40, 3, 2, 1, BI_RGB, 0), &with(vec![9; 8], &[0; 8])), Ok((3, 2, p))),
-        ("INFO BITFIELDS 32", "P5; masks follow the header; REQ-221: no alpha mask", with(header(40, 3, 2, 32, BI_BITFIELDS, 0), &with(u32s(&RGB[..3]), &rows(12, 2))), Ok((3, 2, p))),
-        ("INFO BITFIELDS 16", "P5", with(header(40, 3, 2, 16, BI_BITFIELDS, 0), &with(u32s(&[0xF800, 0x07E0, 0x001F]), &rows(8, 2))), Ok((3, 2, p))),
-        ("V4 BITFIELDS 32 + alpha mask", "P20 (V4 is its first 108 bytes); REQ-221", with(vheader(108, 3, 2, 32, BI_BITFIELDS, ARGB), &rows(12, 2)), Ok((3, 2, d))),
-        ("V5 BITFIELDS 32 + alpha mask", "P20; REQ-221: alpha declared", with(vheader(124, 3, 2, 32, BI_BITFIELDS, ARGB), &rows(12, 2)), Ok((3, 2, d))),
-        ("V5 BITFIELDS 32, alpha mask 0", "REQ-221: no alpha declared", with(vheader(124, 3, 2, 32, BI_BITFIELDS, RGB), &rows(12, 2)), Ok((3, 2, p))),
-        ("V5 RGB 32, alpha mask set", "P20: masks count with bit fields only", with(vheader(124, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Ok((3, 2, p))),
-        ("V5 BITFIELDS 16 + alpha mask", "P20; REQ-221", with(vheader(124, 3, 2, 16, BI_BITFIELDS, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Ok((3, 2, d))),
-        ("INFO RGB 32 top-down", "P5: negative height is top-down", with(header(40, 3, -2, 32, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
-        ("INFO RGB 32, colour table", "P5: a table of biClrUsed entries precedes the rows", with(header(40, 3, 2, 32, BI_RGB, 2), &with(vec![0; 8], &rows(12, 2))), Ok((3, 2, p))),
-        // Refused: not a header CF_DIB or CF_DIBV5 holds (P5), so the adapter goes through the bitmap handle.
-        ("CORE (12)", "P5: CF_DIB holds BITMAPINFO", with(header(12, 0, 0, 0, 0, 0), &rows(64, 1)), Err(DibError::Header(12))),
-        ("V2 (52)", "P5", with(header(52, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Header(52))),
-        ("V3 (56)", "P5", with(header(56, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Header(56))),
-        ("size 64", "P5", with(header(64, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Header(64))),
-        // Refused: a layout the plan does not give the pure reader (plan 1.4).
-        ("RLE8", "plan 1.4: compressed", with(header(40, 3, 2, 8, 1, 0), &rows(1100, 1)), Err(DibError::Layout)),
-        ("RLE4", "plan 1.4", with(header(40, 3, 2, 4, 2, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("JPEG", "plan 1.4", with(header(40, 3, 2, 0, 4, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("PNG", "plan 1.4", with(header(40, 3, 2, 0, 5, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("compression 6", "plan 1.4", with(header(40, 3, 2, 32, 6, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("BITFIELDS 24", "plan 1.4: bit fields are 16 or 32 bits", with(header(40, 3, 2, 24, BI_BITFIELDS, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("RGB 2 bits", "plan 1.4: not an uncompressed depth", with(header(40, 3, 2, 2, BI_RGB, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("RGB 0 bits", "plan 1.4", with(header(40, 3, 2, 0, BI_RGB, 0), &rows(100, 1)), Err(DibError::Layout)),
-        ("V5 with profile data", "plan 1.4: the rows' place is not settled by the bytes", profile, Err(DibError::Layout)),
-        ("overlapping masks", "plan 1.4: bit fields must be separate", with(vheader(124, 3, 2, 32, BI_BITFIELDS, [0x00FF_0000, 0x0001_FF00, 0xFF, 0]), &rows(12, 2)), Err(DibError::Layout)),
-        ("mask with a gap", "plan 1.4: bit fields are runs", with(vheader(124, 3, 2, 32, BI_BITFIELDS, [0x00F0_F000, 0xFF, 0x0F00_0000, 0]), &rows(12, 2)), Err(DibError::Layout)),
-        ("mask past 16 bits", "plan 1.4", with(vheader(124, 3, 2, 16, BI_BITFIELDS, [0x1_0000, 0xFF, 0xFF00, 0]), &rows(8, 2)), Err(DibError::Layout)),
+        // Read: plan 1.4 gives the pure reader the uncompressed and bit-field layouts. Alpha by REQ-221.
+        ("INFO RGB 32", "plan 1.4 uncompressed; REQ-221: no alpha mask, so padding", with(header(40, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
+        ("INFO RGB 24", "plan 1.4 uncompressed", with(header(40, 3, 2, 24, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
+        ("INFO RGB 16", "plan 1.4 uncompressed", with(header(40, 3, 2, 16, BI_RGB, 0), &rows(8, 2)), Ok((3, 2, p))),
+        ("INFO RGB 8", "plan 1.4 uncompressed; format: colour table before the rows", with(header(40, 3, 2, 8, BI_RGB, 0), &with(vec![9; 1024], &rows(4, 2))), Ok((3, 2, p))),
+        ("INFO RGB 4", "plan 1.4 uncompressed; format: colour table", with(header(40, 3, 2, 4, BI_RGB, 0), &with(vec![9; 64], &[0; 8])), Ok((3, 2, p))),
+        ("INFO RGB 1", "plan 1.4 uncompressed; format: colour table", with(header(40, 3, 2, 1, BI_RGB, 0), &with(vec![9; 8], &[0; 8])), Ok((3, 2, p))),
+        ("INFO BITFIELDS 32", "plan 1.4 bit fields; format: three masks follow a 40-byte header; REQ-221: no alpha mask", with(header(40, 3, 2, 32, BI_BITFIELDS, 0), &with(u32s(&RGB[..3]), &rows(12, 2))), Ok((3, 2, p))),
+        ("INFO BITFIELDS 16", "plan 1.4 bit fields; format: masks follow the header", with(header(40, 3, 2, 16, BI_BITFIELDS, 0), &with(u32s(&[0xF800, 0x07E0, 0x001F]), &rows(8, 2))), Ok((3, 2, p))),
+        ("V4 BITFIELDS 32 + alpha mask", "REQ-221: the header gives an alpha mask; format: the 108-byte V4 header holds the masks", with(vheader(108, 3, 2, 32, BI_BITFIELDS, ARGB), &rows(12, 2)), Ok((3, 2, d))),
+        ("V5 BITFIELDS 32 + alpha mask", "REQ-221: the header gives an alpha mask (bV5AlphaMask, P20 as the spec names it)", with(vheader(124, 3, 2, 32, BI_BITFIELDS, ARGB), &rows(12, 2)), Ok((3, 2, d))),
+        ("V5 BITFIELDS 32, alpha mask 0", "REQ-221: no alpha mask, so padding", with(vheader(124, 3, 2, 32, BI_BITFIELDS, RGB), &rows(12, 2)), Ok((3, 2, p))),
+        ("V5 BITFIELDS 16 + alpha mask", "REQ-221: the header gives an alpha mask, at any depth", with(vheader(124, 3, 2, 16, BI_BITFIELDS, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Ok((3, 2, d))),
+        ("V5 RGB 32, alpha mask 0", "REQ-221: no alpha mask, so padding", with(vheader(124, 3, 2, 32, BI_RGB, [0; 4]), &rows(12, 2)), Ok((3, 2, p))),
+        ("INFO RGB 32 top-down", "plan 1.4 uncompressed; format: a negative height is top-down", with(header(40, 3, -2, 32, BI_RGB, 0), &rows(12, 2)), Ok((3, 2, p))),
+        ("INFO RGB 32, colour table", "plan 1.4 uncompressed; format: biClrUsed table entries precede the rows", with(header(40, 3, 2, 32, BI_RGB, 2), &with(vec![0; 8], &rows(12, 2))), Ok((3, 2, p))),
+        // Not decided: an alpha mask without bit fields, at every depth, V4 and V5.
+        ("V5 RGB 32, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
+        ("V4 RGB 32, alpha mask set", UNSETTLED, with(vheader(108, 3, 2, 32, BI_RGB, ARGB), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
+        ("V5 RGB 32, only an alpha mask", UNSETTLED, with(vheader(124, 3, 2, 32, BI_RGB, [0, 0, 0, 0xFF00_0000]), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
+        ("V5 RGB 24, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 24, BI_RGB, ARGB), &rows(12, 2)), Err(DibError::AlphaUnsettled)),
+        ("V5 RGB 16, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 16, BI_RGB, [0x7C00, 0x03E0, 0x001F, 0x8000]), &rows(8, 2)), Err(DibError::AlphaUnsettled)),
+        ("V4 RGB 8, alpha mask set", UNSETTLED, with(vheader(108, 3, 2, 8, BI_RGB, ARGB), &with(vec![9; 1024], &rows(4, 2))), Err(DibError::AlphaUnsettled)),
+        ("V5 RGB 1, alpha mask set", UNSETTLED, with(vheader(124, 3, 2, 1, BI_RGB, ARGB), &with(vec![9; 8], &[0; 8])), Err(DibError::AlphaUnsettled)),
+        // Refused: a header size the reader does not take, so the adapter goes through the bitmap handle
+        // (plan 1.4). Format: CF_DIB holds a 40-byte header, CF_DIBV5 a 124-byte one; the 12, 52, 56 and other
+        // sizes are the reader's choice to refuse, reported as a departure.
+        ("CORE (12)", "reader's choice; plan 1.4 fallback", with(header(12, 0, 0, 0, 0, 0), &rows(64, 1)), Err(DibError::Header(12))),
+        ("V2 (52)", "reader's choice; plan 1.4 fallback", with(header(52, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Header(52))),
+        ("V3 (56)", "reader's choice; plan 1.4 fallback", with(header(56, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Header(56))),
+        ("size 64", "reader's choice; plan 1.4 fallback", with(header(64, 3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Header(64))),
+        // Refused: not an uncompressed or bit-field layout (plan 1.4: any other layout through the bitmap handle).
+        ("RLE8", "plan 1.4: compressed; format: compression 1", with(header(40, 3, 2, 8, 1, 0), &rows(1100, 1)), Err(DibError::Layout)),
+        ("RLE4", "plan 1.4: compressed; format: compression 2", with(header(40, 3, 2, 4, 2, 0), &rows(100, 1)), Err(DibError::Layout)),
+        ("JPEG", "plan 1.4: compressed; format: compression 4", with(header(40, 3, 2, 0, 4, 0), &rows(100, 1)), Err(DibError::Layout)),
+        ("PNG", "plan 1.4: compressed; format: compression 5", with(header(40, 3, 2, 0, 5, 0), &rows(100, 1)), Err(DibError::Layout)),
+        ("compression 6", "plan 1.4: not BI_RGB or BI_BITFIELDS; the fallback reads it", with(header(40, 3, 2, 32, 6, 0), &rows(100, 1)), Err(DibError::Layout)),
+        // Refused: within those layouts, what the reader does not map to channels (reader's choice; format
+        // facts; plan 1.4 fallback).
+        ("BITFIELDS 24", "format: bit fields are 16 or 32 bits", with(header(40, 3, 2, 24, BI_BITFIELDS, 0), &rows(100, 1)), Err(DibError::Layout)),
+        ("RGB 2 bits", "format: not an uncompressed depth", with(header(40, 3, 2, 2, BI_RGB, 0), &rows(100, 1)), Err(DibError::Layout)),
+        ("RGB 0 bits", "format: depth given by a compressed layout only", with(header(40, 3, 2, 0, BI_RGB, 0), &rows(100, 1)), Err(DibError::Layout)),
+        ("V5 with profile data", "reader's choice: the rows' place is not settled by the bytes", profile, Err(DibError::Layout)),
+        ("overlapping masks", "reader's choice: channels must not share bits", with(vheader(124, 3, 2, 32, BI_BITFIELDS, [0x00FF_0000, 0x0001_FF00, 0xFF, 0]), &rows(12, 2)), Err(DibError::Layout)),
+        ("mask with a gap", "reader's choice: a channel is one run of bits", with(vheader(124, 3, 2, 32, BI_BITFIELDS, [0x00F0_F000, 0xFF, 0x0F00_0000, 0]), &rows(12, 2)), Err(DibError::Layout)),
+        ("mask past 16 bits", "reader's choice: a mask inside the pixel", with(vheader(124, 3, 2, 16, BI_BITFIELDS, [0x1_0000, 0xFF, 0xFF00, 0]), &rows(8, 2)), Err(DibError::Layout)),
         // Refused: not a picture the header describes.
-        ("planes 2", "P5: one plane", planes, Err(DibError::Malformed)),
-        ("negative width", "P5", with(header(40, -3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Malformed)),
+        ("planes 2", "format: one plane", planes, Err(DibError::Malformed)),
+        ("negative width", "format: the width is positive", with(header(40, -3, 2, 32, BI_RGB, 0), &rows(12, 2)), Err(DibError::Malformed)),
         ("width 0", "not settled by the spec; the reader does not decide", with(header(40, 0, 2, 32, BI_RGB, 0), &[]), Err(DibError::Empty)),
         ("height 0", "not settled by the spec", header(40, 3, 0, 32, BI_RGB, 0), Err(DibError::Empty)),
         // Refused: shorter than it says.

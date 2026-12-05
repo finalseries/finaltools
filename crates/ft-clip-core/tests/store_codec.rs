@@ -657,3 +657,68 @@ fn req_247_a_torn_record_does_not_hide_later_ones() {
     assert_eq!(dead(&log), [torn_at as u64]);
     assert!(load(&log, &[]).unwrap().kills.is_empty());
 }
+
+// REQ-247, plan 1.3 (recovery of an interrupted removal): the store never appends a record of an item after an
+// intent that names it, but a damaged log can hold one: a content-bearing record of a named id, torn, after the
+// last intact record. The cut takes it, so its kill must not reach it, and no step of recovery may write at or
+// past the cut.
+#[test]
+fn req_247_recovery_writes_nothing_past_the_cut() {
+    let s = sync();
+    let units: Vec<u16> = vec![0x41; 40];
+    let text = Record::Add { id: ItemId(1), at: Time(1), source: SourceId(1), hash: ContentHash(1), measure: text_measure(&units), body: Body::Text(TextBody::new(units.clone())), removed: vec![] };
+    let paths = FilesBody::new(vec![FilePath { path: r"D:\a".into(), kind: PathKind::File }]);
+    let files = Record::Add { id: ItemId(1), at: Time(1), source: SourceId(1), hash: ContentHash(1), measure: files_measure(&paths), body: Body::Paths(paths.clone()), removed: vec![] };
+    let refresh = Record::Refresh { id: ItemId(1), at: Time(3), source: None, paths: Some(paths), removed: vec![] };
+    let evict = Record::Add { id: ItemId(2), at: Time(2), source: SourceId(1), hash: ContentHash(2), measure: text_measure(&units), body: Body::Text(TextBody::new(units)), removed: vec![ItemId(1)] };
+    let flipped = |f: Vec<u8>| -> Vec<u8> {
+        let mut f = f;
+        f[HEADER_LEN] ^= 1;
+        f
+    };
+    let half = |f: Vec<u8>| -> Vec<u8> { f[..HEADER_LEN + (f.len() - HEADER_LEN) / 2].to_vec() };
+    let cases: Vec<(&str, &Record, Vec<u8>)> = vec![
+        ("an addition with a damaged payload", &text, flipped(record_frame(s, &text).unwrap())),
+        ("an addition cut short", &text, half(record_frame(s, &text).unwrap())),
+        ("a file refresh with a damaged payload", &files, flipped(record_frame(s, &refresh).unwrap())),
+        ("a file refresh cut short", &files, half(record_frame(s, &refresh).unwrap())),
+    ];
+    for (name, first, tail) in cases {
+        let mut log = LogHead { sync: s }.encode().to_vec();
+        let first_at = log.len() as u64;
+        log.extend(record_frame(s, first).unwrap());
+        log.extend(record_frame(s, &evict).unwrap());
+        let cut = log.len() as u64;
+        log.extend_from_slice(&tail);
+
+        let loaded = load(&log, &[]).unwrap();
+        assert_eq!(loaded.clean_end, cut, "{name}");
+        assert_eq!(loaded.damage.torn, 1, "{name}");
+        assert_eq!(loaded.kills.len(), 1, "{name}");
+        let spans: Vec<u64> = loaded.kills[0].records.iter().map(|r| r.at).collect();
+        assert_eq!(spans, [first_at], "{name}: only the intact record is killed");
+
+        let steps = loaded.recovery_steps(log.len() as u64);
+        assert!(matches!(steps.first(), Some(Step::Cut { len }) if *len == cut), "{name}: the cut comes first");
+        for step in &steps[1..] {
+            match step {
+                Step::Zero { from, to } => assert!(from <= to && *to <= cut, "{name}: zero {from}..{to} past {cut}"),
+                Step::Overwrite { at, bytes } => assert!(at + bytes.len() as u64 <= cut, "{name}: overwrite at {at} past {cut}"),
+                Step::Delete { .. } => {}
+                other => panic!("{name}: unexpected {other:?}"),
+            }
+        }
+        for step in steps {
+            match step {
+                Step::Cut { len } => log.truncate(len as usize),
+                Step::Zero { from, to } => log[from as usize..to as usize].fill(0),
+                Step::Overwrite { at, bytes } => log[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes),
+                _ => {}
+            }
+        }
+        let after = load(&log, &[]).unwrap();
+        assert_eq!(log.len() as u64, cut, "{name}");
+        assert!(after.kills.is_empty() && after.recovery_steps(cut).is_empty(), "{name}: recovery is finished");
+        assert_eq!(after.ledger.ids().collect::<Vec<_>>(), [ItemId(2)], "{name}");
+    }
+}

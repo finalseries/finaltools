@@ -1,17 +1,21 @@
-//! Device-independent bitmaps as bytes: the reader for `CF_DIB` and `CF_DIBV5` (REQ-217, P5, P21) and a writer.
+//! Device-independent bitmaps as bytes: the reader for `CF_DIB` and `CF_DIBV5` (REQ-217) and a writer.
 //!
-//! **What the reader accepts.** The header whose size field reads 40 (`BITMAPINFOHEADER`, which `CF_DIB` holds,
-//! P5), 124 (`BITMAPV5HEADER`, which `CF_DIBV5` holds, P5, P20) or 108 (`BITMAPV4HEADER`, the part of the V5
-//! header that holds the same masks). Of those, the layouts the plan gives the pure reader (plan 1.4,
-//! "uncompressed and bit-field layouts"): uncompressed (`BI_RGB`) at 1, 4, 8, 16, 24 or 32 bits per pixel, and
-//! bit fields (`BI_BITFIELDS`) at 16 or 32. Everything else is [`DibError::Header`] or [`DibError::Layout`], and
-//! the adapter reads the picture through the bitmap handle instead (plan 1.4): other header sizes, compressed
-//! layouts, masks that overlap or have gaps, and a V5 header that declares profile data, whose place relative
-//! to the rows the bytes alone do not settle.
+//! **What the reader accepts.** The layouts plan 1.4 gives the pure reader, "uncompressed and bit-field layouts":
+//! uncompressed (`BI_RGB`) at 1, 4, 8, 16, 24 or 32 bits per pixel, and bit fields (`BI_BITFIELDS`) at 16 or 32,
+//! under a header whose size field reads 40 (`BITMAPINFOHEADER`), 108 (`BITMAPV4HEADER`) or 124
+//! (`BITMAPV5HEADER`). Header sizes, field places and depths are facts of the bitmap format that `specs/` does
+//! not state; the layouts of the locked `windows` crate were checked. Everything else is [`DibError::Header`]
+//! or [`DibError::Layout`], and the adapter reads the picture through the bitmap handle instead (plan 1.4):
+//! other header sizes, compressed layouts, masks that overlap or have gaps, and a V5 header that declares
+//! profile data, whose place relative to the rows the bytes alone do not settle. Refusing those is this
+//! reader's choice, not the spec's.
 //!
-//! **Alpha (REQ-221).** The fourth byte is alpha only when the header declares an alpha channel: a V4 or V5
-//! header with bit fields and a non-zero alpha mask (P20). Every other picture is fully opaque, its 32-bit
-//! padding byte included, and is read with alpha 255.
+//! **Alpha (REQ-221).** REQ-221: alpha exists only when the header declares an alpha channel, "for example the
+//! header gives an alpha mask". So a V4 or V5 header with bit fields and a non-zero alpha mask is read with its
+//! alpha, and a header that gives no alpha mask (every 40-byte header, and a zero mask) is fully opaque, its
+//! 32-bit padding byte included, read as 255. A V4 or V5 header that gives a non-zero alpha mask while its
+//! compression is not bit fields is [`DibError::AlphaUnsettled`]: the spec does not say whether that mask
+//! declares an alpha channel, and the reader does not decide it.
 //!
 //! **Hostile sizes.** Every size is computed in 64 bits with overflow checks. The rows, the masks and the
 //! colour table must lie inside the bytes given before anything is allocated, and the only allocation, the
@@ -43,6 +47,11 @@ pub enum DibError {
     /// A width or height of zero. The spec does not say whether such a bitmap is an image item; the reader
     /// does not decide it.
     Empty,
+    /// A V4 or V5 header that gives a non-zero alpha mask while its compression is not bit fields, at any bit
+    /// depth. REQ-221 says alpha exists when the header declares an alpha channel, for example by giving an
+    /// alpha mask; the spec leaves open whether a mask given with another compression declares one, so the
+    /// reader does not decide it.
+    AlphaUnsettled,
     /// The metered size is above the caller's limit.
     TooLarge,
 }
@@ -142,6 +151,9 @@ pub fn peek(dib: &[u8]) -> Result<DibInfo, DibError> {
     }
     if width == 0 || height == 0 {
         return Err(DibError::Empty);
+    }
+    if hsize >= V4 && compression != BI_BITFIELDS && u32_at(h, 52) != 0 {
+        return Err(DibError::AlphaUnsettled);
     }
 
     let mut after_header = hsize;
