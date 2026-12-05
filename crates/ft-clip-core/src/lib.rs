@@ -10,6 +10,8 @@
 
 pub mod capture;
 pub mod content;
+pub mod dib;
 pub mod history;
 pub mod model;
 pub mod settings;
+pub mod store;
