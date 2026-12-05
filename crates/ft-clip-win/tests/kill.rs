@@ -50,16 +50,18 @@ enum Scenario {
     ImageCapture,
     FileRefresh,
     Delete,
+    DeleteFiles,
     Clear1000,
     EvictingAdd,
 }
 
-const ALL: [Scenario; 7] = [
+const ALL: [Scenario; 8] = [
     Scenario::InlineCapture,
     Scenario::LargeCapture,
     Scenario::ImageCapture,
     Scenario::FileRefresh,
     Scenario::Delete,
+    Scenario::DeleteFiles,
     Scenario::Clear1000,
     Scenario::EvictingAdd,
 ];
@@ -91,6 +93,13 @@ fn file_first_refresh() -> Content {
 fn file_second_refresh() -> Content {
     files(&[("C:\\ft-kill-gone\\b.txt", PathKind::Unknown), ("C:\\FT-KILL-GONE\\a.TXT", PathKind::Unknown)])
 }
+/// The file item a delete removes: its addition and its refresh both hold paths.
+fn doomed_files_add() -> Content {
+    files(&[(r"C:\ft-kill-del\x.txt", PathKind::Unknown), (r"C:\ft-kill-del\y.txt", PathKind::Unknown)])
+}
+fn doomed_files_refresh() -> Content {
+    files(&[("c:/FT-KILL-DEL/Y.TXT", PathKind::Unknown), (r"C:\ft-kill-del\x.txt", PathKind::Unknown)])
+}
 /// The 1,000 texts a clear removes, all marked so one scan finds any of them.
 const CLEARED: &str = "☠clr-";
 
@@ -102,6 +111,7 @@ impl Scenario {
             Scenario::ImageCapture => "image-capture",
             Scenario::FileRefresh => "file-refresh",
             Scenario::Delete => "delete",
+            Scenario::DeleteFiles => "delete-files",
             Scenario::Clear1000 => "clear-1000",
             Scenario::EvictingAdd => "evicting-add",
         }
@@ -144,6 +154,12 @@ impl Scenario {
                 put(&mut history, &mut store, &Content::Image(doomed_image()));
                 put(&mut history, &mut store, &text("keep-2"));
             }
+            Scenario::DeleteFiles => {
+                put(&mut history, &mut store, &doomed_files_add());
+                put(&mut history, &mut store, &text("keep-1"));
+                put(&mut history, &mut store, &doomed_files_refresh());
+                put(&mut history, &mut store, &text("keep-2"));
+            }
             Scenario::Clear1000 => {
                 let at = put(&mut history, &mut store, &text("pinned-keep"));
                 let first = history.at(T0, &mut Untouched).normal().next().unwrap().id();
@@ -172,6 +188,10 @@ impl Scenario {
                 let id = find(history, store, &label(&Content::Image(doomed_image())));
                 history.delete(id, now, store).unwrap();
             }
+            Scenario::DeleteFiles => {
+                let id = find(history, store, &label(&doomed_files_refresh()));
+                history.delete(id, now, store).unwrap();
+            }
             Scenario::Clear1000 => {
                 let n = history.clear(Clear { kind: None, pinned_too: false }, now, store).unwrap();
                 assert_eq!(n, 1_000);
@@ -195,6 +215,8 @@ impl Scenario {
             (Scenario::FileRefresh, true) => vec![l(&file_second_refresh()), "keep-2".to_string(), "keep-1".to_string()],
             (Scenario::Delete, false) => vec!["keep-2".to_string(), image(doomed_image()), "keep-1".to_string()],
             (Scenario::Delete, true) => vec!["keep-2".to_string(), "keep-1".to_string()],
+            (Scenario::DeleteFiles, false) => vec!["keep-2".to_string(), l(&doomed_files_refresh()), "keep-1".to_string()],
+            (Scenario::DeleteFiles, true) => vec!["keep-2".to_string(), "keep-1".to_string()],
             (Scenario::Clear1000, false) => clear_items().iter().rev().map(label).collect(),
             (Scenario::Clear1000, true) => vec![],
             // REQ-232 with 最大条数 3: the oldest leaves.
@@ -218,6 +240,9 @@ impl Scenario {
             // The refresh, then the kill of the refresh it supersedes.
             Scenario::FileRefresh => [&[APPEND][..], kill_inline].concat(),
             Scenario::Delete => [&[APPEND][..], kill_image].concat(),
+            // Both records zeroed, then both headers dead; the dead records then outweigh the live ones, so
+            // the log is compacted (plan 1.3: more than half).
+            Scenario::DeleteFiles => vec![APPEND, ZERO, ZERO, OVERWRITE, OVERWRITE, LOG_WRITE, LOG_RENAME],
             Scenario::Clear1000 => {
                 // The intent, then one kill per item, most recent first (the removal list's order), then the
                 // compaction the dead records call for.
@@ -244,6 +269,7 @@ impl Scenario {
             (Scenario::ImageCapture, false) => vec![Needle::Bytes(pixel_window(&new_image()))],
             (Scenario::FileRefresh, true) => vec![Needle::Text("c:/FT-KILL-GONE/B.TXT".into())],
             (Scenario::Delete, true) => vec![Needle::Bytes(pixel_window(&doomed_image()))],
+            (Scenario::DeleteFiles, true) => vec![Needle::Text("ft-kill-del".into()), Needle::Text("FT-KILL-DEL".into())],
             (Scenario::Clear1000, true) => {
                 let mut v = vec![Needle::Text(CLEARED.into())];
                 v.extend(clear_items().iter().filter_map(|c| match c {
@@ -507,8 +533,13 @@ fn kill_between_every_two_steps_of_a_file_item_refresh() {
 }
 
 #[test]
-fn kill_between_every_two_steps_of_a_delete() {
+fn kill_between_every_two_steps_of_a_delete_of_an_image() {
     assert_eq!(kill_everywhere(Scenario::Delete), 6);
+}
+
+#[test]
+fn kill_between_every_two_steps_of_a_delete_of_a_refreshed_file_item() {
+    assert_eq!(kill_everywhere(Scenario::DeleteFiles), 8);
 }
 
 #[test]

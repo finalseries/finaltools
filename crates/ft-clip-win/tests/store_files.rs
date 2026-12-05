@@ -233,6 +233,10 @@ fn req_247_flipped_and_cut_bytes_cost_only_the_damaged_records() {
     let pic = picture(5, 30, 20);
     {
         let Opened { mut store, mut history, .. } = open(dir.path());
+        // Live content enough that the damage does not make a compaction due, which would rewrite the log.
+        for i in 0..3 {
+            copy(&mut history, &mut store, &text(&format!("<ballast-{i}>").repeat(300)), T0.plus(i - 10));
+        }
         for (i, t) in ["rec-A", "rec-B", "rec-C"].iter().enumerate() {
             copy(&mut history, &mut store, &text(t), T0.plus(i as i64));
         }
@@ -243,7 +247,7 @@ fn req_247_flipped_and_cut_bytes_cost_only_the_damaged_records() {
     }
     let path = dir.path().join("history.log");
     let mut log = fs::read(&path).unwrap();
-    let spans = records(&log);
+    let spans = records(&log)[3..].to_vec();
     assert_eq!(spans.len(), 7);
     // The first copy of the file head: the second one is used.
     log[3] ^= 0x40;
@@ -252,22 +256,26 @@ fn req_247_flipped_and_cut_bytes_cost_only_the_damaged_records() {
     // rec-C's payload: one byte of its text.
     let c = find(&log, &utf16("rec-C"));
     log[c + 2] ^= 0x10;
-    // rec-E: cut in the middle of its payload.
+    // rec-E: cut inside its payload, after its whole text: only the cut back at start removes the text.
     let e = find(&log, &utf16("rec-E"));
-    log.truncate(e + 4);
+    log.truncate(e + utf16("rec-E").len() + 2);
     fs::write(&path, &log).unwrap();
 
     let Opened { mut store, mut history, report } = open(dir.path());
+    assert!(!report.compacted, "the start's own compaction would hide a missing cut");
     assert!(report.damage.skipped_bytes > 0 && report.damage.torn >= 2 && report.damage.dropped >= 2, "{:?}", report.damage);
     let big = large("rec-L");
     let normal = zones(&mut history, &store).1;
-    assert_eq!(normal, vec!["rec-D".to_string(), big.clone(), label(&Content::Image(pic.clone())), "rec-A".to_string()]);
+    assert_eq!(normal[..4], ["rec-D".to_string(), big.clone(), label(&Content::Image(pic.clone())), "rec-A".to_string()]);
+    assert_eq!(normal.len(), 7);
     assert!(text_found(dir.path(), "rec-E").is_empty(), "the torn tail is cut away");
     assert!(store.writable());
     assert!(matches!(copy(&mut history, &mut store, &text("rec-F"), T0.plus(7)), Decision::Added(_)));
     drop((store, history));
     let Opened { store, mut history, .. } = open(dir.path());
-    assert_eq!(zones(&mut history, &store).1, vec!["rec-F".to_string(), "rec-D".to_string(), big, label(&Content::Image(pic)), "rec-A".to_string()]);
+    let normal = zones(&mut history, &store).1;
+    assert_eq!(normal[..5], ["rec-F".to_string(), "rec-D".to_string(), big, label(&Content::Image(pic)), "rec-A".to_string()]);
+    assert_eq!(normal.len(), 8);
 }
 
 #[test]
