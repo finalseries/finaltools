@@ -56,9 +56,30 @@ impl TempDir {
     }
 }
 
+/// How long a dropped [`TempDir`] waits for whatever still holds one of its files.
+const REMOVAL_PATIENCE: Duration = Duration::from_secs(5);
+
 impl Drop for TempDir {
+    /// Removes the folder, retrying while something (a thread of the engine that is ending, the system's
+    /// indexer or scanner) still holds a file in it. A folder that cannot be removed fails the test, so a
+    /// leftover is seen; while the test is already failing, the first failure is kept and this one is only
+    /// printed.
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let start = Instant::now();
+        let err = loop {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) if start.elapsed() >= REMOVAL_PATIENCE => break e,
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let msg = format!("the test folder {} could not be removed: {err}", self.0.display());
+        if std::thread::panicking() {
+            eprintln!("{msg}");
+        } else {
+            panic!("{msg}");
+        }
     }
 }
 
