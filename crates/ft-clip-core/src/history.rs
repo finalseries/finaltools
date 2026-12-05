@@ -10,6 +10,7 @@ use crate::capture::{screen, Clipboard, Decision};
 use crate::content::Content;
 use crate::model::{ContentHash, Entry, ItemId, Kind, Measure, Order, SourceId, Time, Zone};
 use crate::settings::{ClipSettings, Setting, PIN_LIMIT};
+use crate::store::record::Cause;
 
 /// Where content and changes are kept.
 pub trait Store {
@@ -25,6 +26,9 @@ pub trait Store {
     /// On an error the history stays as it was, except for an expiry and the refresh after a successful take:
     /// those record what has already happened, and are applied either way.
     fn record(&mut self, change: &Change, content: Option<&Content>) -> Result<(), StoreFailed>;
+
+    /// Why the next change whose op is [`Op::Remove`] removes; the history says so right before it records one.
+    fn removal_cause(&mut self, _cause: Cause) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +177,7 @@ impl History {
         let removed = self.removals(now, &self.settings, None, &[]);
         if !removed.is_empty() {
             let change = Change { op: Op::Remove, removed };
+            store.removal_cause(Cause::Expiry);
             let _ = store.record(&change, None);
             self.apply(&change);
         }
@@ -252,6 +257,7 @@ impl History {
         self.live(id, now)?;
         let mut removed = vec![id];
         removed.extend(self.removals(now, &self.settings, None, &[id]));
+        store.removal_cause(Cause::Delete);
         self.commit(Change { op: Op::Remove, removed }, store)
     }
 
@@ -269,6 +275,7 @@ impl History {
         if removed.is_empty() {
             return Ok(0);
         }
+        store.removal_cause(Cause::Clear);
         self.commit(Change { op: Op::Remove, removed }, store)?;
         Ok(count)
     }
@@ -279,6 +286,7 @@ impl History {
         settings.check().map_err(Refusal::OutOfRange)?;
         let removed = self.removals(now, &settings, None, &[]);
         if !removed.is_empty() {
+            store.removal_cause(Cause::Limit);
             self.commit(Change { op: Op::Remove, removed }, store)?;
         }
         self.settings = settings;

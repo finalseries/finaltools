@@ -1,0 +1,16 @@
+[package]
+name = "ft-clip-win"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Windows adapters of the clipboard history: the store on real files."
+
+[dependencies]
+ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
+ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
+
+[dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"]
