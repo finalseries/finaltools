@@ -31,7 +31,7 @@ pub(crate) fn random(buf: &mut [u8]) -> io::Result<()> {
 pub(crate) fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (HSTRING::from(from), HSTRING::from(to));
     // SAFETY: both arguments are NUL-terminated wide strings that live for the whole call.
-    unsafe { MoveFileExW(&from, &to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }.map_err(|e| io::Error::from_raw_os_error(e.code().0))
+    unsafe { MoveFileExW(&from, &to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }.map_err(io::Error::from)
 }
 
 /// The volume and file index of what `path` names, file or folder; `None` when it cannot be opened.

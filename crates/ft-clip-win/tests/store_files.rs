@@ -470,3 +470,29 @@ fn each_removal_keeps_its_cause() {
     assert_eq!(causes[3].0, Cause::Limit);
     assert_eq!(causes[3].1.len(), 2);
 }
+
+#[test]
+fn cd_09_and_cd_12_existing_paths_are_confirmed_by_the_file_system_and_kinds_survive_a_restart() {
+    let dir = TempDir::new("identity");
+    let tree = dir.path().join("Tree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("One.txt"), b"1").unwrap();
+    fs::write(tree.join("n"), b"file").unwrap();
+    let spell = |s: &str| tree.join(s).to_string_lossy().to_string();
+    let store_dir = dir.path().join("store");
+    let first = files(&[(&spell("One.txt"), PathKind::File), (&spell("n"), PathKind::File)]);
+    let upper = tree.to_string_lossy().to_uppercase();
+    let second_paths = [format!("{upper}/N"), format!(r"{upper}\ONE.TXT")];
+    let second = files(&[(&second_paths[0], PathKind::Folder), (&second_paths[1], PathKind::File)]);
+    {
+        let Opened { mut store, mut history, .. } = open(&store_dir);
+        let id = id_of(copy(&mut history, &mut store, &first, T0));
+        copy(&mut history, &mut store, &text("mid"), T0.plus(1));
+        // `n` is now a folder (CD-12); both spellings name the same targets on this file system.
+        fs::remove_file(tree.join("n")).unwrap();
+        fs::create_dir(tree.join("n")).unwrap();
+        assert_eq!(copy(&mut history, &mut store, &second, T0.plus(2)), Decision::Refreshed(id));
+    }
+    let Opened { store, mut history, .. } = open(&store_dir);
+    assert_eq!(zones(&mut history, &store).1, vec![label(&second), "mid".to_string()]);
+}
