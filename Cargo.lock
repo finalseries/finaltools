@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-clip-core"
+version = "0.0.0"
+dependencies = [
+ "ft-common",
+]
+
+[[package]]
 name = "ft-common"
 version = "0.0.0"
 dependencies = [
