@@ -154,3 +154,28 @@ Spec: REQ-237
 Status: resolved
 Question: Under REQ-286, what happens when a use has already emptied the system clipboard and writing the entry to it then fails?
 Spec: REQ-286
+
+## GAP-28
+Status: resolved
+Question: Under REQ-217 and REQ-240, is a standard bitmap whose width or height is 0 recorded as an image entry?
+Spec: REQ-217
+
+## GAP-29
+Status: resolved
+Question: Under REQ-221, does a 32-bit bitmap whose header carries a non-zero alpha mask declare an alpha channel when its compression is BI_RGB rather than BI_BITFIELDS?
+Spec: REQ-221
+
+## GAP-30
+Status: resolved
+Question: Under REQ-243 and REQ-247, what happens when the saved content of a text entry is found unreadable only after startup, when the user previews or uses the entry?
+Spec: REQ-243
+
+## GAP-31
+Status: resolved
+Question: Under REQ-260 and REQ-267, which characters count as line breaks when the summary of a text entry is shown, and does that change what a search matches?
+Spec: REQ-260
+
+## GAP-32
+Status: resolved
+Question: Under REQ-298 and REQ-247, does history data that could not be read at startup and was left on disk count toward the disk usage reading?
+Spec: REQ-298
