@@ -521,8 +521,9 @@ PERF-06; a change needs a measurement that forces it.
 
 Phase 0 is done (design.md); phase 1 runs now. Final 2 of `specs/02-clipboard.md` is on `main` (`3ad72a7`); phase
 2 and every later phase start only after the branch is synced with it, so they build on its text.
-Phases 3 and 5 depend only on phase 2 and can run side by side. A spec gap found later is handled as `AGENTS.md`
-requires and listed at the end of its task.
+Phases 3 and 5 depend only on phase 2 and can run side by side. Phase 3 is delivered in two pull requests, its pure
+half and then its Windows half (section 5, rows 3 and 5a), and phase 4 starts only after the second is merged.
+A spec gap found later is handled as `AGENTS.md` requires and listed at the end of its task.
 
 ## 5. Delivery sequence
 
@@ -537,12 +538,14 @@ code-owned, so each of these needs the owner's review for the manifest lines alo
 | 2 | `feat(clip-core): history model and capture rules` | phase 2 | 1; the branch synced with final 2 on `main` | `crates/ft-clip-core/`, `Cargo.toml` (members), `Cargo.lock` |
 | 3 | `feat(clip-core): store records and bitmap reader` | the pure half of phase 3 | 2 | `crates/ft-clip-core/` |
 | 4 | `feat(clip-core): search and the history session` | phase 5 | 2 | `crates/ft-clip-core/`, `crates/ft-common/` (the `flat` function made public) |
-| 5 | `feat(clip-win): store files, clipboard thread and engine` | the Windows half of phase 3, phase 4, the H kit with its window station | 3 | `crates/ft-clip-win/`, `Cargo.toml` (members), `Cargo.lock`, `src/bin/ft-probe.rs` |
-| 6 | `feat(app): the history mode of the window` | phase 6, `surface.rs` included | 4, 5 | `crates/ft-common/src/surface.rs`, `crates/ft-launcher-win/{Cargo.toml,src/app.rs,src/render.rs,src/dialogs.rs,src/lib.rs}`, `crates/ft-clip-win/`, `Cargo.toml` (root package dependencies), `Cargo.lock`, `src/main.rs`, `src/bin/ft-probe.rs`, `tests/desktop.rs`, `tests/desktop/kit.rs` |
+| 5a | `feat(clip-win): the store on real files` | the Windows half of phase 3: the new crate `ft-clip-win` with the store on `history.log` and `blobs\` (the durable steps with their flushes, the cut back after a failed append, recovery at start, the random sync mark, the set-aside of an unreadable log, checked reads of text and pixel blobs, thumbnails, compaction, `disk_bytes`), and phase 3's H checks on real files in a folder the tests make. Nothing that reads or writes the clipboard, no window | 3 | `crates/ft-clip-win/`, `crates/ft-clip-core/src/history.rs` (the `Store` seam only), `Cargo.toml` (members), `Cargo.lock`, `docs/02-clipboard/plan.md` (this row) |
+| 5b | `feat(clip-win): clipboard thread and engine` | phase 4, the H kit with its window station | 5a merged | `crates/ft-clip-win/`, `Cargo.lock`, `src/bin/ft-probe.rs` |
+| 6 | `feat(app): the history mode of the window` | phase 6, `surface.rs` included | 4, 5b | `crates/ft-common/src/surface.rs`, `crates/ft-launcher-win/{Cargo.toml,src/app.rs,src/render.rs,src/dialogs.rs,src/lib.rs}`, `crates/ft-clip-win/`, `Cargo.toml` (root package dependencies), `Cargo.lock`, `src/main.rs`, `src/bin/ft-probe.rs`, `tests/desktop.rs`, `tests/desktop/kit.rs` |
 | 7 | `test(clip): measurements and report` | phase 7 | 6 | `tests/perf.rs`, `docs/02-clipboard/` |
 
-Pull requests 3 and 4 are independent of each other. None touches `.github/`, `.cargo/`, `deny.toml`,
-`rust-toolchain*` or `specs/`.
+Pull requests 3 and 4 are independent of each other; 5a depends on 3 alone, and 5b starts only once 5a is merged (the
+owner's decision of 2026-12-05, which split the earlier row 5 in two). None touches `.github/`, `.cargo/`,
+`deny.toml`, `rust-toolchain*` or `specs/`.
 
 ## 6. Rationale
 
