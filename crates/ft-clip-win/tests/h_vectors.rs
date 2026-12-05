@@ -140,6 +140,20 @@ fn paths_of(c: Option<Content>) -> Vec<(String, PathKind)> {
     }
 }
 
+/// CK-19, CK-20 (REQ-217, REQ-240): a `CF_DIB` whose header gives a width or height of 0, and nothing else.
+/// Not collected, no item and no placeholder, and the clipboard still holds that content.
+fn zero_size(id: &str) {
+    let cell = row(id)[1];
+    let (w, h) = (number_after(cell, "宽为") as u32, number_after(cell, "高为") as i32);
+    assert!(w == 0 || h == 0, "{id}: {cell}");
+    let block = clip::dib(w, h, 32, 0, &[]);
+    let k = ck(id, vec![Fmt::Raw(clip::cf::DIB, block.clone())]);
+    assert_eq!(skips(&k).len(), 1, "{id}: {:?}", k.seen);
+    assert!(k.snapshot().normal.is_empty() && k.snapshot().pinned.is_empty(), "{id}: no placeholder");
+    let held = clip::reading(|| clip::data(clip::cf::DIB)).expect("the bitmap is still on the clipboard");
+    assert_eq!(&held[..block.len()], &block[..], "{id}: the clipboard holds the same content");
+}
+
 // ---- 4.2 ----------------------------------------------------------------------------------------------------
 
 /// The data a format is given by the text after its name in a 附带的格式 cell.
@@ -547,6 +561,8 @@ isolated! {
     fn ck_16() {
         ck("CK-16", vec![Fmt::Named("HTML Format".into(), b"<p>x</p>".to_vec()), Fmt::Named("Rich Text Format".into(), b"{\\rtf1 x}".to_vec())]);
     }
+    fn ck_19() { zero_size("CK-19") }
+    fn ck_20() { zero_size("CK-20") }
     fn ck_18() {
         ck("CK-18", vec![Fmt::Named("PNG".into(), vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10])]);
     }
@@ -885,7 +901,10 @@ fn cr_05_rounds(rounds: std::ops::RangeInclusive<u32>) {
     }
 }
 
-/// The H ids of plan 4.1, read from its table, each with a test above.
+/// Spec ids newer than plan 4.1's table that this file proves at the H layer.
+const ADDED_AFTER_PLAN: &[&str] = &["CK-19", "CK-20"];
+
+/// The H ids of plan 4.1, read from its table, plus [`ADDED_AFTER_PLAN`], each with a test above.
 #[test]
 fn every_h_vector_of_plan_4_1_has_a_test() {
     const PLAN: &str = include_str!("../../../docs/02-clipboard/plan.md");
@@ -916,6 +935,12 @@ fn every_h_vector_of_plan_4_1_has_a_test() {
     let count_row = PLAN.lines().find(|l| l.starts_with("| **Count")).expect("the count row");
     let h_count = first_number(count_row.split('|').nth(3).unwrap()) as usize;
     assert_eq!(want.len(), h_count, "the H ids add up to the table's count: {want:?}");
+    // Ids that 定稿 3 of the spec added after plan 4.1 was written, proven here because their observable is the
+    // history after a real copy (plan 4.1's rule). Each must be an id of the spec.
+    for id in ADDED_AFTER_PLAN {
+        assert!(spec::spec_ids(&id[..2]).contains(&id.to_string()), "{id} is in the spec");
+        want.push(id.to_string());
+    }
     // The tests of this file, by the id each names.
     let mut tested: Vec<String> = SRC
         .lines()

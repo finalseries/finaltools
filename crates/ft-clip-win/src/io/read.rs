@@ -67,12 +67,10 @@ impl Captured {
     }
 }
 
-/// **Placeholder for two cases the spec leaves open.** `specs/02-clipboard.md` does not say whether a standard
-/// bitmap with a width or height of zero is an image item (REQ-217, REQ-240; [`DibError::Empty`]), nor whether
-/// a V4 or V5 header that gives a non-zero alpha mask under a compression other than bit fields declares an
-/// alpha channel (REQ-221; [`DibError::AlphaUnsettled`]). Until the spec answers, both are routed here and
-/// handled the same way: the copy is not collected, the clipboard is not changed, and nothing about its content
-/// is logged. This is the one place to apply the answer.
+/// **Placeholder for a case the core's bitmap reader does not decode yet.** A V4 or V5 header that gives a
+/// non-zero alpha mask under `BI_RGB` (REQ-221; [`DibError::AlphaUnsettled`] from the reader). Until the reader
+/// returns such a picture with its alpha, the copy is routed here: it is not collected, the clipboard is not
+/// changed, and nothing about its content is logged. This is the one place to remove when the reader does.
 pub(crate) fn unsettled_bitmap(_case: DibError) -> ReadResult {
     ReadResult::Unsettled
 }
@@ -130,7 +128,10 @@ enum Picture {
     Dib(u32, u32, u32),
     /// Through the `CF_BITMAP` handle: width and height.
     Handle(u32, u32),
-    /// One of the cases [`unsettled_bitmap`] stands for.
+    /// A standard bitmap whose width or height is 0: not a valid picture, so not a bitmap at all for the
+    /// classification (REQ-217, REQ-240).
+    ZeroSize,
+    /// The case [`unsettled_bitmap`] stands for.
     Unsettled(DibError),
     /// Present but not readable.
     Unreadable,
@@ -177,7 +178,9 @@ impl Live {
     fn shape_and_picture(&self) -> (Shape, Picture) {
         let picture = self.picture();
         let bitmap = match picture {
-            Picture::None => None,
+            // REQ-217: a bitmap of zero width or height does not count as a bitmap; whatever else the copy
+            // holds is classified without it (text by REQ-218, else not collected by REQ-215).
+            Picture::None | Picture::ZeroSize => None,
             Picture::Dib(_, w, h) | Picture::Handle(w, h) => Some((w, h)),
             // Present, so the classification sees a bitmap; its size is not used past the classification.
             Picture::Unsettled(_) | Picture::Unreadable => Some((0, 0)),
@@ -209,7 +212,8 @@ impl Live {
                 let Some(l) = (unsafe { Locked::new(h) }) else { return Picture::Unreadable };
                 match dib::peek(l.bytes()) {
                     Ok(info) => Picture::Dib(format, info.width, info.height),
-                    Err(e @ (DibError::Empty | DibError::AlphaUnsettled)) => Picture::Unsettled(e),
+                    Err(DibError::Empty) => Picture::ZeroSize,
+                    Err(e @ DibError::AlphaUnsettled) => Picture::Unsettled(e),
                     Err(DibError::Header(_) | DibError::Layout) => self.through_handle(),
                     Err(_) => Picture::Unreadable,
                 }
@@ -226,7 +230,7 @@ impl Live {
             return Picture::Unreadable;
         }
         if bm.bmWidth == 0 || bm.bmHeight == 0 {
-            return Picture::Unsettled(DibError::Empty);
+            return Picture::ZeroSize;
         }
         Picture::Handle(bm.bmWidth as u32, bm.bmHeight.unsigned_abs())
     }

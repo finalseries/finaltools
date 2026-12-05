@@ -712,21 +712,9 @@ isolated! {
 
     // ---- what the spec leaves open (labelled placeholders) -------------------------------------------------
 
-    /// PLACEHOLDER, not required behaviour: a bitmap of zero width is one of the cases the spec leaves open
-    /// (REQ-217, REQ-240). Checked only that it does not panic, adds nothing and leaves the clipboard as it is.
-    fn placeholder_a_zero_width_bitmap_adds_nothing() {
-        let mut k = Kit::new();
-        let n = k.writer.put(vec![Fmt::Raw(cf::DIB, clip::dib(0, 4, 32, 0, &[]))]);
-        let o = k.update(n);
-        assert!(!matches!(o, UpdateOutcome::Decided(Decision::Added(_))), "{o:?}");
-        assert_eq!(clip::seq(), n, "the clipboard is as the writer left it");
-        assert_eq!(k.readouts().total, 0);
-        assert!(matches!(k.copy_text("next"), UpdateOutcome::Decided(Decision::Added(_))), "the thread goes on");
-    }
-
-    /// PLACEHOLDER, not required behaviour: a V5 header with a non-zero alpha mask and uncompressed rows is the
-    /// other case the spec leaves open (REQ-221). Checked only that it does not panic, adds nothing and leaves
-    /// the clipboard as it is.
+    /// PLACEHOLDER, not required behaviour: a V5 header with a non-zero alpha mask and `BI_RGB` rows. REQ-221 of
+    /// 定稿 3 says it declares alpha (CD-15), which the core's reader does not decode yet; until it does, checked
+    /// only that it does not panic, adds nothing and leaves the clipboard as it is.
     fn placeholder_an_alpha_mask_without_bit_fields_adds_nothing() {
         let mut k = Kit::new();
         let mut v5 = ft_clip_core::dib::write(&picture(2, 4, 4), ft_clip_core::dib::Form::V5).unwrap();
@@ -737,6 +725,36 @@ isolated! {
         assert_eq!(clip::seq(), n);
         assert_eq!(k.readouts().total, 0);
         assert!(matches!(k.copy_text("next"), UpdateOutcome::Decided(Decision::Added(_))));
+    }
+
+    // ---- 定稿 3 ---------------------------------------------------------------------------------------------
+
+    /// CQ-34's clipboard part (REQ-220): a copy-only take writes the text exactly as copied; the five line
+    /// breaks REQ-260 adds for the summary, and the line feed, stay as they are. The summary and the search are
+    /// the core's (C).
+    fn cq_34_clipboard_part_a_take_keeps_every_character() {
+        let original = "a\u{000B}b\u{000C}c\u{0085}d\u{2028}e\u{2029}f\ng";
+        let mut k = Kit::new();
+        assert!(matches!(k.copy("L", vec![Fmt::Text(original.into())]), UpdateOutcome::Decided(Decision::Added(_))));
+        k.copy_text("later");
+        assert!(k.take("L").result.is_ok());
+        let bytes = clip::reading(|| clip::data(cf::UNICODETEXT)).expect("the text");
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        assert_eq!(units, original.encode_utf16().collect::<Vec<u16>>());
+    }
+
+    /// REQ-217: a bitmap of zero width or height does not count as a bitmap, so what else the copy holds decides:
+    /// non-blank text makes a text item, blank text makes nothing.
+    fn req_217_a_zero_size_bitmap_leaves_the_rest_to_decide() {
+        let mut k = Kit::new();
+        let zero = || Fmt::Raw(cf::DIB, clip::dib(0, 480, 32, 0, &[]));
+        let o = k.copy("text", vec![zero(), Fmt::Text("说明".into())]);
+        assert!(matches!(o, UpdateOutcome::Decided(Decision::Added(_))), "{o:?}");
+        assert_eq!(text_of(k.content("text")), "说明");
+        let o = k.copy("blank", vec![zero(), Fmt::Text("  \t".into())]);
+        assert!(matches!(o, UpdateOutcome::Skipped(_) | UpdateOutcome::Decided(Decision::Skipped(_))), "{o:?}");
+        assert_eq!(k.readouts().total, 1);
+        assert_eq!(k.readouts().image, 0);
     }
 
     // ---- start, recording, and the private station ---------------------------------------------------------

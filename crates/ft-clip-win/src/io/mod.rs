@@ -93,7 +93,7 @@ pub enum UpdateOutcome {
     Own,
     /// Not collected before the engine was asked (REQ-214 ① to ④), or the content could not be read.
     Skipped(Skip),
-    /// A bitmap of a kind the spec leaves open; not collected (see `io::read::unsettled_bitmap`).
+    /// A bitmap the core's reader does not decode yet; not collected (see `io::read::unsettled_bitmap`).
     Unsettled,
     /// The clipboard stayed busy past the read deadline; the copy is given up (REQ-204).
     GaveUp,
