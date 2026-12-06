@@ -63,6 +63,8 @@ const WM_LAUNCHED: u32 = WM_APP + 4;
 const WM_HISTORY_CHANGED: u32 = WM_APP + 6;
 /// The history worker answered.
 const WM_HISTORY_WORKER: u32 = WM_APP + 7;
+/// The clipboard history's engine has started, or could not.
+const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
@@ -136,6 +138,10 @@ struct App {
     hotkeys: Hotkeys,
     clip_link: ClipSettingsLink,
     _clip_watch: Option<SettingsFileWatch>,
+    /// The clipboard history's settings now in force.
+    clip: ClipSettings,
+    /// The engine while it starts on its own thread.
+    engine_start: Option<EngineStart>,
     store: Store,
     monitors: Monitors,
     gate: Box<dyn SummonGate>,
@@ -304,6 +310,8 @@ pub fn run(opts: Options) -> i32 {
         hotkeys,
         clip_link: opts.clip_settings.clone(),
         _clip_watch: clip_watch,
+        clip: clip_settings,
+        engine_start: None,
         store,
         monitors,
         gate: opts.gate,
@@ -369,6 +377,9 @@ pub fn run(opts: Options) -> i32 {
     // engine.
     let app = APP.with(|c| c.borrow_mut().take());
     let app = app.map(|mut a| {
+        if let Some(start) = a.engine_start.take() {
+            let _ = start.thread.join();
+        }
         a.history.shutdown();
         a
     });
@@ -818,22 +829,70 @@ fn history_session(
     clip::Session::new(history_settings(launcher, clip), monitors.infos.clone(), remembered, Box::new(AllowAll))
 }
 
-/// Starts the clipboard history's engine and clipboard threads (plan 1.1) after the launcher is ready, so the
-/// launcher's start is not held up by the store.
+/// The clipboard history's engine while it starts: the store is opened and the clipboard thread started on a
+/// thread of their own, so neither the launcher's start nor a summon right after it waits for them.
+struct EngineStart {
+    thread: std::thread::JoinHandle<()>,
+    answer: Receiver<Result<Engine, String>>,
+    /// The settings it was started with.
+    settings: ClipSettings,
+    /// Its answer has arrived.
+    ready: bool,
+}
+
+/// Starts the clipboard history's engine and clipboard threads (plan 1.1) on a thread of their own; the window is
+/// told when they are ready.
 fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) {
-    let options = EngineOptions { settings, ..EngineOptions::default() };
-    let engine = match Engine::start(data_dir, options) {
-        Ok(e) => Arc::new(e),
-        Err(e) => {
+    let dir = data_dir.to_path_buf();
+    let window = hwnd.0 as isize;
+    let (tx, answer) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new().name("clip-start".into()).spawn(move || {
+        let options = EngineOptions { settings, ..EngineOptions::default() };
+        let _ = tx.send(Engine::start(&dir, options));
+        // SAFETY: posting a message with no pointers in it; a window that is gone makes the call fail.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(window as *mut _)), WM_ENGINE_STARTED, WPARAM(0), LPARAM(0));
+        }
+    });
+    match thread {
+        Ok(thread) => {
+            with(|a| a.engine_start = Some(EngineStart { thread, answer, settings, ready: false }));
+        }
+        Err(e) => log(&format!("clipboard history: the engine could not be started ({e}); the history stays empty")),
+    }
+}
+
+/// Takes the started engine into the history mode: when its answer has arrived and the history is not shown (a
+/// shown history takes it at its next hide).
+fn attach_engine() {
+    if history_shown() {
+        return;
+    }
+    let Some(start) = with(|a| if a.engine_start.as_ref().is_some_and(|s| s.ready) { a.engine_start.take() } else { None }).flatten() else {
+        return;
+    };
+    let _ = start.thread.join();
+    let engine = match start.answer.try_recv() {
+        Ok(Ok(e)) => Arc::new(e),
+        Ok(Err(e)) => {
             log(&format!("clipboard history: the engine could not start ({e}); the history stays empty"));
             return;
         }
+        Err(_) => {
+            log("clipboard history: the engine's start gave no answer; the history stays empty");
+            return;
+        }
     };
-    engine.notify(hwnd.0 as isize, WM_HISTORY_CHANGED);
+    let Some(now) = with(|a| a.clip) else { return };
+    if now != start.settings {
+        if let Err(r) = engine.set_settings(now) {
+            log(&format!("clipboard settings not applied: {r:?}"));
+        }
+    }
+    engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
     let remembered = engine.remembered();
     with(|a| {
-        let s = history_session(a.session.settings(), &settings, &a.monitors, remembered);
-        a.history.session = s;
+        a.history.session = history_session(a.session.settings(), &a.clip, &a.monitors, remembered);
         a.history.engine = Some(engine);
     });
 }
@@ -890,6 +949,7 @@ fn apply_clip_settings(mut s: ClipSettings) {
         s.hotkey = with(|a| a.hotkeys.history()).unwrap_or(s.hotkey);
         show_notice(&equal_hotkeys_text(e, true));
     }
+    with(|a| a.clip = s);
     let engine = with(|a| a.history.engine.clone()).flatten();
     if let Some(engine) = engine {
         if let Err(r) = engine.set_settings(s) {
@@ -977,6 +1037,8 @@ fn apply_history(effect: clip::Effect) {
                         r.shrink();
                     }
                 });
+                // An engine that started while the history was shown is taken now.
+                attach_engine();
             }
         }
         clip::Effect::Move { placement, .. } => {
@@ -1963,6 +2025,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_HISTORY_WORKER => {
             drain_history_worker();
+            Some(LRESULT(0))
+        }
+        WM_ENGINE_STARTED => {
+            with(|a| {
+                if let Some(start) = a.engine_start.as_mut() {
+                    start.ready = true;
+                }
+            });
+            attach_engine();
             Some(LRESULT(0))
         }
         #[cfg(feature = "desktop-tests")]

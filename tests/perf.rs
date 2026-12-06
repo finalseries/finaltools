@@ -839,21 +839,37 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
     sample("hidden again (summoned and hidden with Esc)", &m);
     std::thread::sleep(Duration::from_millis(5000));
     sample("hidden again, 6.5 s after the hide", &m);
-    // 02's history mode, on request (`FT_MEASURE_HISTORY`): three texts copied by this process, the history
+    // 02's history mode, on request (`FT_MEASURE_HISTORY`): twelve texts copied by this process, the history
     // summoned with the kit's history hotkey and hidden with Esc, then sampled while the rasteriser gives its
     // block back. The operator's clipboard text is saved first and put back after.
     if std::env::var_os("FT_MEASURE_HISTORY").is_some() {
         let saved = kit::clipboard_units();
-        for t in ["perf history one", "perf history two", "perf history three"] {
+        // Twelve texts of the kinds a person copies: Chinese and Latin, short and long, one of many lines.
+        let long: String = (1..=40).map(|k| format!("第{k}行：微信网易云音乐记事本计算器腾讯会议 line {k} of the preview\n")).collect();
+        let texts = [
+            "微信".to_string(),
+            "https://example.com/a/very/long/path/of/a/link?with=query&and=more".to_string(),
+            "会议纪要：下周二上午十点，三楼会议室".to_string(),
+            "cargo test --workspace".to_string(),
+            "网易云音乐 每日推荐".to_string(),
+            "Quarterly report, final draft".to_string(),
+            "银行客户端的转账说明与注意事项".to_string(),
+            "SELECT * FROM items WHERE zone = 'normal'".to_string(),
+            "记事本".to_string(),
+            "计算器 12345 + 67890".to_string(),
+            "腾讯会议 号码 123 456 789".to_string(),
+            long,
+        ];
+        for t in &texts {
             kit::copy_text(t);
         }
         std::thread::sleep(Duration::from_millis(500));
-        sample("history: three texts copied", &m);
+        sample("history: twelve texts copied", &m);
         front_editor_if_needed();
         kit::history_hotkey();
         assert!(wait_until(WAIT, || is_shown(m.hwnd)), "the history shown");
         std::thread::sleep(Duration::from_millis(800));
-        sample("history: shown with three rows", &m);
+        sample("history: shown, nine rows and the preview of the long text", &m);
         press(VK_ESCAPE);
         assert!(wait_until(WAIT, || !is_shown(m.hwnd)), "the history hidden");
         let hidden = Instant::now();
