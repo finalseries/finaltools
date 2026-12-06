@@ -48,6 +48,9 @@ pub enum Delivered {
     Sent,
     /// No origin, or it did not come to the front in time: nothing was sent (REQ-282).
     NoOrigin,
+    /// The origin was in front but the system took only some of the key events, or none (input blocked,
+    /// REQ-283): the keys it left down were released, and the paste is not tried again.
+    NotInserted,
 }
 
 /// The key events for `held`, the modifiers physically down when the origin is in front. A paste releases every
@@ -99,8 +102,27 @@ pub fn deliver(origin: Option<isize>, paste: bool) -> Delivered {
         return Delivered::NoOrigin;
     }
     let held: Vec<u16> = MODIFIERS.iter().copied().filter(|k| key_down(*k)).collect();
-    send(&strokes(&held, paste));
+    let all = strokes(&held, paste);
+    let inserted = send(&all);
+    if inserted < all.len() {
+        send(&left_down(&all, inserted));
+        return Delivered::NotInserted;
+    }
     Delivered::Sent
+}
+
+/// The key-ups for the keys the first `inserted` of `strokes` pressed and did not release, so that a paste the
+/// system cut short leaves no key down.
+pub fn left_down(strokes: &[Stroke], inserted: usize) -> Vec<Stroke> {
+    let done = &strokes[..inserted.min(strokes.len())];
+    let mut down: Vec<u16> = Vec::new();
+    for s in done {
+        match *s {
+            Stroke::Down(k) => down.push(k),
+            Stroke::Up(k) => down.retain(|d| *d != k),
+        }
+    }
+    down.into_iter().rev().map(Stroke::Up).collect()
 }
 
 fn key_down(vk: u16) -> bool {
@@ -108,9 +130,10 @@ fn key_down(vk: u16) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
 }
 
-fn send(strokes: &[Stroke]) {
+/// Injects the events and returns how many the system took.
+fn send(strokes: &[Stroke]) -> usize {
     if strokes.is_empty() {
-        return;
+        return 0;
     }
     let inputs: Vec<INPUT> = strokes
         .iter()
@@ -133,15 +156,27 @@ fn send(strokes: &[Stroke]) {
         })
         .collect();
     // SAFETY: the inputs are fully initialised keyboard events; the size is that of one INPUT.
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use Stroke::{Down, Up};
+
+    #[test]
+    fn a_paste_cut_short_releases_what_it_pressed() {
+        let all = strokes(&[], true);
+        assert_eq!(left_down(&all, 0), vec![]);
+        assert_eq!(left_down(&all, 1), vec![Up(CONTROL)]);
+        assert_eq!(left_down(&all, 2), vec![Up(V), Up(CONTROL)]);
+        assert_eq!(left_down(&all, 3), vec![Up(CONTROL)]);
+        assert_eq!(left_down(&all, all.len()), vec![]);
+        // A held Alt: the neutral key went down and up; the Alt released by the paste is the user's own.
+        let all = strokes(&[LALT], true);
+        assert_eq!(left_down(&all, 1), vec![Up(NEUTRAL)]);
+        assert_eq!(left_down(&all, 3), vec![]);
+    }
 
     #[test]
     fn a_paste_with_nothing_held_is_one_ctrl_v() {
