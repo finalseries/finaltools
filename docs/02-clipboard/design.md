@@ -231,7 +231,9 @@ Measured by taking things away, probe build, history of twelve texts, against th
 **Decision (6b).** At a hide from the history mode the render target is let go and the Direct2D factory replaced by a
 new one; no 1 × 1 frame. The preview is still scaled to the pane. Release build, 01 memory steps then twelve texts:
 - 10.5 s after the history hide: 14.79 to 15.07 MB, 10 runs; the launcher alone at 6.5 s, same runs: 18.66 to 19.31;
-- 1.5 s after it: 23.54 to 23.81 MB, 10 runs; 4.5 s: 14.98 to 15.25;
+- 1.5 s after it: 23.54 to 23.81 MB in 9 of 10 runs, 15.05 in one; 4.5 s: 14.98 to 15.25. The 8 MB that goes
+  between 1.5 and 4.5 s is one private region outside the heaps, the window-size form of the launcher's own 4.0 MB
+  drop after a hide (probe build: "other private" 10.50 MB at 1.5 s, 1.96 MB at 4.5 s);
 - the launcher with a result list after the history, 6.5 s after its hide: 19.06 to 19.21 MB, 5 runs; against the
   same run's launcher alone: −0.02, +0.19, +0.36, +0.33, +0.22;
 - three more history views, 6.5 s after each hide: 14.88 to 15.05 MB, no growth.
@@ -521,8 +523,8 @@ was not measured. Phase 7's PERF-208 run samples it.
 +0.36 MB, the largest of 5 runs (the launcher used after a history view of twelve texts, against the same run's
 launcher alone), and the total 24.16 MB: 3.84 MB under 28 MB, 5.84 MB under 30 MB. Right after a history view, before
 the launcher draws again, hidden bytes are 4.0 MB below the launcher alone. The first seconds after a history hide,
-after the full 01 sequence, measured: 23.54 to 23.81 MB at 1.5 s, 10 runs; about 24.7 MB with the index rows
-(computed: 23.81 + 0.87); 14.98 to 15.25 MB from 4.5 s.
+after the full 01 sequence, measured: 23.54 to 23.81 MB at 1.5 s in 9 of 10 runs (15.05 in one); about 24.7 MB with
+the index rows (computed: 23.81 + 0.87); 14.98 to 15.25 MB from 4.5 s.
 
 ## 11. Not run, and the owner's steps
 

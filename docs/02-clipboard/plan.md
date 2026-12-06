@@ -281,7 +281,7 @@ this section ever differ, design.md wins.
 
 S1 settled the branch: with a `CF_DIB` the pixels stay charged (31.97 MB); with the delayed `CF_BITMAP` adopted they do
 not. **The first 4.5 s after a hide from the history mode**, phase 7's to sample under PERF-208 at the benchmark size:
-after the full 01 sequence and a history of twelve texts, 6b measured 23.54 to 23.81 MB at 1.5 s (10 runs), about
+after the full 01 sequence and a history of twelve texts, 6b measured 23.54 to 23.81 MB at 1.5 s (9 of 10 runs; 15.05 in one), about
 24.7 MB with the index rows (computed), and 14.98 to 15.25 MB from 4.5 s (design.md sections 4 and 10).
 
 **From 100 to 129 images.** The default image total, 1,073,741,824 bytes, holds 129 benchmark pictures
