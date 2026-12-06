@@ -318,6 +318,7 @@ fn main() {
     // The data folder: the test hotkey and 2,000 benchmark names as user items.
     let settings = Settings { hotkey: HOTKEY, ..Settings::default() };
     std::fs::write(data.join(SETTINGS_FILE), encode_settings(&settings)).unwrap();
+    write_clip_settings(&data);
     let names = ft_launcher_core::bench::bench_names(2000);
     let mut user = UserData::default();
     for n in &names {
@@ -784,6 +785,7 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
     let data = root.dir(if probe.is_some() { "mem-probe" } else { "mem-plain" });
     std::fs::write(data.join(SETTINGS_FILE), encode_settings(settings)).unwrap();
     std::fs::write(data.join(USER_DATA_FILE), encode_user_data(user)).unwrap();
+    write_clip_settings(&data);
     let m = start(&exe, &data);
     let mut steps: Vec<(String, f64, Option<Probe>)> = Vec::new();
     let mut sample = |name: &str, m: &Measured| {
@@ -835,6 +837,32 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
     m.hide();
     std::thread::sleep(Duration::from_millis(1500));
     sample("hidden again (summoned and hidden with Esc)", &m);
+    std::thread::sleep(Duration::from_millis(5000));
+    sample("hidden again, 6.5 s after the hide", &m);
+    // 02's history mode, on request (`FT_MEASURE_HISTORY`): three texts copied by this process, the history
+    // summoned with the kit's history hotkey and hidden with Esc, then sampled while the rasteriser gives its
+    // block back. The operator's clipboard text is saved first and put back after.
+    if std::env::var_os("FT_MEASURE_HISTORY").is_some() {
+        let saved = kit::clipboard_units();
+        for t in ["perf history one", "perf history two", "perf history three"] {
+            kit::copy_text(t);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        sample("history: three texts copied", &m);
+        front_editor_if_needed();
+        kit::history_hotkey();
+        assert!(wait_until(WAIT, || is_shown(m.hwnd)), "the history shown");
+        std::thread::sleep(Duration::from_millis(800));
+        sample("history: shown with three rows", &m);
+        press(VK_ESCAPE);
+        assert!(wait_until(WAIT, || !is_shown(m.hwnd)), "the history hidden");
+        let hidden = Instant::now();
+        for at in [1500u64, 2500, 4500, 6500, 10500] {
+            std::thread::sleep(Duration::from_millis(at).saturating_sub(hidden.elapsed()));
+            sample(&format!("history: hidden, {:.1} s after the hide", at as f64 / 1000.0), &m);
+        }
+        kit::set_clipboard_units(saved.as_deref());
+    }
     m.quit();
 
     out.line(&format!("MEMSTEPS {which}: {}", exe.display()));
@@ -873,6 +901,16 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
         out.line("  held when hidden after use:");
         print_breakdown(out, r);
     }
+}
+
+/// The clipboard history's settings: the kit's unusual history hotkey, so a run never takes the default one.
+fn write_clip_settings(data: &Path) {
+    let hk = kit::HISTORY_HOTKEY;
+    let clip = format!(
+        r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": {}, "alt": {}, "shift": {}, "win": {}, "virtual_key": {} }} }} }}"#,
+        hk.ctrl, hk.alt, hk.shift, hk.win, hk.virtual_key
+    );
+    std::fs::write(data.join("clipboard.json"), clip).unwrap();
 }
 
 fn mb(b: usize) -> f64 {

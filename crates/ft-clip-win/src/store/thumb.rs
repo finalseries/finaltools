@@ -9,8 +9,15 @@ use ft_clip_core::store::blob::thumb_size;
 
 /// The thumbnail of `image`.
 pub fn thumbnail(image: &ImageBody) -> ImageBody {
+    let (tw, th) = thumb_size(image.width(), image.height());
+    scaled(image, tw, th)
+}
+
+/// `image` reduced to `tw` × `th` pixels the same way, each no larger than the picture's own side: the preview
+/// pane's picture, scaled before it reaches the renderer (REQ-263, plan 1.6).
+pub fn scaled(image: &ImageBody, tw: u32, th: u32) -> ImageBody {
     let (w, h) = (image.width(), image.height());
-    let (tw, th) = thumb_size(w, h);
+    let (tw, th) = (tw.clamp(1, w), th.clamp(1, h));
     if (tw, th) == (w, h) {
         return image.clone();
     }

@@ -223,6 +223,9 @@ pub enum Event {
 pub enum Effect {
     /// Show at this placement, focused, with an empty search box (REQ-248, REQ-250).
     Show { placement: Placement, layout: Layout },
+    /// The window is shown without the keyboard focus and its hotkey was pressed: bring it to the front with the
+    /// focus in the search box, where it is and as it is (REQ-248).
+    Focus,
     /// `restore_origin`: give the focus back to the original window (REQ-251, REQ-253, REQ-279).
     Hide { restore_origin: bool },
     Move { placement: Placement, layout: Layout },
@@ -320,6 +323,11 @@ impl Session {
             Event::Hotkey { focused, at } => {
                 if self.visible && focused {
                     self.hide(true, &mut out);
+                } else if self.visible {
+                    // Shown without the keyboard focus: back to the front, not a new summon, so the text, the filter
+                    // and the highlight stay (REQ-248; REQ-250 does not apply). The gate is not asked here: the surface
+                    // asks it for this press (`ft_common::surface::gate_heeded`, the code owner's ruling of 2026-12-06).
+                    out.push(Effect::Focus);
                 } else if self.gate.allows_summon() {
                     self.summon(at, &mut out);
                 }

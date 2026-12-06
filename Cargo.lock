@@ -15,6 +15,8 @@ name = "ft-clip-core"
 version = "0.0.0"
 dependencies = [
  "ft-common",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -22,6 +24,7 @@ name = "ft-clip-win"
 version = "0.0.0"
 dependencies = [
  "ft-clip-core",
+ "ft-common",
  "ft-win-common",
  "windows",
 ]
@@ -49,6 +52,9 @@ dependencies = [
 name = "ft-launcher-win"
 version = "0.0.0"
 dependencies = [
+ "ft-clip-core",
+ "ft-clip-win",
+ "ft-common",
  "ft-launcher-core",
  "ft-win-common",
  "windows",

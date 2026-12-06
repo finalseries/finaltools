@@ -15,7 +15,13 @@ use ft_clip_core::session::{Effect, Event, Key, Mods, Notice, Status};
 use ft_clip_core::settings::TakeMode;
 use ft_common::placement::{self as shared, Dpi, PlaceInput, PointPx, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
+use ft_common::surface::{Effect as SurfaceEffect, Event as SurfaceEvent, Foreground, Hide, Input, Mode, Surface};
 use window::*;
+
+/// Window handles for the surface: two editors and a window of FinalTools.
+const E1: u32 = 10;
+const E2: u32 = 11;
+const OURS: u32 = 1;
 
 macro_rules! vectors {
     ($($name:ident $body:block)*) => {
@@ -156,6 +162,76 @@ vectors! {
         let id = h.id("T");
         let Content::Text(t) = &h.store.bodies[&id] else { panic!() };
         assert_eq!(char_count(t.units()), 7);
+    }
+    // CW-12 and CW-13 end with a take (Enter, and where the paste lands), which is 6c's; these test up to it.
+    cw_12 {
+        // E1 in front; the history summoned; `he` typed; the window then without the keyboard focus and E2 in
+        // front (the tester's method; the session is told nothing of it).
+        let mut w = W::plain(texts(&["hello", "help", "world"]));
+        let mut s = Surface::new();
+        assert_eq!(s.handle(SurfaceEvent::Hotkey { mode: Mode::History, focused: false, allowed: true }).len(), 1);
+        w.summon();
+        s.handle(SurfaceEvent::Shown { mode: Mode::History, foreground: Foreground::Other(E1) });
+        s.handle(SurfaceEvent::StepEnded);
+        w.type_text("he");
+        w.key(Key::Down);
+        let (text, view) = (w.s.text().to_string(), w.s.view().clone());
+        assert_eq!(view.rows.len(), 2);
+        // The hotkey again: not hidden, back to the front, not a new summon (REQ-248, REQ-250 does not apply).
+        let fx = s.handle(SurfaceEvent::Hotkey { mode: Mode::History, focused: false, allowed: true });
+        assert_eq!(fx, vec![SurfaceEffect::Deliver { mode: Mode::History, input: Input::Hotkey { focused: false } }]);
+        assert_eq!(w.ev(Event::Hotkey { focused: false, at: AT_0 }), vec![Effect::Focus]);
+        s.handle(SurfaceEvent::Shown { mode: Mode::History, foreground: Foreground::Other(E2) });
+        s.handle(SurfaceEvent::StepEnded);
+        assert!(w.s.visible());
+        assert_eq!((w.s.text(), w.s.view()), (text.as_str(), &view));
+        // `l` goes to the search box: `hel`.
+        w.type_text("hel");
+        assert_eq!(w.s.text(), "hel");
+        // The origin is E2 now (REQ-287): a hide that gives the focus back gives it to E2.
+        assert_eq!(s.origin(), Some(E2));
+        assert_eq!(s.handle(SurfaceEvent::Hidden { mode: Mode::History, restore: true }), vec![SurfaceEffect::Hide(Hide::Restore(Some(E2)))]);
+    }
+    cw_13 {
+        // E1 in front at the summon; then the window without the focus and a window of FinalTools in front, or
+        // none at all.
+        for fg in [Foreground::Ours(OURS), Foreground::None] {
+            let mut w = W::plain(texts(&["hello"]));
+            let mut s = Surface::new();
+            s.handle(SurfaceEvent::Hotkey { mode: Mode::History, focused: false, allowed: true });
+            w.summon();
+            s.handle(SurfaceEvent::Shown { mode: Mode::History, foreground: Foreground::Other(E1) });
+            s.handle(SurfaceEvent::StepEnded);
+            assert_eq!(s.origin(), Some(E1));
+            s.handle(SurfaceEvent::Hotkey { mode: Mode::History, focused: false, allowed: true });
+            assert_eq!(w.ev(Event::Hotkey { focused: false, at: AT_0 }), vec![Effect::Focus]);
+            s.handle(SurfaceEvent::Shown { mode: Mode::History, foreground: fg });
+            s.handle(SurfaceEvent::StepEnded);
+            assert!(w.s.visible());
+            // No origin from then on: E1 is not given the focus back, and a paste has nowhere to go (REQ-282).
+            assert_eq!(s.origin(), None);
+            assert_eq!(s.handle(SurfaceEvent::Hidden { mode: Mode::History, restore: true }), vec![SurfaceEffect::Hide(Hide::Restore(None))]);
+        }
+    }
+    cw_14 {
+        // The input window shown and focused with `abc`; the history hotkey while the do-not-disturb gate refuses.
+        let mut w = W::plain(texts(&["hello"]));
+        let mut s = Surface::new();
+        s.handle(SurfaceEvent::Hotkey { mode: Mode::Launcher, focused: false, allowed: true });
+        s.handle(SurfaceEvent::Shown { mode: Mode::Launcher, foreground: Foreground::Other(E1) });
+        s.handle(SurfaceEvent::StepEnded);
+        let fx = s.handle(SurfaceEvent::Hotkey { mode: Mode::History, focused: true, allowed: false });
+        // Refused: neither session is told anything, so the input window is not hidden, keeps `abc` and the focus,
+        // and the history is not summoned (REQ-255, WIN-204).
+        assert_eq!(fx, vec![SurfaceEffect::Refused { mode: Mode::History }]);
+        assert!(s.handle(SurfaceEvent::StepEnded).is_empty());
+        assert_eq!((s.shown(), s.origin()), (Some(Mode::Launcher), Some(E1)));
+        assert!(!w.s.visible());
+        assert!(w.log.iter().all(|e| !matches!(e, Effect::Show { .. })));
+        // Without the gate's refusal the same press is the switch.
+        let fx = s.handle(SurfaceEvent::Hotkey { mode: Mode::History, focused: true, allowed: true });
+        assert_eq!(fx[0], SurfaceEffect::Deliver { mode: Mode::Launcher, input: Input::Replaced });
+        assert!(shown(&w.summon()).is_some());
     }
 
     cn_01 {
@@ -448,5 +524,5 @@ fn every_vector_of_the_window_groups_has_a_test() {
     assert_eq!(d, want.iter().collect::<Vec<_>>());
     // 02's 4.12 reads 01's D-01 to D-11 for the history window.
     assert!(common::SPEC.contains("把 01 的 D-01 ～ D-11 中的「输入窗」换成「历史窗」"));
-    assert_eq!(tested.len(), 8 + 10 + 5 + 11);
+    assert_eq!(tested.len(), 11 + 10 + 5 + 11);
 }

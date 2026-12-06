@@ -42,3 +42,11 @@ pub(crate) fn file_identity(path: &Path) -> Option<(u32, u64)> {
     unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
     Some((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
+
+/// Posts `msg` to a window of this process without waiting; false when it could not be posted.
+pub(crate) fn post(hwnd: isize, msg: u32) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    // SAFETY: posting a message with no pointers in it; a window that is gone makes the call fail.
+    unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
+}

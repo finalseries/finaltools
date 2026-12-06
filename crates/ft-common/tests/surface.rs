@@ -209,21 +209,137 @@ fn req_251_the_hotkey_of_the_shown_mode_goes_to_its_session_as_pressed() {
 }
 
 #[test]
-fn win_204_the_gate_is_asked_only_while_the_window_is_hidden() {
+fn win_204_owners_ruling_2026_12_06_the_gate_is_asked_for_a_summon_a_switch_and_a_refocus_not_for_a_hide() {
     // 01's WIN-10 and 02's WIN-204: a refused press shows nothing.
     for mode in [Mode::Launcher, Mode::History] {
         let mut s = Surface::<W>::new();
         assert_eq!(s.handle(Event::Hotkey { mode, focused: false, allowed: false }), vec![Effect::Refused { mode }]);
         assert_eq!(s.shown(), None);
-        // Shown: the press goes on, as the launcher has always done; so does the switch to the other mode.
+        // Shown and focused: the press is a hide, which the gate never stops.
         let mut s = showing(mode, EDITOR);
         assert_eq!(s.handle(Event::Hotkey { mode, focused: true, allowed: false }), vec![deliver(mode, Input::Hotkey { focused: true })]);
+        // The other mode's hotkey: refused, nothing switches (02's REQ-255).
+        let mut s = showing(mode, EDITOR);
         let fx = s.handle(Event::Hotkey { mode: mode.other(), focused: true, allowed: false });
-        assert_eq!(fx, vec![deliver(mode, Input::Replaced), deliver(mode.other(), Input::Summon)]);
+        assert_eq!(fx, vec![Effect::Refused { mode: mode.other() }]);
+        // Its own hotkey without the focus, a re-focus: refused too (the code owner's ruling of 2026-12-06).
+        let mut s = showing(mode, EDITOR);
+        assert_eq!(s.handle(Event::Hotkey { mode, focused: false, allowed: false }), vec![Effect::Refused { mode }]);
     }
     // A second start does not ask it (01's REQ-07).
     let mut s = Surface::<W>::new();
     assert_eq!(s.handle(Event::Summon { mode: Mode::Launcher }), vec![deliver(Mode::Launcher, Input::Summon)]);
+}
+
+#[test]
+fn req_255_cw_14_a_refused_switch_leaves_the_input_window_as_it_is() {
+    // The input window shown and focused; the history hotkey, which the do-not-disturb gate refuses (WIN-204):
+    // the launcher's session is told nothing, so it keeps its text and the focus, and the origin stays.
+    for focused in [true, false] {
+        let mut s = showing(Mode::Launcher, EDITOR);
+        let fx = s.handle(Event::Hotkey { mode: Mode::History, focused, allowed: false });
+        assert_eq!(fx, vec![Effect::Refused { mode: Mode::History }]);
+        assert_eq!(s.handle(Event::StepEnded), vec![]);
+        assert_eq!((s.shown(), s.origin()), (Some(Mode::Launcher), Some(EDITOR)));
+        // The input window is still the one shown: its own hotkey still toggles it (01's REQ-02).
+        assert_eq!(s.handle(hotkey(Mode::Launcher, true)), vec![deliver(Mode::Launcher, Input::Hotkey { focused: true })]);
+    }
+}
+
+#[test]
+fn owners_ruling_2026_12_06_a_refused_switch_leaves_the_history_window_as_it_is() {
+    // The mirror of CW-14, which the spec does not state: the history shown, the launcher's hotkey refused.
+    for focused in [true, false] {
+        let mut s = showing(Mode::History, EDITOR);
+        let fx = s.handle(Event::Hotkey { mode: Mode::Launcher, focused, allowed: false });
+        assert_eq!(fx, vec![Effect::Refused { mode: Mode::Launcher }]);
+        assert_eq!(s.handle(Event::StepEnded), vec![]);
+        assert_eq!((s.shown(), s.origin()), (Some(Mode::History), Some(EDITOR)));
+        assert_eq!(s.handle(Event::Hidden { mode: Mode::History, restore: true }), vec![Effect::Hide(Hide::Restore(Some(EDITOR)))]);
+    }
+}
+
+#[test]
+fn req_255_a_refused_switch_inside_a_chain_keeps_the_chains_origin() {
+    // History, launcher, then the history hotkey refused: the launcher stays, with the origin of the chain.
+    let mut s = showing(Mode::History, EDITOR);
+    switch_to(&mut s, Mode::Launcher, OURS);
+    assert_eq!(s.handle(Event::Hotkey { mode: Mode::History, focused: true, allowed: false }), vec![Effect::Refused { mode: Mode::History }]);
+    assert_eq!((s.shown(), s.origin()), (Some(Mode::Launcher), Some(EDITOR)));
+}
+
+#[test]
+fn owners_ruling_2026_12_06_a_refused_refocus_leaves_the_window_where_it_is_in_both_modes() {
+    // The window shown without the keyboard focus, the gate refusing (a full-screen program in front with
+    // do-not-disturb), the hotkey of the mode shown: no session is told anything, so the window is not brought to
+    // the front, keeps its text, and the origin stays, whatever window is in front.
+    for mode in [Mode::Launcher, Mode::History] {
+        let mut s = showing(mode, EDITOR);
+        assert_eq!(s.handle(Event::Hotkey { mode, focused: false, allowed: false }), vec![Effect::Refused { mode }]);
+        assert_eq!(s.handle(Event::StepEnded), vec![]);
+        assert_eq!((s.shown(), s.origin()), (Some(mode), Some(EDITOR)));
+        // Allowed again, the same press brings it back and takes the window in front as the origin.
+        assert_eq!(s.handle(hotkey(mode, false)), vec![deliver(mode, Input::Hotkey { focused: false })]);
+        s.handle(shown(mode, EDITOR_2));
+        assert_eq!(s.origin(), Some(EDITOR_2));
+    }
+}
+
+// ---- The history's hotkey without the focus (REQ-248, REQ-287) ----------------------------------------------
+
+/// The history shown, then its hotkey pressed while `fg` is in front and the window has no keyboard focus: the
+/// session brings it back to the front, which it reports as shown again.
+fn refocus_history(s: &mut Surface<W>, fg: Foreground<W>) {
+    assert_eq!(s.handle(hotkey(Mode::History, false)), vec![deliver(Mode::History, Input::Hotkey { focused: false })]);
+    assert_eq!(s.handle(Event::Shown { mode: Mode::History, foreground: fg }), vec![]);
+    assert_eq!(s.handle(Event::StepEnded), vec![]);
+}
+
+#[test]
+fn req_248_req_287_cw_12_a_refocused_history_takes_the_window_in_front_at_the_press() {
+    // E1 in front at the summon; E2 in front when the hotkey brings the window back: E2 is the origin now.
+    let mut s = showing(Mode::History, EDITOR);
+    refocus_history(&mut s, Foreground::Other(EDITOR_2));
+    assert_eq!((s.shown(), s.origin()), (Some(Mode::History), Some(EDITOR_2)));
+    assert_eq!(s.handle(Event::Hidden { mode: Mode::History, restore: true }), vec![Effect::Hide(Hide::Restore(Some(EDITOR_2)))]);
+}
+
+#[test]
+fn req_287_cw_13_a_refocused_history_with_finaltools_or_nothing_in_front_has_no_origin() {
+    for fg in [Foreground::Ours(OURS), Foreground::None] {
+        let mut s = showing(Mode::History, EDITOR);
+        refocus_history(&mut s, fg);
+        assert_eq!((s.shown(), s.origin()), (Some(Mode::History), None));
+        // The focus is not handed back to E1 at the hide (REQ-287); a later re-focus with another program in front
+        // takes that one.
+        assert_eq!(s.handle(Event::Hidden { mode: Mode::History, restore: true }), vec![Effect::Hide(Hide::Restore(None))]);
+    }
+    let mut s = showing(Mode::History, EDITOR);
+    refocus_history(&mut s, Foreground::Ours(OURS));
+    refocus_history(&mut s, Foreground::Other(EDITOR_2));
+    assert_eq!(s.origin(), Some(EDITOR_2));
+}
+
+#[test]
+fn req_287_a_refocus_after_a_switch_takes_the_window_in_front_not_the_chains_origin() {
+    // The chain began with E1; the history, switched to, is later brought back with E2 in front.
+    let mut s = showing(Mode::Launcher, EDITOR);
+    switch_to(&mut s, Mode::History, OURS);
+    refocus_history(&mut s, Foreground::Other(EDITOR_2));
+    assert_eq!(s.origin(), Some(EDITOR_2));
+}
+
+#[test]
+fn req_02_the_launcher_keeps_01s_rule_when_summoned_again_with_finaltools_in_front() {
+    // The code owner confirmed 01's behaviour stays for the launcher: a window of FinalTools in front keeps the
+    // origin, where the history drops it.
+    let mut s = showing(Mode::Launcher, EDITOR);
+    s.handle(hotkey(Mode::Launcher, false));
+    s.handle(shown(Mode::Launcher, OURS));
+    assert_eq!(s.origin(), Some(EDITOR));
+    let mut s = showing(Mode::History, EDITOR);
+    refocus_history(&mut s, Foreground::Ours(OURS));
+    assert_eq!(s.origin(), None);
 }
 
 // ---- The vectors ----------------------------------------------------------------------------------------------
@@ -416,6 +532,7 @@ impl Desk {
 fn req_255_req_287_no_generated_sequence_shows_two_modes_or_takes_an_origin_of_finaltools() {
     let mut rng = Rng(0x02C1_1B0A_8D5E_2026);
     let mut switches = 0;
+    let (mut refused_switches, mut refocused, mut refused_refocus, mut relaunched) = (0, 0, [0; 2], 0);
     for _ in 0..2_000 {
         let mut d = Desk::new();
         for _ in 0..60 {
@@ -429,6 +546,43 @@ fn req_255_req_287_no_generated_sequence_shows_two_modes_or_takes_an_origin_of_f
                     let allowed = rng.chance(85);
                     d.event(Event::Hotkey { mode, focused, allowed });
                     d.event(Event::StepEnded);
+                    let after = (d.surface.shown(), d.surface.origin());
+                    match before.0 {
+                        // A switch the gate refused: the shown mode and the origin as they were (REQ-255, CW-14,
+                        // and the owner's ruling for the mirror case).
+                        Some(shown) if shown != mode && !allowed => {
+                            refused_switches += 1;
+                            assert_eq!(after, before, "a refused switch changed something\n{}", d.log.join("\n"));
+                        }
+                        // The shown mode's hotkey without the focus, refused: nothing moves (the code owner's ruling
+                        // of 2026-12-06, both modes).
+                        Some(shown) if shown == mode && !focused && !allowed => {
+                            refused_refocus[index(mode)] += 1;
+                            assert_eq!(after, before, "a refused re-focus changed something\n{}", d.log.join("\n"));
+                        }
+                        // The history brought back without a new summon: the origin is the window in front now
+                        // (REQ-248, REQ-287).
+                        Some(Mode::History) if mode == Mode::History && !focused && !d.refuse => {
+                            refocused += 1;
+                            let want = match d.foreground {
+                                Foreground::Other(w) => Some(w),
+                                Foreground::Ours(_) | Foreground::None => None,
+                            };
+                            assert_eq!(after, (Some(Mode::History), want), "a re-focus took the wrong origin\n{}", d.log.join("\n"));
+                        }
+                        // The launcher summoned again keeps 01's rule: a window of FinalTools in front keeps the
+                        // origin.
+                        Some(Mode::Launcher) if mode == Mode::Launcher && !focused && !d.refuse => {
+                            relaunched += 1;
+                            let want = match d.foreground {
+                                Foreground::Other(w) => Some(w),
+                                Foreground::Ours(_) => before.1,
+                                Foreground::None => None,
+                            };
+                            assert_eq!(after, (Some(Mode::Launcher), want), "a launcher summoned again took the wrong origin\n{}", d.log.join("\n"));
+                        }
+                        _ => {}
+                    }
                 }
                 2 => {
                     d.event(Event::Summon { mode: rng.mode() });
@@ -455,6 +609,10 @@ fn req_255_req_287_no_generated_sequence_shows_two_modes_or_takes_an_origin_of_f
     }
     // The run did reach the cases it is about.
     assert!(switches > 1_000, "only {switches} switches");
+    assert!(refused_switches > 1_000, "only {refused_switches} refused switches");
+    assert!(refocused > 1_000, "only {refocused} re-focused history windows");
+    assert!(relaunched > 1_000, "only {relaunched} launchers summoned again");
+    assert!(refused_refocus.iter().all(|n| *n > 300), "too few refused re-focuses: {refused_refocus:?}");
 }
 
 #[test]

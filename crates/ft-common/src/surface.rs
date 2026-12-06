@@ -9,6 +9,18 @@
 //! always the window in front before the first summon of a chain of switches (02's REQ-287, CP-15, CW-06),
 //! and it is cleared at hide.
 //!
+//! The summon gate (01's WIN-10, 02's WIN-204) decides three cases the same way ([`gate_heeded`]): a summon from
+//! hidden, a switch to the other mode, and the hotkey of the shown mode pressed while the window has no keyboard
+//! focus. Refused, nothing is shown, switched, hidden or brought to the front, and the origin stays (02's REQ-255,
+//! CW-14; the mirror case, the history shown and the launcher's hotkey refused, and the refused re-focus in both
+//! modes are the code owner's rulings of 2026-12-06). The hotkey of the shown mode with the focus is a hide, which
+//! the gate never stops.
+//!
+//! The hotkey of the shown history mode, pressed while the window has no keyboard focus, brings it back to the
+//! front without a new summon, and the origin becomes the window in front at that press, or none when that is a
+//! window of FinalTools or there is none (02's REQ-248, REQ-287, CW-12, CW-13). The launcher keeps 01's rule
+//! there: another program's window in front becomes the origin, a window of FinalTools keeps it.
+//!
 //! Each session (the launcher's, the history's) still decides on its own keys, its hotkey's toggle and its
 //! hides; the platform tells this machine what each session did (`Shown`, `Hidden`) and carries out what this
 //! machine answers. Events in, effects out; no operating-system call. `W` is the platform's window handle.
@@ -55,13 +67,12 @@ pub enum Input {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<W> {
     /// The hotkey of `mode` was pressed. `focused`: the window is shown and has the keyboard focus.
-    /// `allowed`: the summon gate's answer now (01's WIN-10, 02's WIN-204); it is heeded only while the window
-    /// is hidden.
+    /// `allowed`: the summon gate's answer now (01's WIN-10, 02's WIN-204); heeded where [`gate_heeded`] says.
     Hotkey { mode: Mode, focused: bool, allowed: bool },
     /// Summon `mode` without a toggle and without asking the gate: the program was started again (01's REQ-07).
     Summon { mode: Mode },
-    /// The session of `mode` shows the window; `foreground` is the foreground window just before it is brought
-    /// to the front.
+    /// The session of `mode` shows the window, or brings the window it shows back to the front (02's REQ-248);
+    /// `foreground` is the foreground window just before it is brought to the front.
     Shown { mode: Mode, foreground: Foreground<W> },
     /// The session of `mode` hides the window; `restore`: it asks for the focus to go back to the origin.
     Hidden { mode: Mode, restore: bool },
@@ -84,7 +95,7 @@ pub enum Hide<W> {
 pub enum Effect<W> {
     /// Hand `input` to the session of `mode`.
     Deliver { mode: Mode, input: Input },
-    /// The summon gate refused this press; nothing is shown.
+    /// The summon gate refused this press: nothing is shown, switched, hidden or brought to the front.
     Refused { mode: Mode },
     /// Hide the window.
     Hide(Hide<W>),
@@ -124,7 +135,7 @@ impl<W: Copy + PartialEq> Surface<W> {
         let mut out = Vec::new();
         match event {
             Event::Hotkey { mode, focused, allowed } => match self.shown {
-                None if !allowed => out.push(Effect::Refused { mode }),
+                _ if !allowed && gate_heeded(self.shown, mode, focused) => out.push(Effect::Refused { mode }),
                 Some(shown) if shown != mode => self.switch(shown, mode, &mut out),
                 _ => out.push(Effect::Deliver { mode, input: Input::Hotkey { focused } }),
             },
@@ -138,10 +149,9 @@ impl<W: Copy + PartialEq> Surface<W> {
                     self.switching = None;
                 } else {
                     match self.shown {
-                        None => self.origin = origin_of(foreground, None),
-                        // Summoned again while shown, without the focus: as the launcher has always done, a window
-                        // of another program in front now is the window to go back to (01's REQ-02).
-                        Some(shown) if shown == mode => self.origin = origin_of(foreground, self.origin),
+                        None => self.origin = origin_of(foreground),
+                        // Summoned again while shown, without the focus.
+                        Some(shown) if shown == mode => self.origin = origin_again(mode, foreground, self.origin),
                         // The other session showed without a switch: it takes the window, the shown one is told so.
                         Some(shown) => out.push(Effect::Deliver { mode: shown, input: Input::Replaced }),
                     }
@@ -178,12 +188,37 @@ impl<W: Copy + PartialEq> Surface<W> {
     }
 }
 
-/// The origin a summon takes from the foreground: another program's window, or none; a window of FinalTools
-/// leaves `kept`.
-fn origin_of<W>(foreground: Foreground<W>, kept: Option<W>) -> Option<W> {
+/// Whether the summon gate's answer counts for a press of `mode`'s hotkey while the window shows `shown`.
+pub fn gate_heeded(shown: Option<Mode>, mode: Mode, focused: bool) -> bool {
+    match shown {
+        // A summon (01's WIN-10, 02's WIN-204).
+        None => true,
+        // A switch: refused, the shown mode stays as it is (02's REQ-255, WIN-204, CW-14; from the history to the
+        // launcher, the code owner's ruling of 2026-12-06).
+        Some(shown) if shown != mode => true,
+        // The shown mode's own hotkey with the focus: a hide, never gated.
+        Some(_) if focused => false,
+        // The shown mode's own hotkey without the focus, a re-focus (02's REQ-248; 01's summon again): refused, the
+        // window stays as it is and is not brought to the front (the code owner's ruling of 2026-12-06, both modes).
+        Some(_) => true,
+    }
+}
+
+/// The origin a summon from hidden takes: another program's window in front, or none.
+fn origin_of<W>(foreground: Foreground<W>) -> Option<W> {
     match foreground {
-        Foreground::None => None,
-        Foreground::Ours(_) => kept,
+        Foreground::None | Foreground::Ours(_) => None,
         Foreground::Other(w) => Some(w),
+    }
+}
+
+/// The origin after `mode`, shown, is summoned again without the focus. The history takes the window in front
+/// now, or none when that is a window of FinalTools or there is none (02's REQ-248, REQ-287, CW-12, CW-13). The
+/// launcher keeps 01's rule (REQ-02): another program's window becomes the origin, a window of FinalTools keeps
+/// `kept`, and with no window in front there is none.
+fn origin_again<W>(mode: Mode, foreground: Foreground<W>, kept: Option<W>) -> Option<W> {
+    match (mode, &foreground) {
+        (Mode::Launcher, Foreground::Ours(_)) => kept,
+        _ => origin_of(foreground),
     }
 }
