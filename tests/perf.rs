@@ -950,6 +950,12 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
             std::thread::sleep(Duration::from_millis(6500));
             sample(&format!("history: shown and hidden again ({round} of 3), 6.5 s after the hide"), &m);
         }
+        if picture {
+            // Whether the picture's bytes stay with the clipboard's content: a text replaces it.
+            kit::copy_text("a text after the picture");
+            std::thread::sleep(Duration::from_millis(1500));
+            sample("history: a text copied after the picture, 1.5 s later", &m);
+        }
         kit::set_clipboard_units(saved.as_deref());
     }
     m.quit();
