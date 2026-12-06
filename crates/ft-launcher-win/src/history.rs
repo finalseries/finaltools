@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ft_clip_core::content::PathKind;
+use ft_clip_core::history::Readouts;
 use ft_clip_core::model::{Entry, ItemId, Kind, Measure, SourceId, Time, Zone};
 use ft_clip_core::search::{Caps, Cost, FastIndex, NameSource};
 use ft_clip_core::search::names::RowText;
@@ -87,6 +88,8 @@ pub struct HistoryMode {
     pub retired: Vec<JoinHandle<()>>,
     /// Test builds only: the next loss of activation does not hide the window (CW-12's scene).
     pub hold: bool,
+    /// REQ-298's readouts as of the last read.
+    pub readouts: Readouts,
 }
 
 impl HistoryMode {
@@ -102,6 +105,7 @@ impl HistoryMode {
             worker: None,
             retired: Vec::new(),
             hold: false,
+            readouts: Readouts::default(),
         }
     }
 
@@ -109,6 +113,7 @@ impl HistoryMode {
     pub fn load(&mut self) -> Vec<ItemInfo> {
         let Some(engine) = &self.engine else { return Vec::new() };
         let snap = engine.snapshot();
+        self.readouts = snap.readouts;
         self.entries = snap.pinned.iter().chain(&snap.normal).map(|e| (e.id(), e.clone())).collect();
         self.items = snap
             .pinned
@@ -400,6 +405,8 @@ impl HistoryMode {
         out.push_str(&format!("hselected\t{}\n", view.selected.map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("htop\t{}\n", view.top));
         out.push_str(&format!("hstatus\t{}\n", view.status.map_or("-", status_text)));
+        let r = self.readouts;
+        out.push_str(&format!("hreadouts\t{}\t{}\t{}\t{}\t{}\n", r.total, r.text, r.image, r.files, r.pinned));
         if let Some(p) = self.session.placement() {
             out.push_str(&format!(
                 "hplace\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",

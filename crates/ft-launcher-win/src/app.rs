@@ -12,9 +12,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
-use ft_clip_core::history::Refusal;
+use ft_clip_core::history::{Clear, Refusal};
+use ft_clip_core::model::Kind;
 use ft_clip_core::settings::ClipSettings;
 use ft_clip_win::engine::{Engine, EngineOptions};
+use ft_clip_win::ops::{Done, Op, Ops};
+use ft_clip_win::paste::Delivered;
 use ft_common::summon::{EqualHotkeys, Hotkeys};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
@@ -43,7 +46,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::dialogs::{ask_alias, modal_open, ours, pick_path, text_of, track_menu};
+use crate::dialogs::{ask_alias, ask_clear, modal_open, ours, pick_path, text_of, track_menu};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
@@ -66,12 +69,18 @@ const WM_HISTORY_CHANGED: u32 = WM_APP + 6;
 const WM_HISTORY_WORKER: u32 = WM_APP + 7;
 /// The clipboard history's engine has started, or could not.
 const WM_ENGINE_STARTED: u32 = WM_APP + 9;
+/// The history's command thread answered.
+const WM_HISTORY_OPS: u32 = WM_APP + 10;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
 /// Test builds only: a window of FinalTools comes to the front (CW-13); wParam 1 closes it again.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FRONT: u32 = WM_APP + 0x32;
+/// Test builds only: the next clipboard write of a take fails after the clipboard was emptied (the way CP-17
+/// asks the implementation to give; the clipboard thread's `WriteFault`).
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_WRITE_FAULT: u32 = WM_APP + 0x33;
 const HOTKEY_ID: i32 = 1;
 const HISTORY_HOTKEY_ID: i32 = 2;
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -165,6 +174,13 @@ struct App {
     start: Instant,
     /// Where the next item menu opens: at the pointer after a right-click, else under the selected row.
     menu_at_pointer: bool,
+    /// The history's commands, run in order off this thread (plan 1.6).
+    ops: Option<Ops>,
+    /// Tickets of the history's takes, counting up, and the one whose answer is awaited.
+    take_ticket: u64,
+    pending_take: Option<u64>,
+    /// The window the focus was handed back to at the history's last hide: where a paste goes (REQ-280, REQ-287).
+    handed: Option<HWND>,
     notice: String,
     detach_input_method: bool,
     #[cfg(feature = "desktop-tests")]
@@ -174,6 +190,12 @@ struct App {
     /// Test builds only: the window of FinalTools that CW-13 brings to the front.
     #[cfg(feature = "desktop-tests")]
     test_front: HWND,
+    /// Test builds only: CP-17's write fault, handed to the engine at its start.
+    #[cfg(feature = "desktop-tests")]
+    write_fault: ft_clip_win::WriteFault,
+    /// Test builds only: the clear dialog while it is open, by what it clears.
+    #[cfg(feature = "desktop-tests")]
+    dialog_open: Option<String>,
 }
 
 thread_local! {
@@ -334,6 +356,10 @@ pub fn run(opts: Options) -> i32 {
         surface: Surface::new(),
         start: Instant::now(),
         menu_at_pointer: false,
+        ops: None,
+        take_ticket: 0,
+        pending_take: None,
+        handed: None,
         notice: String::new(),
         detach_input_method: detach,
         #[cfg(feature = "desktop-tests")]
@@ -342,6 +368,10 @@ pub fn run(opts: Options) -> i32 {
         menu_open: None,
         #[cfg(feature = "desktop-tests")]
         test_front: HWND::default(),
+        #[cfg(feature = "desktop-tests")]
+        write_fault: ft_clip_win::WriteFault::default(),
+        #[cfg(feature = "desktop-tests")]
+        dialog_open: None,
     };
     APP.with(|c| *c.borrow_mut() = Some(app));
     // SAFETY: plain query on our window.
@@ -380,6 +410,9 @@ pub fn run(opts: Options) -> i32 {
     let app = app.map(|mut a| {
         if let Some(start) = a.engine_start.take() {
             let _ = start.thread.join();
+        }
+        if let Some(mut ops) = a.ops.take() {
+            ops.stop();
         }
         a.history.shutdown();
         a
@@ -424,6 +457,7 @@ fn drain_mailboxes() {
     if let Some(s) = clip {
         apply_clip_settings(s);
     }
+    drain_history_ops();
 }
 
 /// New settings, from the link or the settings file, applied without a restart (REQ-60). A hotkey equal to the
@@ -488,6 +522,8 @@ fn create_windows() -> Option<Handles> {
         let class = HSTRING::from(instance::CLASS);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            // Double clicks for the history's rows (REQ-276); the launcher still acts on each button release.
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: cursor,
@@ -847,8 +883,15 @@ fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) 
     let dir = data_dir.to_path_buf();
     let window = hwnd.0 as isize;
     let (tx, answer) = std::sync::mpsc::channel();
+    #[cfg(feature = "desktop-tests")]
+    let fault = with(|a| a.write_fault.clone());
     let thread = std::thread::Builder::new().name("clip-start".into()).spawn(move || {
-        let options = EngineOptions { settings, ..EngineOptions::default() };
+        #[cfg_attr(not(feature = "desktop-tests"), allow(unused_mut))]
+        let mut options = EngineOptions { settings, ..EngineOptions::default() };
+        #[cfg(feature = "desktop-tests")]
+        {
+            options.io.write_fault = fault;
+        }
         let _ = tx.send(Engine::start(&dir, options));
         // SAFETY: posting a message with no pointers in it; a window that is gone makes the call fail.
         unsafe {
@@ -892,9 +935,14 @@ fn attach_engine() {
     }
     engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
     let remembered = engine.remembered();
+    let ops = Ops::start(engine.clone(), (handles().hwnd.0 as isize, WM_HISTORY_OPS));
+    if ops.is_none() {
+        log("clipboard history: the command thread could not be started; takes and changes are refused");
+    }
     with(|a| {
         a.history.session = history_session(a.session.settings(), &a.clip, &a.monitors, remembered);
         a.history.engine = Some(engine);
+        a.ops = ops;
     });
 }
 
@@ -1001,6 +1049,8 @@ fn apply_history(effect: clip::Effect) {
     let h = handles();
     match effect {
         clip::Effect::Show { placement, .. } => {
+            // A take of an earlier showing that is still unanswered is no longer this window's (REQ-282).
+            with(|a| a.pending_take = None);
             surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
             with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
             set_text("");
@@ -1029,7 +1079,11 @@ fn apply_history(effect: clip::Effect) {
             }
         }
         clip::Effect::Hide { restore_origin } => {
-            with(|a| a.history.release());
+            // The surface forgets the origin as it hides; a paste that follows goes to it (REQ-280, REQ-287).
+            with(|a| {
+                a.handed = if restore_origin { a.surface.origin() } else { None };
+                a.history.release();
+            });
             surface_step(surface::Event::Hidden { mode: Mode::History, restore: restore_origin }, None);
             // Hidden, not switched: the renderer lets go of what the history's frames used (PERF-208).
             if with(|a| a.surface.shown().is_none()).unwrap_or(false) {
@@ -1063,10 +1117,185 @@ fn apply_history(effect: clip::Effect) {
             }
         }
         clip::Effect::Notify(n) => show_notice(&history_notice_text(&n)),
-        // Taking, pinning, deleting, clearing and the menus are not part of this build: no key or click that
-        // leads to them is passed to the session.
-        other => log(&format!("history: {other:?} is not part of this build; ignored")),
+        clip::Effect::Take { id, mode } => {
+            let queued = with(|a| {
+                a.take_ticket += 1;
+                let ticket = a.take_ticket;
+                a.pending_take = Some(ticket);
+                a.ops.as_ref().is_some_and(|o| o.send(Op::Take { ticket, id, mode }))
+            })
+            .unwrap_or(false);
+            if !queued {
+                with(|a| a.pending_take = None);
+                history_dispatch(clip::Event::TakeDone(Err(Refusal::StoreFailed)));
+            }
+        }
+        clip::Effect::Paste | clip::Effect::Settle => {
+            let paste = matches!(effect, clip::Effect::Paste);
+            let origin = with(|a| a.handed.take()).flatten().map(|w| w.0 as isize);
+            trace(|| format!("take written: {} toward the origin {}", if paste { "paste" } else { "settle" }, origin.unwrap_or(0)));
+            if !send_op(Op::Deliver { origin, paste }) && paste {
+                history_dispatch(clip::Event::Pasted { sent: false });
+            }
+        }
+        clip::Effect::Pin(id) => change(Op::Pin(id)),
+        clip::Effect::Unpin(id) => change(Op::Unpin(id)),
+        clip::Effect::Delete(id) => change(Op::Delete(id)),
+        clip::Effect::Clear(c) => change(Op::Clear(c)),
+        clip::Effect::ShowItemMenu { id, items } => {
+            let labels: Vec<String> = items.iter().map(|i| history_item_label(*i)).collect();
+            let at = history_menu_point();
+            match show_menu(&labels, at) {
+                Some(i) => history_dispatch(clip::Event::MenuChosen { id, item: items[i] }),
+                None => history_dispatch(clip::Event::MenuClosed),
+            }
+            after_history_modal();
+        }
+        clip::Effect::ShowWindowMenu(scopes) => {
+            let labels: Vec<String> = scopes.iter().map(|k| clear_label(*k).to_string()).collect();
+            let at = history_menu_point();
+            match show_menu(&labels, at) {
+                Some(i) => history_dispatch(clip::Event::WindowMenuChosen(scopes[i])),
+                None => history_dispatch(clip::Event::MenuClosed),
+            }
+            after_history_modal();
+        }
+        clip::Effect::AskClear(scope) => {
+            let (dpi, font) = with(|a| (a.font_dpi, a.font)).unwrap_or((96, HFONT::default()));
+            let what = clear_question(scope);
+            #[cfg(feature = "desktop-tests")]
+            {
+                with(|a| a.dialog_open = Some(clear_label(scope).to_string()));
+                write_test_state();
+            }
+            let answer = ask_clear(h.hwnd, what, dpi, font);
+            #[cfg(feature = "desktop-tests")]
+            with(|a| a.dialog_open = None);
+            history_dispatch(clip::Event::ClearAnswered(answer.map(|pinned_too| Clear { kind: scope, pinned_too })));
+            after_history_modal();
+        }
     }
+}
+
+/// Queues a command for the history's command thread; false when there is none.
+fn send_op(op: Op) -> bool {
+    with(|a| a.ops.as_ref().is_some_and(|o| o.send(op))).unwrap_or(false)
+}
+
+/// A pin, unpin, delete or clear; refused at once when it cannot be queued.
+fn change(op: Op) {
+    if !send_op(op) {
+        history_dispatch(clip::Event::Refused(Refusal::StoreFailed));
+    }
+}
+
+/// The command thread's answers: a take's outcome, a refused change, the paste's fate.
+fn drain_history_ops() {
+    let Some(answers) = with(|a| a.ops.as_ref().map(Ops::answers).unwrap_or_default()) else { return };
+    for answer in answers {
+        match answer {
+            Done::Take { ticket, reply } => {
+                let current = with(|a| {
+                    let current = a.pending_take == Some(ticket);
+                    if current {
+                        a.pending_take = None;
+                    }
+                    current
+                })
+                .unwrap_or(false);
+                trace(|| format!("take {ticket} answered: written {}, current {current}", reply.result.is_ok()));
+                if current {
+                    history_dispatch(clip::Event::TakeDone(reply.result));
+                }
+            }
+            Done::Changed(Ok(())) => {}
+            Done::Changed(Err(r)) => history_dispatch(clip::Event::Refused(r)),
+            Done::Delivered { paste, outcome } => {
+                trace(|| format!("delivered: paste {paste}, {outcome:?}"));
+                if paste {
+                    history_dispatch(clip::Event::Pasted { sent: outcome == Delivered::Sent });
+                }
+            }
+        }
+    }
+}
+
+/// After a menu or the clear dialog of the history: back to the search box, or hidden when the user went to
+/// another application meanwhile (REQ-252).
+fn after_history_modal() {
+    let h = handles();
+    if !history_shown() || !with(|a| a.history.session.visible()).unwrap_or(false) {
+        return;
+    }
+    // SAFETY: plain queries and focusing our own control.
+    unsafe {
+        if ours(GetForegroundWindow()) {
+            let _ = SetFocus(Some(h.edit));
+        } else {
+            history_dispatch(clip::Event::Deactivated);
+        }
+    }
+}
+
+/// An item menu entry with the key that does the same beside it (REQ-276, REQ-277).
+fn history_item_label(item: clip::MenuItem) -> String {
+    let name = match item {
+        clip::MenuItem::Paste => "粘贴",
+        clip::MenuItem::CopyOnly => "仅复制",
+        clip::MenuItem::Pin => "置顶",
+        clip::MenuItem::Unpin => "取消置顶",
+        clip::MenuItem::Delete => "删除",
+    };
+    format!("{name}\t{}", item.key_label())
+}
+
+/// The window menu's clear commands (REQ-292).
+fn clear_label(scope: Option<Kind>) -> &'static str {
+    match scope {
+        None => "清空全部",
+        Some(Kind::Text) => "清空文本",
+        Some(Kind::Image) => "清空图片",
+        Some(Kind::Files) => "清空文件",
+    }
+}
+
+/// What the clear dialog asks (REQ-292, REQ-293).
+fn clear_question(scope: Option<Kind>) -> &'static str {
+    match scope {
+        None => "清空全部历史项",
+        Some(Kind::Text) => "清空全部文本项",
+        Some(Kind::Image) => "清空全部图片项",
+        Some(Kind::Files) => "清空全部文件项",
+    }
+}
+
+/// Where a history menu opens: at the pointer after a right-click, else under the highlighted row, or under the
+/// search box when no row is highlighted.
+fn history_menu_point() -> POINT {
+    let h = handles();
+    let (at_pointer, spot) = with(|a| {
+        let l = a.history.session.layout()?;
+        let v = a.history.session.view();
+        let spot = match v.selected.filter(|s| *s >= v.top && *s < v.top + l.rows as usize) {
+            Some(s) => {
+                let r = l.row((s - v.top) as u32);
+                POINT { x: r.left + l.dpi.px(48), y: r.bottom }
+            }
+            None => POINT { x: l.search_box.left, y: l.search_box.bottom },
+        };
+        Some((a.menu_at_pointer, spot))
+    })
+    .flatten()
+    .unwrap_or((true, POINT::default()));
+    if at_pointer {
+        return pointer();
+    }
+    let mut pt = spot;
+    // SAFETY: converting a point of our own window.
+    unsafe {
+        let _ = ClientToScreen(h.hwnd, &mut pt);
+    }
+    pt
 }
 
 fn history_notice_text(n: &clip::Notice) -> String {
@@ -1164,42 +1393,37 @@ fn drain_history_worker() {
     }
 }
 
-/// The keys the history window acts on (REQ-253, REQ-269, REQ-272, REQ-274). Taking, pinning, deleting and the
-/// menus are not part of this build: their keys are kept from the search box and do nothing.
+/// The keys the history window acts on (plan 1.6; REQ-253, REQ-269, REQ-272, REQ-274 to REQ-278). None of them
+/// is a single key that edits the search box (REQ-277). Alt is not part of a chord: Enter with Alt still held
+/// from the summon takes as Enter does (REQ-284), so the session sees it without Alt.
 fn pre_translate_history(msg: &MSG) -> bool {
     let h = handles();
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
     let mods = clip::Mods { ctrl: key_down(VK_CONTROL.0), shift: key_down(VK_SHIFT.0), alt: false };
-    match msg.message {
-        WM_KEYDOWN => {
-            let key = match vk {
-                VK_UP => Some(clip::Key::Up),
-                VK_DOWN => Some(clip::Key::Down),
-                VK_ESCAPE => Some(clip::Key::Escape),
-                VK_TAB => Some(clip::Key::Tab),
-                VK_RETURN => None,
-                _ => {
-                    // Ctrl+P, Ctrl+D, Ctrl+M and the menu key are the next phase's.
-                    let ctrl_letter = mods.ctrl && b"PDM".iter().any(|c| vk.0 == u16::from(*c));
-                    return ctrl_letter || vk == VK_APPS;
-                }
-            };
-            let composing = composing(h.edit);
-            match key {
-                Some(key) => {
-                    history_dispatch(clip::Event::Key { key, mods, composing });
-                    !composing
-                }
-                // Enter: the take is the next phase's; the key is kept from the box unless the input method
-                // takes it (REQ-272).
-                None => !composing,
-            }
-        }
-        WM_CHAR => msg.wParam.0 == 0x09,
-        WM_KEYUP => vk == VK_APPS,
-        WM_SYSKEYDOWN | WM_SYSKEYUP => vk == VK_F10,
-        _ => false,
+    let key = match (msg.message, vk) {
+        (WM_KEYDOWN, VK_UP) => Some(clip::Key::Up),
+        (WM_KEYDOWN, VK_DOWN) => Some(clip::Key::Down),
+        (WM_KEYDOWN, VK_ESCAPE) => Some(clip::Key::Escape),
+        (WM_KEYDOWN, VK_TAB) => Some(clip::Key::Tab),
+        (WM_KEYDOWN | WM_SYSKEYDOWN, VK_RETURN) => Some(clip::Key::Enter),
+        (WM_KEYDOWN, VK_APPS) => Some(clip::Key::Apps),
+        (WM_SYSKEYDOWN, VK_F10) => Some(clip::Key::F10),
+        (WM_KEYDOWN, _) if mods.ctrl && vk.0 == u16::from(b'P') => Some(clip::Key::P),
+        (WM_KEYDOWN, _) if mods.ctrl && vk.0 == u16::from(b'D') => Some(clip::Key::D),
+        (WM_KEYDOWN, _) if mods.ctrl && vk.0 == u16::from(b'M') => Some(clip::Key::M),
+        // Tab's character, and the releases that would open the system menu or a context menu.
+        (WM_CHAR, _) => return msg.wParam.0 == 0x09,
+        (WM_KEYUP, VK_APPS) | (WM_SYSKEYUP, VK_F10) => return true,
+        _ => None,
+    };
+    let Some(key) = key else { return false };
+    let composing = composing(h.edit);
+    if matches!(key, clip::Key::Apps | clip::Key::F10 | clip::Key::M) {
+        with(|a| a.menu_at_pointer = false);
     }
+    history_dispatch(clip::Event::Key { key, mods, composing });
+    // During composition the input method keeps its keys (REQ-272).
+    !composing
 }
 
 /// A click in the history window: a filter chip, or a row (REQ-269, REQ-273).
@@ -1219,6 +1443,23 @@ fn history_click(lp: LPARAM) {
     } else if let Some(r) = row {
         history_dispatch(clip::Event::RowClicked(r));
     }
+}
+
+/// The row under a mouse message's point, if any.
+fn history_row_at(lp: LPARAM) -> Option<usize> {
+    let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, client_y(lp));
+    with(|a| {
+        let l = a.history.session.layout()?;
+        let v = a.history.session.view();
+        l.row_at(x, y).map(|s| v.top + s as usize).filter(|r| *r < v.rows.len())
+    })
+    .flatten()
+}
+
+/// The window menu, as Ctrl+M opens it.
+fn history_window_menu() {
+    let composing = composing(handles().edit);
+    history_dispatch(clip::Event::Key { key: clip::WINDOW_MENU_KEY.0, mods: clip::WINDOW_MENU_KEY.1, composing });
 }
 
 /// The wheel over the preview pane scrolls its text or path list (REQ-263).
@@ -1298,7 +1539,8 @@ fn test_front(close: bool) {
 fn show_menu(labels: &[String], at: POINT) -> Option<usize> {
     #[cfg(feature = "desktop-tests")]
     {
-        with(|a| a.menu_open = Some(labels.to_vec()));
+        // A label's key, after a tab, is written after two spaces: a tab separates the labels.
+        with(|a| a.menu_open = Some(labels.iter().map(|l| l.replace('\t', "  ")).collect()));
         write_test_state();
     }
     let chosen = track_menu(handles().hwnd, labels, at);
@@ -1931,8 +2173,27 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(if pt.y < px(dpi, INPUT_HEIGHT_DIP) { HTCAPTION as isize } else { HTCLIENT as isize }))
         }
         WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_CONTEXTMENU | WM_RBUTTONDOWN => Some(LRESULT(0)),
-        // The history's item and window menus are the next phase's.
-        WM_NCRBUTTONUP | WM_RBUTTONUP if history_shown() => Some(LRESULT(0)),
+        // A right-click on a row opens its item menu (REQ-276); anywhere else in the window, the window menu.
+        WM_RBUTTONUP if history_shown() => {
+            with(|a| a.menu_at_pointer = true);
+            match history_row_at(lp) {
+                Some(r) => history_dispatch(clip::Event::RowMenu(r)),
+                None => history_window_menu(),
+            }
+            Some(LRESULT(0))
+        }
+        WM_NCRBUTTONUP if history_shown() => {
+            with(|a| a.menu_at_pointer = true);
+            history_window_menu();
+            Some(LRESULT(0))
+        }
+        // A double click on a row takes it as Enter does (REQ-276).
+        WM_LBUTTONDBLCLK if history_shown() => {
+            if let Some(r) = history_row_at(lp) {
+                history_dispatch(clip::Event::RowDoubleClicked(r));
+            }
+            Some(LRESULT(0))
+        }
         WM_NCRBUTTONUP => {
             with(|a| a.menu_at_pointer = true);
             dispatch(Event::WindowMenu);
@@ -2048,6 +2309,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_history_worker();
             Some(LRESULT(0))
         }
+        WM_HISTORY_OPS => {
+            drain_history_ops();
+            Some(LRESULT(0))
+        }
         WM_ENGINE_STARTED => {
             with(|a| {
                 if let Some(start) = a.engine_start.as_mut() {
@@ -2065,6 +2330,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         #[cfg(feature = "desktop-tests")]
         WM_TEST_FRONT => {
             test_front(wp.0 == 1);
+            Some(LRESULT(1))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_WRITE_FAULT => {
+            with(|a| a.write_fault.fail_next_at(0));
             Some(LRESULT(1))
         }
         WM_CLOSE => {
@@ -2220,6 +2490,9 @@ fn write_test_state() {
         }
         if let Some(m) = &a.menu_open {
             out.push_str(&format!("menu\t{}\n", m.join("\t")));
+        }
+        if let Some(d) = &a.dialog_open {
+            out.push_str(&format!("dialog\tclear\t{d}\n"));
         }
         if !a.notice.is_empty() {
             out.push_str(&format!("notice\t{}\n", a.notice));

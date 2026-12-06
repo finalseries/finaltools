@@ -14,6 +14,10 @@ use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
     SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::Controls::BST_CHECKED;
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsDialogMessageW, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, HMENU, WM_COMMAND, WS_TABSTOP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage,
@@ -109,6 +113,11 @@ unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CLOSE => {
             PROMPT_DONE.with(|d| d.set(Some(false)));
+            return LRESULT(0);
+        }
+        // The clear dialog's buttons; Enter and Esc arrive here the same way (`IsDialogMessageW`).
+        WM_COMMAND if matches!(wp.0 & 0xFFFF, ID_OK | ID_CANCEL) => {
+            PROMPT_DONE.with(|d| d.set(Some(wp.0 & 0xFFFF == ID_OK)));
             return LRESULT(0);
         }
         _ => {}
@@ -229,6 +238,79 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         let text = text_of(edit);
         let alias = text.trim().to_string();
         (confirmed && !alias.is_empty()).then_some(alias)
+    }
+}
+
+const ID_OK: usize = 1;
+const ID_CANCEL: usize = 2;
+const ID_PINNED_TOO: usize = 3;
+
+/// The clear dialog (REQ-292, REQ-293; plan 1.6): what is cleared, the check box 同时移除置顶项 (off, and
+/// focused so Space ticks it), 清空 and 取消. Enter confirms unless 取消 has the focus; Esc cancels, and so does
+/// activating another application. `scope` names what is cleared. `Some(pinned_too)` when confirmed.
+pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool> {
+    let _modal = Modal::enter();
+    let px = |dip: i32| dip * dpi as i32 / 96;
+    // SAFETY: windows created, run and destroyed here; every string outlives its call.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        register_prompt_class(instance);
+        let mut owner_rect = RECT::default();
+        let _ = GetWindowRect(owner, &mut owner_rect);
+        let (w, h) = (px(380), px(156));
+        let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
+        let dialog = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            &HSTRING::from(PROMPT_CLASS),
+            w!("清空剪贴板历史"),
+            WS_POPUP | WS_BORDER,
+            x,
+            owner_rect.top + px(56),
+            w,
+            h,
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+        let _guard = DestroyOnDrop(dialog);
+        let child = |class: PCWSTR, text: &HSTRING, style: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: usize| {
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, text, WS_CHILD | WS_VISIBLE | style, x, y, cw, ch, Some(dialog), Some(HMENU(id as *mut _)), Some(instance), None).ok()
+        };
+        let label = HSTRING::from(format!("{scope}？置顶的条目默认保留。"));
+        let label_w = child(w!("STATIC"), &label, WINDOW_STYLE(0), px(12), px(12), w - px(24), px(28), 0);
+        let check = child(w!("BUTTON"), &HSTRING::from("同时移除置顶项"), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(48), w - px(24), px(28), ID_PINNED_TOO)?;
+        let ok = child(w!("BUTTON"), &HSTRING::from("清空"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);
+        let cancel = child(w!("BUTTON"), &HSTRING::from("取消"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL);
+        for c in [label_w, Some(check), ok, cancel].into_iter().flatten() {
+            SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+        PROMPT_DONE.with(|d| d.set(None));
+        let _ = ShowWindow(dialog, SW_SHOW);
+        let _ = SetForegroundWindow(dialog);
+        let _ = SetFocus(Some(check));
+        let mut msg = MSG::default();
+        let confirmed = loop {
+            if let Some(done) = PROMPT_DONE.with(|d| d.get()) {
+                break done;
+            }
+            let r = GetMessageW(&mut msg, None, 0, 0).0;
+            if r <= 0 {
+                if r == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break false;
+            }
+            // Tab, Space, Enter and Esc as in a dialog box.
+            if IsDialogMessageW(dialog, &msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        };
+        let pinned_too = SendMessageW(check, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize;
+        confirmed.then_some(pinned_too)
     }
 }
 
