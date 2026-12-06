@@ -407,6 +407,11 @@ impl FileStore {
         })
     }
 
+    /// Whether a text item's content is kept in a blob file of its own rather than in the log (1.3).
+    pub fn text_in_blob(&self, id: ItemId) -> bool {
+        self.ledger.get(id).is_some_and(|l| matches!(l.body, Where::TextBlob { .. }))
+    }
+
     /// An item's content, checked.
     pub fn content(&self, id: ItemId) -> Result<Content, Unavailable> {
         match self.ledger.get(id).ok_or(Unavailable)?.body {

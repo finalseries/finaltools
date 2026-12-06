@@ -237,10 +237,11 @@ impl HistoryMode {
         parts.join("  ·  ")
     }
 
-    /// The worker's preview of `id`: shown when it is still the item the preview wants.
-    pub fn preview_read(&mut self, id: ItemId, preview: Preview) {
+    /// The worker's preview of `id`: shown when it is still the item the preview wants. True when the preview
+    /// found a text damaged: the engine has removed it, and the user is to be told (REQ-243).
+    pub fn preview_read(&mut self, id: ItemId, preview: Preview) -> bool {
         if self.preview.as_ref().map(|(p, _)| *p) != Some(id) {
-            return;
+            return false;
         }
         let mut info = self.info(id);
         let kind = self.entries.get(&id).map(|e| e.kind());
@@ -269,9 +270,19 @@ impl HistoryMode {
                 }
                 Doc::Lines { info, body, pieces, first: 0, offset: 0.0 }
             }
-            Preview::Unavailable => Doc::Unavailable { info, text: if kind == Some(Kind::Image) { "图片不可用" } else { "内容不可用" } },
+            Preview::Unavailable => {
+                // The row read again: an image found damaged here shows 图片不可用 in its row too (REQ-243).
+                self.summaries.remove(&id);
+                Doc::Unavailable { info, text: if kind == Some(Kind::Image) { "图片不可用" } else { "内容不可用" } }
+            }
+            Preview::Damaged => {
+                self.preview = None;
+                self.summaries.remove(&id);
+                return true;
+            }
         };
         self.preview = Some((id, doc));
+        false
     }
 
     /// Scrolls the text or path list of the preview by `delta` DIP (down when positive), never before the first

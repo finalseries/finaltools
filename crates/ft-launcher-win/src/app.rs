@@ -1148,7 +1148,9 @@ fn drain_history_worker() {
         match answer {
             Answer::Found { generation, hits } => history_dispatch(clip::Event::Found { generation, hits }),
             Answer::Preview { id, preview } => {
-                with(|a| a.history.preview_read(id, preview));
+                if with(|a| a.history.preview_read(id, preview)) == Some(true) {
+                    history_dispatch(clip::Event::Refused(Refusal::TextDamaged));
+                }
                 redraw = true;
             }
         }

@@ -116,7 +116,11 @@ pub enum Preview {
     Image { shown: ImageBody, width: u32, height: u32 },
     /// Every path, what it was when copied, and whether it exists now (REQ-245).
     Files(Vec<(FilePath, bool)>),
+    /// An image whose pixels are missing or damaged; it stays in the history (REQ-243).
     Unavailable,
+    /// A text whose kept content was found unreadable. The engine has removed it as a delete would (REQ-243);
+    /// the user is to be told that its content is damaged.
+    Damaged,
 }
 
 /// The history as the user sees it at one instant (REQ-227, REQ-234, REQ-298).
@@ -172,6 +176,7 @@ impl Engine {
             names: Names::default(),
             changed: false,
             windows: Vec::new(),
+            summaries: HashMap::new(),
         };
         let thread = std::thread::Builder::new()
             .name("clip-engine".into())
@@ -359,6 +364,10 @@ struct Core {
     changed: bool,
     /// Windows told of every change by a posted message: (window, message).
     windows: Vec<(isize, u32)>,
+    /// The row summaries of texts kept in blob files, made from the content while it was in hand: at the copy,
+    /// or at the first read. A blob found damaged later still shows its summary until a preview or a take finds
+    /// it (REQ-243, CI-09). An entry leaves with its item.
+    summaries: HashMap<ItemId, RowText>,
 }
 
 /// The store as the history sees it from the engine: the file store, plus the rendering of a taken image
@@ -367,6 +376,7 @@ struct Kept<'a> {
     store: &'a mut FileStore,
     io: &'a Io,
     changed: &'a mut bool,
+    summaries: &'a mut HashMap<ItemId, RowText>,
 }
 
 impl Store for Kept<'_> {
@@ -381,6 +391,9 @@ impl Store for Kept<'_> {
             }
         }
         *self.changed = true;
+        for id in &change.removed {
+            self.summaries.remove(id);
+        }
         self.store.record(change, content)
     }
 
@@ -462,7 +475,21 @@ impl Core {
     fn summary(&mut self, id: ItemId) -> RowSummary {
         let Some(kind) = self.store.kind(id) else { return RowSummary::Unavailable };
         match kind {
-            Kind::Text => self.store.text(id).map_or(RowSummary::Unavailable, |t| RowSummary::Text(text_row(t.units(), &[]))),
+            Kind::Text => {
+                if let Some(row) = self.summaries.get(&id) {
+                    return RowSummary::Text(row.clone());
+                }
+                match self.store.text(id) {
+                    Ok(t) => {
+                        let row = text_row(t.units(), &[]);
+                        if self.store.text_in_blob(id) {
+                            self.summaries.insert(id, row.clone());
+                        }
+                        RowSummary::Text(row)
+                    }
+                    Err(_) => RowSummary::Unavailable,
+                }
+            }
             Kind::Files => match self.store.files(id) {
                 Ok(f) => match f.paths().first() {
                     Some(first) => RowSummary::Files { name: files_row(f.paths(), None), first: first.kind, paths: f.paths().len() },
@@ -492,20 +519,26 @@ impl Core {
                 let exist = paths::exist(&names);
                 Preview::Files(f.paths().iter().cloned().zip(exist).collect())
             }
-            Err(_) => {
-                if self.store.kind(id) == Some(Kind::Image) {
-                    self.store.check_image(id);
+            Err(_) => match self.store.kind(id) {
+                // REQ-243: found now, so it goes, as a delete removes it.
+                Some(Kind::Text) => {
+                    let _ = self.with_store(|h, s, now| h.text_damaged(id, now, s));
+                    Preview::Damaged
                 }
-                Preview::Unavailable
-            }
+                Some(Kind::Image) => {
+                    self.store.check_image(id);
+                    Preview::Unavailable
+                }
+                _ => Preview::Unavailable,
+            },
         }
     }
 
     /// Runs `f` on the history with the store, at the clock's time.
     fn with_store<R>(&mut self, f: impl FnOnce(&mut History, &mut Kept<'_>, Time) -> R) -> R {
         let now = self.clock.now();
-        let Core { history, store, io, changed, .. } = self;
-        let mut kept = Kept { store, io, changed };
+        let Core { history, store, io, changed, summaries, .. } = self;
+        let mut kept = Kept { store, io, changed, summaries };
         f(history, &mut kept, now)
     }
 
@@ -567,7 +600,13 @@ impl Core {
             Origin::FinalTools => self.intern(FINALTOOLS),
         };
         let admitted = Admitted { content: &content, source };
-        self.with_store(|h, s, now| h.collect(&admitted, now, s))
+        let decision = self.with_store(|h, s, now| h.collect(&admitted, now, s));
+        if let (Decision::Added(id), Content::Text(t)) = (decision, &content) {
+            if self.store.text_in_blob(id) {
+                self.summaries.insert(id, text_row(t.units(), &[]));
+            }
+        }
+        decision
     }
 
     fn snapshot(&mut self) -> Snapshot {
