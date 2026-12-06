@@ -1164,7 +1164,9 @@ fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize, log: &Path,
         hide_t.push(ms(hidden));
         let taken = order.remove(row);
         order.insert(0, taken);
-        std::thread::sleep(Duration::from_millis(300));
+        // With the traces on, long enough for the launcher's clipboard watcher (300 ms after the write) to end
+        // and its lines to reach the log, so they land in this sample's record.
+        std::thread::sleep(Duration::from_millis(if traces.is_some() { 700 } else { 300 }));
         if let (Some(f), Some(t)) = (records.as_mut(), &traces) {
             use std::io::Write;
             let outcome = if paste_t.last().is_some_and(|p| p.is_finite()) { "pasted".to_string() } else { format!("MISS, the editor holds {} characters", desk.editor_text().chars().count()) };

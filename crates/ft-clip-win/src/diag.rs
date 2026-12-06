@@ -47,6 +47,73 @@ pub(crate) fn refused(why: &str) {
     line(|| format!("diag: thread clip-io was refused the clipboard for {why} at {:.6}; open by {}", now(), open_by()));
 }
 
+/// How long the watcher looks after a take's write.
+const WATCH: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// After a take's write closed the clipboard: a thread that spins on `GetOpenClipboardWindow` for [`WATCH`],
+/// without sleeping, so a hold of a few microseconds is seen, and then writes one line per hold it saw (the
+/// holder's window, pid, executable and class; first and last seen, in ms after the write closed; how many
+/// polls saw it) and one line for the take. It only looks: what it records does not depend on the paste, and
+/// it costs one core for its time, in a diagnosing build only.
+pub(crate) fn watch_after_write() {
+    if !on() {
+        return;
+    }
+    let closed = now();
+    let start = std::time::Instant::now();
+    let _ = std::thread::Builder::new().name("clip-watch".into()).spawn(move || {
+        struct Hold {
+            hwnd: usize,
+            who: String,
+            first: f64,
+            last: f64,
+            polls: u32,
+        }
+        let mut holds: Vec<Hold> = Vec::new();
+        let mut current: Option<Hold> = None;
+        let mut polls = 0u64;
+        while start.elapsed() < WATCH {
+            // SAFETY: a plain query.
+            let h = unsafe { GetOpenClipboardWindow() }.ok().filter(|h| !h.is_invalid());
+            let t = start.elapsed().as_secs_f64() * 1000.0;
+            polls += 1;
+            match (h, current.as_mut()) {
+                (Some(h), Some(c)) if c.hwnd == h.0 as usize => {
+                    c.last = t;
+                    c.polls += 1;
+                }
+                (h, _) => {
+                    holds.extend(current.take());
+                    current = h.map(|h| Hold { hwnd: h.0 as usize, who: holder(h), first: t, last: t, polls: 1 });
+                }
+            }
+        }
+        holds.extend(current.take());
+        for h in &holds {
+            log(&format!(
+                "diag: watch: hold by {} from +{:.3} to +{:.3} ms after the take's write ({} polls)",
+                h.who, h.first, h.last, h.polls
+            ));
+        }
+        log(&format!(
+            "diag: watch: the take's write closed at {closed:.6}; {} holds in {} ms, {polls} polls",
+            holds.len(),
+            WATCH.as_millis()
+        ));
+    });
+}
+
+/// A holder of the clipboard: its window and class, process id and executable's file name.
+fn holder(h: HWND) -> String {
+    let mut pid = 0u32;
+    // SAFETY: a plain query on a handle that may be stale.
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let exe = crate::source::image_path(pid)
+        .and_then(|p| std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "?".into());
+    format!("{} pid {pid} {exe}", window(h))
+}
+
 /// The foreground window, its thread's active, focus and capture windows and flags, the clipboard's sequence
 /// number and the window holding it open, if any.
 pub(crate) fn foreground_state() -> String {

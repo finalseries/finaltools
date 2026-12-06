@@ -765,6 +765,9 @@ impl IoWindow {
         };
         // Every path above has closed the clipboard; what ran after the close takes microseconds.
         crate::diag::held(why, from);
+        if why == "a take's write" {
+            crate::diag::watch_after_write();
+        }
         let _ = w.reply.send(outcome);
     }
 
