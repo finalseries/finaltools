@@ -2645,6 +2645,44 @@ mod history_actions {
         assert!(l.alive());
     }
 
+    /// CI-09 and CI-10 across a restart (REQ-243): L's own file is damaged while the program is not running.
+    /// After the start L is listed with the summary it had, kept in its record, and no notice shows. The preview
+    /// then finds the damage, and the notice and the removal follow as in CI-10.
+    #[test]
+    fn ci_09_ci_10_a_long_text_damaged_while_the_program_was_stopped() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("ci09r");
+        let l = start(&setup);
+        let long = format!("CI09R {}", "长文本".repeat(2_000));
+        copy_all(&[&long, "c"]);
+        desk.focus_editor();
+        let s = rows_now(&l, "two rows", 2);
+        let summary = s.hrows[1].text.clone();
+        assert!(summary.starts_with("CI09R 长文本"), "{summary}");
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.quit();
+        let txt = blob_files(&setup, "txt");
+        assert_eq!(txt.len(), 1, "L's own file");
+        damage(&txt[0], 100);
+        let l = start(&setup);
+        let seq = set_private_clipboard();
+        desk.focus_editor();
+        let s = rows_now(&l, "two rows after the restart", 2);
+        assert_eq!(s.hselected, Some(0), "the highlight on c");
+        assert_eq!(s.hrows[1].text, summary, "CI-09 after a restart: the summary it had");
+        assert_eq!(s.hreadouts[0], 2);
+        assert_eq!(s.notice, None, "no notice before the damage is found");
+        press(VK_DOWN);
+        l.wait_notice("CI-10 after a restart: notice", "已损坏");
+        l.wait("L gone", |t| row_texts(t) == vec!["c"] && t.hreadouts.first() == Some(&1));
+        assert!(l.shown(), "the window stays");
+        assert!(private_clipboard_kept(seq), "the clipboard is unchanged");
+        assert_eq!(desk.editor_text(), "", "E1 unchanged");
+    }
+
     // ---------------------------------------------------------------------------------------- 4.10 zones
 
     /// CT-01 to CT-10 (REQ-288 to REQ-295), in order: pin, a restart, unpin, delete, copy only then delete, and
