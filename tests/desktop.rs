@@ -889,20 +889,28 @@ mod history {
         Editor::new("e2", 20, 330)
     }
 
-    /// The sizes of the private regions outside the heaps, stacks and images, from the memory probe of the test
-    /// build (`WM_MEMPROBE`): where a picture the renderer keeps would be.
-    fn memprobe(l: &Launcher, setup: &Setup) -> Vec<usize> {
+    /// What the memory probe of the test build (`WM_MEMPROBE`) reports: the private bytes, and the sizes of the
+    /// private regions outside the heaps, stacks and images (where a picture the renderer keeps would be), largest
+    /// first.
+    struct Probe {
+        private: usize,
+        others: Vec<usize>,
+    }
+
+    fn probe(l: &Launcher, setup: &Setup) -> Probe {
         let file = setup.data.join("memprobe.txt");
         let _ = std::fs::remove_file(&file);
         send_to(l.hwnd, ft_launcher_win::memprobe::WM_MEMPROBE, 0);
         let text = std::fs::read_to_string(&file).expect("the probe's report");
-        let mut sizes: Vec<usize> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("other "))
-            .filter_map(|rest| rest.split(' ').nth(1).and_then(|n| n.parse().ok()))
-            .collect();
-        sizes.sort_unstable_by(|a, b| b.cmp(a));
-        sizes
+        let second = |rest: &str| rest.split(' ').nth(1).and_then(|n| n.parse().ok());
+        let private = text.lines().find_map(|line| line.strip_prefix("private ").and_then(second)).expect("private bytes");
+        let mut others: Vec<usize> = text.lines().filter_map(|line| line.strip_prefix("other ").and_then(second)).collect();
+        others.sort_unstable_by(|a, b| b.cmp(a));
+        Probe { private, others }
+    }
+
+    fn memprobe(l: &Launcher, setup: &Setup) -> Vec<usize> {
+        probe(l, setup).others
     }
 
     fn log_of(setup: &Setup) -> String {
@@ -1494,22 +1502,57 @@ mod history {
         assert_eq!(row_texts(&s), vec!["test"]);
     }
 
-    /// PERF-208 and plan 1.6's hide from the history mode, the renderer diagnostic of plan 1.8 S2: while the
-    /// history is shown the rasteriser holds one private block of 4 MB or more outside the heaps; sampled from 4.5 s
-    /// after a hide from the history mode, there is none (design.md section 4 measured none from 4.5 s on). With no
-    /// shrink at the hide the block stays and this fails.
+    /// Twelve texts for the memory vectors: Chinese and Latin, short and long, and one of 40 lines for the preview.
+    fn twelve_texts() -> Vec<String> {
+        let long: String = (1..=40).map(|k| format!("第{k}行：会议纪要与记事本 line {k} of the preview
+")).collect();
+        let mut v: Vec<String> = [
+            "微信",
+            "https://example.com/a/very/long/path/of/a/link?with=query&and=more",
+            "会议纪要：下周二上午十点，三楼会议室",
+            "cargo test --workspace",
+            "网易云音乐 每日推荐",
+            "Quarterly report, final draft",
+            "银行客户端的转账说明与注意事项",
+            "SELECT * FROM items WHERE zone = 'normal'",
+            "记事本",
+            "计算器 12345 + 67890",
+            "腾讯会议 号码 123 456 789",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        v.push(long);
+        v
+    }
+
+    /// PERF-208 and plan 1.6's hide from the history mode, the renderer diagnostic of plan 1.8 S2. The baseline is
+    /// the launcher hidden after a summon, once its own block has gone back (6.5 s). While the history is shown the
+    /// rasteriser holds one private block of 4 MB or more outside the heaps; sampled from 4.5 s after a hide from
+    /// the history mode, there is none, and the private bytes are at most the baseline plus S2's 1.5 MB. With no
+    /// release at the hide, or the 1 × 1 frame of design.md section 4 instead, the rasteriser's per-thread scratch
+    /// stays (6 to 12 MB at twelve rows) and this fails.
     #[test]
     fn perf_208_after_a_history_hide_no_rasteriser_block_of_the_history_size_stays() {
         const FOUR_MB: usize = 4 * 1024 * 1024;
+        const S2_LINE: usize = 1536 * 1024;
         let _one = serial();
         let _clip = Clipboard::save();
         let _desk = Desk::new();
         let setup = Setup::new("perf208");
         let l = start(&setup);
-        copy_all(&["one", "two", "three"]);
+        l.summon();
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        let texts = twelve_texts();
+        for t in &texts {
+            copy_text(t);
+        }
+        std::thread::sleep(Duration::from_millis(6500));
+        let base = probe(&l, &setup).private;
         let large = |sizes: &[usize]| sizes.iter().copied().filter(|b| *b >= FOUR_MB).collect::<Vec<_>>();
         l.history();
-        l.wait("rows", |s| s.hrows.len() == 3);
+        l.wait("rows", |s| s.hrows.len() == texts.len());
         let shown = memprobe(&l, &setup);
         eprintln!("PERF-208 shown: {:?}", &shown[..shown.len().min(4)]);
         assert_eq!(large(&shown).len(), 1, "the probe sees the history-size block while shown: {shown:?}");
@@ -1518,9 +1561,15 @@ mod history {
         let t = Instant::now();
         std::thread::sleep(Duration::from_millis(4500));
         for _ in 0..4 {
-            let hidden = memprobe(&l, &setup);
-            eprintln!("PERF-208 {} ms after the hide: {:?}", t.elapsed().as_millis(), &hidden[..hidden.len().min(4)]);
-            assert!(large(&hidden).is_empty(), "PERF-208: a block of 4 MB or more stays after the hide: {hidden:?}");
+            let hidden = probe(&l, &setup);
+            let at = t.elapsed().as_millis();
+            eprintln!("PERF-208 {at} ms after the hide: private {} (baseline {base}); {:?}", hidden.private, &hidden.others[..hidden.others.len().min(4)]);
+            assert!(large(&hidden.others).is_empty(), "PERF-208: a block of 4 MB or more stays after the hide: {:?}", hidden.others);
+            assert!(
+                hidden.private <= base + S2_LINE,
+                "PERF-208: {at} ms after the hide the private bytes are {} against the baseline {base}, more than S2's 1.5 MB above it",
+                hidden.private
+            );
             std::thread::sleep(Duration::from_millis(1000));
         }
     }

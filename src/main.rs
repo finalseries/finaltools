@@ -8,6 +8,11 @@ use ft_launcher_win::app::{run, Options};
 use ft_launcher_win::sources::SourceDirs;
 use ft_launcher_win::storage::default_data_dir;
 
+/// Test builds only: the allocator that counts what Rust code holds, for the memory probe.
+#[cfg(feature = "desktop-tests")]
+#[global_allocator]
+static ALLOC: ft_launcher_win::memprobe::Counting = ft_launcher_win::memprobe::Counting;
+
 /// Test builds only: a summon gate that refuses while its file exists.
 #[cfg(feature = "desktop-tests")]
 struct FileGate(PathBuf);

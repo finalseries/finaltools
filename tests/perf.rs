@@ -477,6 +477,61 @@ fn main() {
         out.series("PERF-01 key-down to the first screen frame equal to the final one (input box masked)", "ms", &frame_t);
     }
 
+    // 02's history mode, on request (`FT_MEASURE_HISTORY`), measured as PERF-01 is: PERF-201 with twelve texts
+    // in the history; then PERF-01 again, each sample right after a history view and its hide, which lets go of
+    // the renderer's factory (plan 1.6), so the launcher's next frame is drawn cold. Phase 7 measures PERF-201 in
+    // full; this is the check that the hide of 1.6 keeps it.
+    if std::env::var_os("FT_MEASURE_HISTORY").is_some() {
+        let saved = kit::clipboard_units();
+        for t in &twelve_texts() {
+            kit::copy_text(t);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let mut timed = |key: VIRTUAL_KEY, what: &str| {
+            desk.focus_editor();
+            std::thread::sleep(Duration::from_millis(200));
+            send(&[(VK_CONTROL, false), (VK_MENU, false), (VK_SHIFT, false)]);
+            std::thread::sleep(Duration::from_millis(30));
+            let t0 = Instant::now();
+            send(&[(key, false)]);
+            let mut first_ready = None;
+            while t0.elapsed() < Duration::from_millis(500) {
+                if m.ready() {
+                    first_ready = Some(t0.elapsed());
+                    break;
+                }
+            }
+            let v = frames(&m, &mut scr, t0, Duration::from_millis(450));
+            send(&[(key, true), (VK_SHIFT, true), (VK_MENU, true), (VK_CONTROL, true)]);
+            let r = (ms(first_ready.unwrap_or_else(|| panic!("{what} ready"))), ms(first_settled(&v, true).unwrap_or_else(|| panic!("{what} frame"))));
+            m.hide();
+            r
+        };
+        let (mut ready_t, mut frame_t) = (Vec::new(), Vec::new());
+        for _ in 0..samples {
+            let (r, f) = timed(VIRTUAL_KEY(kit::HISTORY_HOTKEY.virtual_key), "PERF-201");
+            ready_t.push(r);
+            frame_t.push(f);
+        }
+        out.series("PERF-201 key-down to the history shown, in front, input focused", "ms", &ready_t);
+        out.series("PERF-201 key-down to the first screen frame equal to the final one (input box masked)", "ms", &frame_t);
+        let (mut ready_t, mut frame_t) = (Vec::new(), Vec::new());
+        for _ in 0..samples {
+            front_editor_if_needed();
+            kit::history_hotkey();
+            assert!(wait_until(WAIT, || m.ready()), "the history shown");
+            std::thread::sleep(Duration::from_millis(300));
+            m.hide();
+            std::thread::sleep(Duration::from_millis(300));
+            let (r, f) = timed(VK_F9, "PERF-01 after a history view");
+            ready_t.push(r);
+            frame_t.push(f);
+        }
+        out.series("PERF-01 after a history view: key-down to shown, in front, input focused", "ms", &ready_t);
+        out.series("PERF-01 after a history view: key-down to the first screen frame equal to the final one (input box masked)", "ms", &frame_t);
+        kit::set_clipboard_units(saved.as_deref());
+    }
+
     // PERF-02: one character typed into the empty input to the first frame equal to the final one.
     {
         // Committed characters: with the Chinese input method in Chinese mode, Latin letters go to composition.
@@ -844,22 +899,7 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
     // block back. The operator's clipboard text is saved first and put back after.
     if std::env::var_os("FT_MEASURE_HISTORY").is_some() {
         let saved = kit::clipboard_units();
-        // Twelve texts of the kinds a person copies: Chinese and Latin, short and long, one of many lines.
-        let long: String = (1..=40).map(|k| format!("第{k}行：微信网易云音乐记事本计算器腾讯会议 line {k} of the preview\n")).collect();
-        let texts = [
-            "微信".to_string(),
-            "https://example.com/a/very/long/path/of/a/link?with=query&and=more".to_string(),
-            "会议纪要：下周二上午十点，三楼会议室".to_string(),
-            "cargo test --workspace".to_string(),
-            "网易云音乐 每日推荐".to_string(),
-            "Quarterly report, final draft".to_string(),
-            "银行客户端的转账说明与注意事项".to_string(),
-            "SELECT * FROM items WHERE zone = 'normal'".to_string(),
-            "记事本".to_string(),
-            "计算器 12345 + 67890".to_string(),
-            "腾讯会议 号码 123 456 789".to_string(),
-            long,
-        ];
+        let texts = twelve_texts();
         for t in &texts {
             kit::copy_text(t);
         }
@@ -876,6 +916,25 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
         for at in [1500u64, 2500, 4500, 6500, 10500] {
             std::thread::sleep(Duration::from_millis(at).saturating_sub(hidden.elapsed()));
             sample(&format!("history: hidden, {:.1} s after the hide", at as f64 / 1000.0), &m);
+        }
+        // The launcher used again after the history (a result list with icons), then the history shown and
+        // hidden three more times: the figure a person sees after both modes, and no growth with repeats.
+        m.summon();
+        std::thread::sleep(Duration::from_millis(500));
+        send_text("微");
+        std::thread::sleep(Duration::from_millis(2500));
+        m.hide();
+        std::thread::sleep(Duration::from_millis(6500));
+        sample("history: then the launcher with a result list, hidden, 6.5 s after the hide", &m);
+        for round in 1..=3 {
+            front_editor_if_needed();
+            kit::history_hotkey();
+            assert!(wait_until(WAIT, || is_shown(m.hwnd)), "the history shown again");
+            std::thread::sleep(Duration::from_millis(800));
+            press(VK_ESCAPE);
+            assert!(wait_until(WAIT, || !is_shown(m.hwnd)), "the history hidden again");
+            std::thread::sleep(Duration::from_millis(6500));
+            sample(&format!("history: shown and hidden again ({round} of 3), 6.5 s after the hide"), &m);
         }
         kit::set_clipboard_units(saved.as_deref());
     }
@@ -917,6 +976,30 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
         out.line("  held when hidden after use:");
         print_breakdown(out, r);
     }
+}
+
+/// Twelve texts of the kinds a person copies: Chinese and Latin, short and long, one of many lines.
+fn twelve_texts() -> Vec<String> {
+    let long: String = (1..=40).map(|k| format!("第{k}行：微信网易云音乐记事本计算器腾讯会议 line {k} of the preview
+")).collect();
+    let mut v: Vec<String> = [
+        "微信",
+        "https://example.com/a/very/long/path/of/a/link?with=query&and=more",
+        "会议纪要：下周二上午十点，三楼会议室",
+        "cargo test --workspace",
+        "网易云音乐 每日推荐",
+        "Quarterly report, final draft",
+        "银行客户端的转账说明与注意事项",
+        "SELECT * FROM items WHERE zone = 'normal'",
+        "记事本",
+        "计算器 12345 + 67890",
+        "腾讯会议 号码 123 456 789",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    v.push(long);
+    v
 }
 
 /// The clipboard history's settings: the kit's unusual history hotkey, so a run never takes the default one.

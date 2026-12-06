@@ -1,7 +1,7 @@
 //! Drawing the result area: Direct2D on a software render target with DirectWrite text, colour fonts on. The
-//! render target is created once and kept while the window is hidden; at a hide from the history mode it shrinks
-//! to 1 × 1 for one empty frame ([`Renderer::shrink`]). The input box is a child edit control and draws itself. The
-//! launcher draws a [`Scene`], the history mode a [`HistoryScene`].
+//! render target is created once and kept while the window is hidden; at a hide from the history mode the target
+//! and the factory are let go ([`Renderer::release_at_history_hide`]). The input box is a child edit control and
+//! draws itself. The launcher draws a [`Scene`], the history mode a [`HistoryScene`].
 
 use std::sync::Arc;
 
@@ -373,20 +373,17 @@ impl Renderer {
         self.frame(hwnd, scene.dpi as f32, |r, t, width, height| r.draw_history(t, scene, width, height));
     }
 
-    /// At a hide from the history mode: the target shrinks to 1 × 1 and draws one empty frame, so the rasteriser
-    /// gives back its history-size block (plan 1.6, design.md section 4, PERF-208).
-    pub fn shrink(&mut self) {
-        let Some(t) = &self.target else { return };
-        // SAFETY: plain calls on a target we own; the window is hidden.
-        let ok = unsafe {
-            t.Resize(&D2D_SIZE_U { width: 1, height: 1 }).is_ok() && {
-                t.BeginDraw();
-                t.Clear(None);
-                t.EndDraw(None, None).is_ok()
-            }
-        };
-        if !ok {
-            self.target = None;
+    /// At a hide from the history mode: the render target and the Direct2D factory are let go and a new factory is
+    /// made; the next paint makes the target again (plan 1.6, PERF-208). The factory keeps what its software
+    /// rasteriser used for the history's frames: its block, and a scratch block in each thread-pool worker that
+    /// drew text (932,576 bytes each, measured). Neither a 1 × 1 frame nor letting the target go alone gives them
+    /// back; letting the factory go does, at once. The next frame is then made cold, about 4 ms more (measured).
+    pub fn release_at_history_hide(&mut self) {
+        self.target = None;
+        // SAFETY: factory creation; the object is owned here.
+        match unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) } {
+            Ok(f) => self.d2d = f,
+            Err(e) => crate::util::log(&format!("renderer: a new factory could not be made ({e}); the old one is kept")),
         }
     }
 

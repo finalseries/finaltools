@@ -1030,11 +1030,11 @@ fn apply_history(effect: clip::Effect) {
         clip::Effect::Hide { restore_origin } => {
             with(|a| a.history.release());
             surface_step(surface::Event::Hidden { mode: Mode::History, restore: restore_origin }, None);
-            // Hidden, not switched: the render target gives back its history-size block (PERF-208).
+            // Hidden, not switched: the renderer lets go of what the history's frames used (PERF-208).
             if with(|a| a.surface.shown().is_none()).unwrap_or(false) {
                 with(|a| {
                     if let Some(r) = a.renderer.as_mut() {
-                        r.shrink();
+                        r.release_at_history_hide();
                     }
                 });
                 // An engine that started while the history was shown is taken now.
