@@ -243,9 +243,18 @@ impl HistoryMode {
     }
 
     /// The worker's preview of `id`: shown when it is still the item the preview wants. True when the preview
-    /// found a text damaged: the engine has removed it, and the user is to be told (REQ-243).
+    /// found a text damaged: the engine has removed it, and the user is to be told (REQ-243), even when the list
+    /// has already followed the removal and the preview wants another item.
     pub fn preview_read(&mut self, id: ItemId, preview: Preview) -> bool {
-        if self.preview.as_ref().map(|(p, _)| *p) != Some(id) {
+        let wanted = self.preview.as_ref().map(|(p, _)| *p) == Some(id);
+        if matches!(preview, Preview::Damaged) {
+            if wanted {
+                self.preview = None;
+            }
+            self.summaries.remove(&id);
+            return true;
+        }
+        if !wanted {
             return false;
         }
         let mut info = self.info(id);
@@ -280,11 +289,8 @@ impl HistoryMode {
                 self.summaries.remove(&id);
                 Doc::Unavailable { info, text: if kind == Some(Kind::Image) { "图片不可用" } else { "内容不可用" } }
             }
-            Preview::Damaged => {
-                self.preview = None;
-                self.summaries.remove(&id);
-                return true;
-            }
+            // Handled above.
+            Preview::Damaged => return true,
         };
         self.preview = Some((id, doc));
         false
@@ -449,6 +455,12 @@ impl HistoryMode {
                     Doc::Unavailable { text, .. } => format!("unavailable\t{text}"),
                 };
                 out.push_str(&format!("hpreview\t{}\t{}\t{what}\n", id.0, doc.info()));
+                if let Doc::Lines { body, pieces, first, .. } = doc {
+                    // Where the view of a long preview is: its first piece, the number of pieces, and the last
+                    // piece's length in code units (CG-01 scrolls to the end).
+                    let last = pieces.last().map_or(0, |r| body[r.clone()].encode_utf16().count());
+                    out.push_str(&format!("hscroll\t{first}\t{}\t{last}\n", pieces.len()));
+                }
             }
         }
         out
@@ -837,5 +849,35 @@ mod tests {
         let all = "y".repeat(2 * PIECE_UNITS + 1);
         let n: Vec<usize> = pieces(&all).into_iter().map(|r| r.len()).collect();
         assert_eq!(n, vec![PIECE_UNITS, PIECE_UNITS, 1]);
+    }
+
+    struct Allow;
+    impl ft_common::summon::SummonGate for Allow {
+        fn allows_summon(&self) -> bool {
+            true
+        }
+    }
+
+    /// REQ-243, CI-10: a text the preview found damaged is told to the user even when the list has already
+    /// followed its removal and the preview waits for another item; that item's preview is kept.
+    #[test]
+    fn req_243_a_damaged_text_is_told_even_after_the_list_moved_on() {
+        let settings = ft_clip_core::session::Settings {
+            take: ft_clip_core::settings::TakeMode::Paste,
+            position: ft_common::summon::SummonPosition::PointerMonitor,
+            hotkey: ft_common::summon::Hotkey::DEFAULT,
+        };
+        let mut h = HistoryMode::new(Session::new(settings, Vec::new(), None, Box::new(Allow)), None);
+        let (damaged, next) = (ItemId(1), ItemId(2));
+        h.preview = Some((next, Doc::Waiting { info: String::new() }));
+        assert!(h.preview_read(damaged, Preview::Damaged), "the notice is due");
+        assert!(matches!(h.preview, Some((id, Doc::Waiting { .. })) if id == next), "the other item's preview stays");
+        // The answer for the item the preview wants clears it.
+        assert!(h.preview_read(next, Preview::Damaged));
+        assert!(h.preview.is_none());
+        // Any other stale answer is dropped.
+        h.preview = Some((next, Doc::Waiting { info: String::new() }));
+        assert!(!h.preview_read(damaged, Preview::Unavailable));
+        assert!(matches!(h.preview, Some((_, Doc::Waiting { .. }))));
     }
 }

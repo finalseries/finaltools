@@ -1490,6 +1490,7 @@ fn history_wheel(wp: WPARAM, lp: LPARAM) {
         unsafe {
             let _ = InvalidateRect(Some(h.hwnd), None, false);
         }
+        write_test_state();
     }
 }
 
