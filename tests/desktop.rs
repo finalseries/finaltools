@@ -1504,8 +1504,7 @@ mod history {
 
     /// Twelve texts for the memory vectors: Chinese and Latin, short and long, and one of 40 lines for the preview.
     fn twelve_texts() -> Vec<String> {
-        let long: String = (1..=40).map(|k| format!("第{k}行：会议纪要与记事本 line {k} of the preview
-")).collect();
+        let long = (1..=40).map(|k| format!("第{k}行：会议纪要与记事本 line {k} of the preview\n")).collect::<Vec<_>>().concat();
         let mut v: Vec<String> = [
             "微信",
             "https://example.com/a/very/long/path/of/a/link?with=query&and=more",

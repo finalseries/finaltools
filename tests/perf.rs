@@ -980,8 +980,7 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
 
 /// Twelve texts of the kinds a person copies: Chinese and Latin, short and long, one of many lines.
 fn twelve_texts() -> Vec<String> {
-    let long: String = (1..=40).map(|k| format!("第{k}行：微信网易云音乐记事本计算器腾讯会议 line {k} of the preview
-")).collect();
+    let long: String = (1..=40).map(|k| format!("第{k}行：微信网易云音乐记事本计算器腾讯会议 line {k} of the preview\n")).collect::<Vec<_>>().concat();
     let mut v: Vec<String> = [
         "微信",
         "https://example.com/a/very/long/path/of/a/link?with=query&and=more",
