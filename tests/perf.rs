@@ -18,6 +18,7 @@
 //! `FT_MEASURE_ONLY=PERF-204` runs only the PERF-204 loop (`FT_MEASURE_PERF204_SAMPLES` sets its samples), with
 //! the launcher's clipboard trace and the desk editor's log switched on and every sample's record written to
 //! `FT_MEASURE_PERF204_RECORDS` (default: the output file's name with `.records.txt` added).
+//! `FT_MEASURE_RIVAL=<delay ms>,<hold ms>` adds a rival clipboard listener to that run (`ft-probe rival`).
 
 #[path = "desktop/kit.rs"]
 #[allow(dead_code)]
@@ -364,8 +365,19 @@ fn main() {
             kit::copy_text(t);
         }
         std::thread::sleep(Duration::from_millis(500));
+        // `FT_MEASURE_RIVAL=<delay ms>,<hold ms>`: a rival listener that holds the clipboard open for `hold` ms
+        // starting `delay` ms after each change, as a program reading each copy does; started after the copies
+        // above, so it meets only the takes. Its lines go to the editor's log, so into every record.
+        let rival = std::env::var("FT_MEASURE_RIVAL").ok().map(|v| {
+            let (delay, hold) = v.split_once(',').expect("FT_MEASURE_RIVAL is <delay ms>,<hold ms>");
+            out.line(&format!("PERF-204 rival: opens {delay} ms after each change, holds {hold} ms"));
+            let g = kit::ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["rival", delay, hold]));
+            std::thread::sleep(Duration::from_millis(500));
+            g
+        });
         let traces = Traces { probe_log: &probe_log, records: &records };
         perf204(&mut out, &m, &desk, samples, &data.join("launcher.log"), Some(traces));
+        drop(rival);
         m.quit();
         drop(desk);
         out.line("done (PERF-204 only)");

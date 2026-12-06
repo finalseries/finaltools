@@ -18,6 +18,11 @@
 //! holds the clipboard open, the clipboard's number and whether it has text before the box handles the paste, and
 //! the text's length after (the PERF-204 diagnosis). Lines carry key codes, handles and lengths, not the text.
 //!
+//! `ft-probe rival <delay ms> <hold ms>`: a rival clipboard listener with no window to see, for testing the
+//! paste against a program that reads each clipboard change. On each change it waits `delay` ms from the update,
+//! then opens the clipboard and holds it open `hold` ms, timing both by spinning, not sleeping, so a few
+//! milliseconds are exact. With `FT_PROBE_LOG` set it logs each update, open, refusal and close there.
+//!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
 //! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds.
 #![windows_subsystem = "windows"]
@@ -38,7 +43,10 @@ const CLOSE_TIMER: usize = 1;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("");
-    if matches!(mode, "editor" | "raw" | "richedit") {
+    if mode == "rival" {
+        let ms = |i: usize| args.get(i).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        rival(ms(1), ms(2));
+    } else if matches!(mode, "editor" | "raw" | "richedit") {
         let title = args.get(1).cloned().unwrap_or_else(|| format!("ft-probe {mode}"));
         let x = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120);
         let y = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(120);
@@ -170,6 +178,73 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+thread_local! {
+    /// The rival's delay from an update to its open, and how long it holds the clipboard, in ms.
+    static RIVAL: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The rival listener: a message-only window on the clipboard's change list.
+fn rival(delay: u64, hold: u64) {
+    use ft_launcher_win::windows::Win32::System::DataExchange::AddClipboardFormatListener;
+    RIVAL.with(|r| r.set((delay, hold)));
+    // SAFETY: a window of this test process and its message loop.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(rival_proc),
+            hInstance: instance,
+            lpszClassName: w!("FtRival"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("FtRival"), w!("ft-probe rival"), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance), None)
+            .expect("rival window");
+        AddClipboardFormatListener(hwnd).expect("the rival listens");
+        plog(&format!("rival: listening as {:#x}, delay {delay} ms, hold {hold} ms", hwnd.0 as usize));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe extern "system" fn rival_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardSequenceNumber, OpenClipboard};
+    const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+    if msg != WM_CLIPBOARDUPDATE {
+        // SAFETY: the default handling of this process's own window.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    let (delay, hold) = RIVAL.with(|r| r.get());
+    let update = std::time::Instant::now();
+    // SAFETY: a plain query.
+    let number = unsafe { GetClipboardSequenceNumber() };
+    plog(&format!("rival: update {number}"));
+    while update.elapsed() < std::time::Duration::from_millis(delay) {}
+    // A refused open (another program holds it) is tried again for up to 20 ms, each refusal logged.
+    let opened = loop {
+        // SAFETY: opening on this process's own window; closed below.
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+            break true;
+        }
+        plog(&format!("rival: open refused, {}", clipboard_state()));
+        if update.elapsed() > std::time::Duration::from_millis(delay + 20) {
+            break false;
+        }
+    };
+    if !opened {
+        return LRESULT(0);
+    }
+    let held = std::time::Instant::now();
+    plog(&format!("rival: opened, {:.2} ms after the update", update.elapsed().as_secs_f64() * 1000.0));
+    while held.elapsed() < std::time::Duration::from_millis(hold) {}
+    // SAFETY: opened above.
+    let _ = unsafe { CloseClipboard() };
+    plog(&format!("rival: closed, held {:.2} ms", held.elapsed().as_secs_f64() * 1000.0));
+    LRESULT(0)
 }
 
 /// The file named by `FT_PROBE_LOG`, if any.
