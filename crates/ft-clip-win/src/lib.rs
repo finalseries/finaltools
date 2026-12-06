@@ -8,6 +8,7 @@
 pub mod engine;
 mod io;
 mod paths;
+pub mod paste;
 mod source;
 pub mod store;
 mod sys;
