@@ -407,6 +407,7 @@ impl HistoryMode {
         let view = self.session.view().clone();
         let filter = format!("{:?}", view.filter);
         out.push_str(&format!("htext\t{}\n", self.session.text()));
+        out.push_str(&format!("hsearching\t{}\n", u8::from(self.session.searching())));
         out.push_str(&format!("hfilter\t{filter}\n"));
         out.push_str(&format!("hselected\t{}\n", view.selected.map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("htop\t{}\n", view.top));

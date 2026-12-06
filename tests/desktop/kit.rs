@@ -1151,6 +1151,8 @@ pub struct State {
     /// The window the focus goes back to (02's REQ-287), as a handle value.
     pub origin: Option<isize>,
     pub htext: String,
+    /// The rows wait for the answer to the current query; until it comes they are the previous query's.
+    pub hsearching: bool,
     pub hfilter: String,
     pub hselected: Option<usize>,
     pub htop: usize,
@@ -1214,6 +1216,7 @@ fn parse(text: &str) -> Option<State> {
             "mode" => s.mode = f[1].to_string(),
             "origin" => s.origin = f[1].parse().ok(),
             "htext" => s.htext = f.get(1).unwrap_or(&"").to_string(),
+            "hsearching" => s.hsearching = f[1] == "1",
             "hfilter" => s.hfilter = f[1].to_string(),
             "hselected" => s.hselected = f[1].parse().ok(),
             "htop" => s.htop = f[1].parse().unwrap_or(0),
@@ -1556,7 +1559,8 @@ timeline:
     /// Types a query into the shown history and waits for the view of exactly that text.
     pub fn history_search(&self, q: &str) -> State {
         type_text(q);
-        self.wait(&format!("history results for {q:?}"), |s| s.htext == q && s.hrows.iter().all(|r| !r.text.is_empty()))
+        // The rows of this query, not those of a shorter one still shown while its answer is on the way.
+        self.wait(&format!("history results for {q:?}"), |s| s.htext == q && !s.hsearching && s.hrows.iter().all(|r| !r.text.is_empty()))
     }
 }
 

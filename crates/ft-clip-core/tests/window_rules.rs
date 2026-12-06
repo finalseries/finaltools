@@ -165,6 +165,22 @@ fn a_stale_answer_is_ignored() {
 }
 
 #[test]
+fn the_session_says_while_its_rows_wait_for_the_current_answer() {
+    let mut w = five();
+    assert!(!w.s.searching());
+    w.answer = false;
+    w.type_text("e");
+    w.type_text("ep");
+    assert!(w.s.searching());
+    // The earlier query's answer does not end the wait.
+    w.answer_request(0);
+    assert!(w.s.searching());
+    w.answer_request(1);
+    assert!(!w.s.searching());
+    assert_eq!(w.rows(), vec!["epsilon"]);
+}
+
+#[test]
 fn tab_steps_through_the_filters_both_ways() {
     let mut w = five();
     let mut seen = Vec::new();

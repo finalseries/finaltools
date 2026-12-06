@@ -317,6 +317,12 @@ impl Session {
     pub fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
     }
+    /// Whether the rows wait for the answer to the box's current query (REQ-272): until it comes, they are the
+    /// previous query's.
+    pub fn searching(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn layout(&self) -> Option<Layout> {
         self.placement.as_ref().map(layout::layout)
     }
