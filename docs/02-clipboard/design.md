@@ -585,3 +585,22 @@ It logs no clipboard text except a text that starts with `s8-`. Steps:
   prototypes changed no file of this branch; this document is the only file the task adds.
 
 Dependency changes: none.
+
+## 13. Implementation notes
+
+What the test vectors of 6c take from the implementation's notes (spec 02, chapter 4: CI-01 to CI-05, CI-09).
+Phase 7 completes the rest of the notes the spec asks for.
+
+- **The data.** The history is kept in `<data folder>\clipboard\`: `history.log`, and one file per large body in
+  `blobs\`, named by the item's id: `<id>.txt` for a long text, `<id>.px` for a picture's pixels and `<id>.th` for its
+  thumbnail.
+- **Texts kept inline.** A text of at most 8 KiB as UTF-16LE (4,096 code units) is kept inside its record in
+  `history.log`. A longer one is kept in `blobs\<id>.txt`, and its record keeps the text's length, its digest and its
+  row summary. CI-09 and CI-10 use a text L longer than 4,096 code units, so that L has a file of its own.
+- **A long text's body damaged (CI-09).** Change one byte of `blobs\<id>.txt` and keep the file's length, for example
+  the byte at offset 100 with its bit `0x20` flipped. The digest no longer matches, so the text cannot be read. The
+  row keeps the summary from the record until a preview or a take finds the damage (REQ-243).
+- **A picture's pixels missing (CI-01).** Delete `blobs\<id>.px`.
+- **A picture's pixels damaged at the same length (CI-05).** Change one byte of `blobs\<id>.px` and keep the file's
+  length, for example the byte 100 bytes before its end with its bit `0x20` flipped. The checksum over the pixels
+  then fails. The tests damage the file while the history window is hidden.
