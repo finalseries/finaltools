@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
-use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PointPx, INPUT_HEIGHT_DIP};
+use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
+use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     AllowAll, Command, Effect, Event, Key, LaunchOutcome, Line, MenuItem, Notice, Section, Session, Status,
     SummonGate, WindowItem,
@@ -121,7 +122,8 @@ struct App {
     edit_brush: HBRUSH,
     font: HFONT,
     font_dpi: u32,
-    previous: HWND,
+    /// Which mode the window shows, and the window the focus goes back to.
+    surface: Surface<HWND>,
     start: Instant,
     /// Where the next item menu opens: at the pointer after a right-click, else under the selected row.
     menu_at_pointer: bool,
@@ -274,7 +276,7 @@ pub fn run(opts: Options) -> i32 {
         edit_brush: unsafe { CreateSolidBrush(palette.background.colorref()) },
         font: HFONT::default(),
         font_dpi: 0,
-        previous: HWND::default(),
+        surface: Surface::new(),
         start: Instant::now(),
         menu_at_pointer: false,
         notice: String::new(),
@@ -497,17 +499,77 @@ fn dispatch(event: Event) {
     write_test_state();
 }
 
+/// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
+/// places the window; only `Hotkey` and `Summon` hand one on.
+fn surface_step(event: surface::Event<HWND>, at: Option<PlaceInput>) {
+    let effects = with(|a| a.surface.handle(event)).unwrap_or_default();
+    for e in effects {
+        apply_surface(e, at);
+    }
+}
+
+fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
+    match effect {
+        surface::Effect::Deliver { mode: Mode::Launcher, input } => {
+            let event = match (input, at) {
+                (Input::Hotkey { focused }, Some(at)) => Event::Hotkey { focused, at },
+                // A second start summons at `at` whatever the window shows, which is what `Summon` asks.
+                (Input::Summon, Some(at)) => Event::SecondInstance { at },
+                // The session hides without giving the focus back.
+                (Input::Replaced, _) => Event::Deactivated,
+                (_, None) => {
+                    log("surface: a summon without a place; nothing summoned");
+                    return;
+                }
+            };
+            dispatch(event);
+        }
+        surface::Effect::Deliver { mode: Mode::History, input } => {
+            log(&format!("surface: the history mode is not part of this build; {input:?} dropped"));
+        }
+        surface::Effect::Refused { .. } => log("hotkey: the summon gate refused"),
+        surface::Effect::Hide(how) => hide_window(how),
+    }
+}
+
+/// Hands the foreground on as the surface says, then hides the window.
+fn hide_window(how: surface::Hide<HWND>) {
+    let h = handles();
+    // SAFETY: handing the foreground on and hiding our own window; no borrow is held.
+    unsafe {
+        match how {
+            surface::Hide::Restore(origin) => {
+                let back = origin.is_some_and(|w| IsWindow(Some(w)).as_bool() && SetForegroundWindow(w).as_bool());
+                trace(|| format!("hide: previous window {} given the foreground {back}", describe(origin.unwrap_or_default())));
+            }
+            surface::Hide::Release => {
+                // The entry about to be opened may take the foreground (REQ-77).
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                trace(|| "hide: for a launch or a click elsewhere".into());
+            }
+        }
+        let _ = ShowWindow(h.hwnd, SW_HIDE);
+    }
+}
+
+/// The foreground window now, as the surface sees it.
+fn foreground() -> Foreground<HWND> {
+    // SAFETY: plain query.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        Foreground::None
+    } else if ours(fg) {
+        Foreground::Ours(fg)
+    } else {
+        Foreground::Other(fg)
+    }
+}
+
 fn apply(effect: Effect) {
     let h = handles();
     match effect {
         Effect::Show { placement, text } => {
-            // SAFETY: plain query.
-            let fg = unsafe { GetForegroundWindow() };
-            with(|a| {
-                if !ours(fg) {
-                    a.previous = fg;
-                }
-            });
+            surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: foreground() }, None);
             set_text(&text);
             place(placement);
             // SAFETY: showing, activating and focusing our own window; no borrow is held.
@@ -538,23 +600,8 @@ fn apply(effect: Effect) {
             }
         }
         Effect::Hide { restore_previous } => {
-            let previous = with(|a| {
-                a.indexer.send(ToIndexer::Shown(false));
-                a.previous
-            })
-            .unwrap_or_default();
-            // SAFETY: handing the foreground on and hiding our own window; no borrow is held.
-            unsafe {
-                if restore_previous {
-                    let back = IsWindow(Some(previous)).as_bool() && SetForegroundWindow(previous).as_bool();
-                    trace(|| format!("hide: previous window {} given the foreground {back}", describe(previous)));
-                } else {
-                    // The entry about to be opened may take the foreground (REQ-77).
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    trace(|| "hide: for a launch or a click elsewhere".into());
-                }
-                let _ = ShowWindow(h.hwnd, SW_HIDE);
-            }
+            with(|a| a.indexer.send(ToIndexer::Shown(false)));
+            surface_step(surface::Event::Hidden { mode: Mode::Launcher, restore: restore_previous }, None);
         }
         Effect::SetText(text) => set_text(&text),
         Effect::Redraw => {
@@ -654,11 +701,11 @@ fn show_menu(labels: &[String], at: POINT) -> Option<usize> {
 /// meanwhile (REQ-03).
 fn after_modal() {
     let h = handles();
+    if with(|a| a.surface.shown().is_none()).unwrap_or(true) {
+        return;
+    }
     // SAFETY: plain queries and focusing our own control.
     unsafe {
-        if !IsWindowVisible(h.hwnd).as_bool() {
-            return;
-        }
         if ours(GetForegroundWindow()) {
             let _ = SetFocus(Some(h.edit));
         } else {
@@ -1039,13 +1086,10 @@ fn refresh_monitors() {
 
 fn on_hotkey() {
     refresh_monitors();
-    let h = handles();
-    // SAFETY: plain queries.
-    let (visible, focused, fg) = unsafe {
-        let visible = IsWindowVisible(h.hwnd).as_bool();
-        let fg = GetForegroundWindow();
-        (visible, visible && ours(fg), fg)
-    };
+    let visible = with(|a| a.surface.shown().is_some()).unwrap_or(false);
+    // SAFETY: plain query.
+    let fg = unsafe { GetForegroundWindow() };
+    let focused = visible && ours(fg);
     trace(|| format!("hotkey: received, window visible {visible}, foreground {}", describe(fg)));
     // The pointer where it was when the hotkey was pressed, not where it is now (WIN-09).
     let pointer = Monitors::pointer_of_message();
@@ -1054,11 +1098,8 @@ fn on_hotkey() {
         log("hotkey: no monitor is known; the window is not shown");
         return;
     }
-    if !visible && !allowed {
-        log("hotkey: the summon gate refused");
-        return;
-    }
-    dispatch(Event::Hotkey { focused, at });
+    surface_step(surface::Event::Hotkey { mode: Mode::Launcher, focused, allowed }, Some(at));
+    surface_step(surface::Event::StepEnded, Some(at));
 }
 
 /// The visible result line under a point of the client area.
@@ -1197,7 +1238,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             refresh_monitors();
             let pointer = Monitors::pointer_now();
             match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
-                Some(at) => dispatch(Event::SecondInstance { at }),
+                Some(at) => {
+                    surface_step(surface::Event::Summon { mode: Mode::Launcher }, Some(at));
+                    surface_step(surface::Event::StepEnded, Some(at));
+                }
                 None => log("second start: no monitor is known; the window is not shown"),
             }
             Some(LRESULT(0))

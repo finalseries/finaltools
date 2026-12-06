@@ -13,7 +13,7 @@ use ft_clip_core::search::Filter;
 use ft_clip_core::session::layout::{kept_thumbnail, layout, place, SURFACE};
 use ft_clip_core::session::{Effect, Event, Key, Mods, Notice, Status};
 use ft_clip_core::settings::TakeMode;
-use ft_common::placement::{self as shared, Dpi, PlaceInput, PointPx, SurfaceSpec};
+use ft_common::placement::{self as shared, Dpi, PlaceInput, PointPx, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
 use window::*;
 
@@ -42,10 +42,6 @@ fn hides(fx: &[Effect]) -> Vec<bool> {
         })
         .collect()
 }
-
-/// An input window's size for the vectors that place both windows: any size other than the history window's;
-/// the launcher's own is 640 wide.
-const INPUT_WINDOW: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 56, line_height_dip: 44, max_lines: 8 };
 
 /// The placement of a moved window.
 fn moved(fx: &[Effect]) -> ft_common::placement::Placement {
@@ -237,7 +233,7 @@ vectors! {
         let mut w = on_layout(SummonPosition::PointerMonitor);
         w.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 0 };
         let m = monitors(&layout_1());
-        let input = shared::place(INPUT_WINDOW, SummonPosition::PointerMonitor, w.at, None, &m);
+        let input = shared::place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, w.at, None, &m);
         w.ev(Event::Hotkey { focused: false, at: w.at });
         let history = *w.s.placement().unwrap();
         assert_eq!((input.monitor, history.monitor), (1, 1));
@@ -267,7 +263,7 @@ vectors! {
         w.ev(Event::Deactivated);
         // The input window is summoned and hidden meanwhile: it has its own remembered position, and nothing of it
         // reaches this session. Its placement does not depend on the history window's.
-        let input = shared::place(INPUT_WINDOW, SummonPosition::Remembered, w.at, None, &m);
+        let input = shared::place(LAUNCHER_SURFACE, SummonPosition::Remembered, w.at, None, &m);
         assert_eq!(input.monitor, 0);
         let p = shown(&w.summon()).unwrap();
         assert_eq!((p.monitor, p.x, p.y), (2, drop.x, drop.y));

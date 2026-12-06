@@ -7,16 +7,15 @@ pub use ft_common::placement::{
 
 use crate::settings::SummonPosition;
 
-/// W, the window's logical width.
-pub const WIDTH_DIP: u32 = 640;
-pub const INPUT_HEIGHT_DIP: u32 = 56;
-pub const LINE_HEIGHT_DIP: u32 = 44;
-/// Lines of results, headers included, that the window shows at most.
-pub const MAX_LINES: u32 = 8;
+/// The launcher window's size, kept in `ft_common` so other modules place against the same value.
+pub use ft_common::placement::LAUNCHER_SURFACE as SURFACE;
 
-/// The launcher window's size.
-pub const SURFACE: SurfaceSpec =
-    SurfaceSpec { width_dip: WIDTH_DIP, input_height_dip: INPUT_HEIGHT_DIP, line_height_dip: LINE_HEIGHT_DIP, max_lines: MAX_LINES };
+/// W, the window's logical width.
+pub const WIDTH_DIP: u32 = SURFACE.width_dip;
+pub const INPUT_HEIGHT_DIP: u32 = SURFACE.input_height_dip;
+pub const LINE_HEIGHT_DIP: u32 = SURFACE.line_height_dip;
+/// Lines of results, headers included, that the window shows at most.
+pub const MAX_LINES: u32 = SURFACE.max_lines;
 
 /// `monitors` is never empty.
 pub fn place(mode: SummonPosition, input: PlaceInput, remembered: Option<PointPx>, monitors: &[MonitorInfo]) -> Placement {

@@ -11,4 +11,4 @@ pub mod session;
 pub mod settings;
 pub mod user;
 
-pub use ft_common::{matcher, name, pathkey, reading, text};
+pub use ft_common::{matcher, name, pathkey, reading, surface, text};
