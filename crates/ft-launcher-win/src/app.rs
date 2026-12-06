@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
+use ft_clip_core::history::Refusal;
 use ft_clip_core::settings::ClipSettings;
 use ft_clip_win::engine::{Engine, EngineOptions};
 use ft_common::summon::{EqualHotkeys, Hotkeys};
@@ -1074,9 +1075,27 @@ fn history_notice_text(n: &clip::Notice) -> String {
             "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。请在设置中更换剪贴板历史的快捷键。",
             hotkey_text(*hk)
         ),
-        clip::Notice::Refused(r) => format!("FinalTools：操作没有完成（{r:?}）。"),
-        clip::Notice::SkippedPaths(n) => format!("FinalTools：略过了 {n} 个已失效的路径。"),
+        clip::Notice::Refused(r) => refusal_text(r),
+        clip::Notice::SkippedPaths(n) => format!("FinalTools：已复制，略过了 {n} 项已不存在的路径。"),
+        clip::Notice::PasteByHand => "FinalTools：内容已复制到剪贴板，但没能自动粘贴，请手动粘贴（Ctrl+V）。".to_owned(),
     }
+}
+
+/// The notice for a refused history command (REQ-236, REQ-243, REQ-245, REQ-286). The wording is the
+/// implementation's choice; each says what failed and what was left unchanged.
+fn refusal_text(r: &Refusal) -> String {
+    let text = match r {
+        Refusal::Gone => "这一条已不在历史里。",
+        Refusal::PinnedFull => "置顶的条目已达上限，请先取消一些置顶。",
+        Refusal::ImageUnavailable => "这张图片不可用，没有复制。可以删除这一条。",
+        Refusal::TextDamaged => "这一条的内容已损坏，无法使用，已从历史里移除。",
+        Refusal::AllPathsGone => "这一条里的文件都已不存在，没有复制。可以删除这一条。",
+        Refusal::ClipboardBusy => "剪贴板正被其他程序占用，没有复制。请稍后再试。",
+        Refusal::ClipboardEmptied => "写入剪贴板失败：剪贴板已被清空，这一条没能写入。请再试一次。",
+        Refusal::OutOfRange(_) => "设置的值超出了允许的范围。",
+        Refusal::StoreFailed => "没能保存这次更改，请稍后再试。",
+    };
+    format!("FinalTools：{text}")
 }
 
 /// Moves the window to the history's placement at its full size, and the search box into the input row.
