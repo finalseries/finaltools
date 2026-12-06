@@ -13,6 +13,11 @@
 //! `ft-probe richedit <title> <x> <y>`: an editor with a rich edit box that applies no style of its own (02's
 //! CK-02). `WM_APP + 2` to the top window answers bit 1 when any of its text is bold, bit 2 when any is a link.
 //!
+//! When `FT_PROBE_LOG` names a file, an `editor` probe appends a line there, with the time in seconds since 1970,
+//! for each key message, focus change and activation its windows get, and for each paste of its text box: who
+//! holds the clipboard open, the clipboard's number and whether it has text before the box handles the paste, and
+//! the text's length after (the PERF-204 diagnosis). Lines carry key codes, handles and lengths, not the text.
+//!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
 //! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds.
 #![windows_subsystem = "windows"]
@@ -26,6 +31,7 @@ use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, 
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("FtProbe");
+const WM_PASTE_: u32 = 0x0302;
 const WM_GIVE_FOREGROUND: u32 = WM_APP + 1;
 const CLOSE_TIMER: usize = 1;
 
@@ -66,6 +72,8 @@ const WM_MENU_ASKS: u32 = WM_APP + 3;
 thread_local! {
     /// The raw box's text, as code units.
     static RAW: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The edit box's own window procedure, when the box is watched for `FT_PROBE_LOG`.
+    static OLD_EDIT_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     /// How many times the menu bar was asked to open.
     static MENU_ASKS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
@@ -111,6 +119,11 @@ fn window(title: &str, x: i32, y: i32, box_: Option<Box_>) {
         let edit = CreateWindowExW(WS_EX_CLIENTEDGE, class, w!(""), WS_CHILD | WS_VISIBLE | style, 10, 10, 400, height, Some(hwnd), None, Some(instance), None)
             .expect("probe edit");
         ImmAssociateContext(edit, HIMC::default());
+        if box_ == Some(Box_::Edit) && probe_log().is_some() {
+            let old = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
+            OLD_EDIT_PROC.with(|o| o.set(old));
+            plog(&format!("probe: top {:#x} edit {:#x}", hwnd.0 as usize, edit.0 as usize));
+        }
         let _ = SetFocus(Some(edit));
         if !editor {
             SetTimer(Some(hwnd), CLOSE_TIMER, 20_000, None);
@@ -124,6 +137,9 @@ fn window(title: &str, x: i32, y: i32, box_: Option<Box_>) {
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if probe_log().is_some() {
+        watch("top", msg, wp, lp);
+    }
     // SAFETY: messages of this process's own window.
     unsafe {
         match msg {
@@ -154,6 +170,83 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// The file named by `FT_PROBE_LOG`, if any.
+fn probe_log() -> Option<&'static std::path::Path> {
+    static LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| std::env::var_os("FT_PROBE_LOG").map(std::path::PathBuf::from)).as_deref()
+}
+
+/// Appends a line to the probe's log, with the time in seconds since 1970.
+fn plog(text: &str) {
+    use std::io::Write;
+    let Some(path) = probe_log() else { return };
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{t:.6} {text}");
+    }
+}
+
+/// Logs a key message, a focus change or an activation of one of the probe's windows.
+fn watch(who: &str, msg: u32, wp: WPARAM, lp: LPARAM) {
+    let name = match msg {
+        WM_KEYDOWN => "WM_KEYDOWN",
+        WM_KEYUP => "WM_KEYUP",
+        WM_SYSKEYDOWN => "WM_SYSKEYDOWN",
+        WM_SYSKEYUP => "WM_SYSKEYUP",
+        WM_CHAR => "WM_CHAR",
+        WM_SYSCHAR => "WM_SYSCHAR",
+        WM_SETFOCUS => "WM_SETFOCUS",
+        WM_KILLFOCUS => "WM_KILLFOCUS",
+        WM_ACTIVATE => "WM_ACTIVATE",
+        WM_ACTIVATEAPP => "WM_ACTIVATEAPP",
+        _ => return,
+    };
+    // Characters other than Ctrl+V's are typed text: only their arrival is logged, not what they are.
+    let wp_shown = if matches!(msg, WM_CHAR | WM_SYSCHAR) && wp.0 != 0x16 { "a character".to_string() } else { format!("{:#x}", wp.0) };
+    // SAFETY: plain queries.
+    let (tick, ctrl) = unsafe { (GetMessageTime(), GetKeyState(0x11) < 0) };
+    plog(&format!("{who} {name} wparam {wp_shown} lparam {:#x}, message time {tick}, ctrl down {ctrl}", lp.0 as usize));
+}
+
+/// Who holds the clipboard open, the clipboard's number, and whether it holds text.
+fn clipboard_state() -> String {
+    use ft_launcher_win::windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable};
+    // SAFETY: plain queries; the buffer outlives the call.
+    unsafe {
+        let open = match GetOpenClipboardWindow() {
+            Ok(h) if !h.is_invalid() => {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(h, &mut buf).max(0) as usize;
+                format!("{:#x} pid {pid} class \"{}\"", h.0 as usize, String::from_utf16_lossy(&buf[..n]))
+            }
+            _ => "none".into(),
+        };
+        format!("open by {open}, number {}, text {}", GetClipboardSequenceNumber(), IsClipboardFormatAvailable(13).is_ok())
+    }
+}
+
+/// The watched edit box: logs its keys and focus, and around each paste (Ctrl+V's character, or `WM_PASTE`)
+/// the clipboard's state before the box handles it and the text's length after.
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    watch("edit", msg, wp, lp);
+    let old = OLD_EDIT_PROC.with(|o| o.get());
+    // SAFETY: the box's own procedure, stored when the box was subclassed, called with the message it got.
+    let call = || unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(old), hwnd, msg, wp, lp) };
+    let paste = (msg == WM_CHAR && wp.0 == 0x16) || msg == WM_PASTE_;
+    if !paste {
+        return call();
+    }
+    // SAFETY: a message to this process's own box.
+    let len = || unsafe { SendMessageW(hwnd, WM_GETTEXTLENGTH, None, None).0 };
+    let what = if msg == WM_PASTE_ { "WM_PASTE" } else { "Ctrl+V's character" };
+    plog(&format!("edit paste by {what}: before, {}, length {}", clipboard_state(), len()));
+    let r = call();
+    plog(&format!("edit paste by {what}: after, {}, length {}", clipboard_state(), len()));
+    r
 }
 
 /// The raw box: keeps exactly the code units it is given.

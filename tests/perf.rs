@@ -15,7 +15,9 @@
 //! It also scans this machine's real sources once, read only, with the launcher's own scanner and indexer, and
 //! measures PERF-05 both on a lone watched folder and on the real sources with a watched folder in the user
 //! desktop's place. `FT_MEASURE_ONLY=REAL` runs only that part; `FT_MEASURE_ONLY=PERF-04` stops after PERF-04;
-//! `FT_MEASURE_ONLY=PERF-204` runs only the PERF-204 loop (`FT_MEASURE_PERF204_SAMPLES` sets its samples).
+//! `FT_MEASURE_ONLY=PERF-204` runs only the PERF-204 loop (`FT_MEASURE_PERF204_SAMPLES` sets its samples), with
+//! the launcher's clipboard trace and the desk editor's log switched on and every sample's record written to
+//! `FT_MEASURE_PERF204_RECORDS` (default: the output file's name with `.records.txt` added).
 
 #[path = "desktop/kit.rs"]
 #[allow(dead_code)]
@@ -342,6 +344,18 @@ fn main() {
     // `FT_MEASURE_ONLY=PERF-204`: the PERF-204 loop alone, after the twelve texts are copied, for a close look
     // at the paste (best with a launcher built with the test feature, whose log carries the trace).
     if std::env::var("FT_MEASURE_ONLY").as_deref() == Ok("PERF-204") {
+        // The diagnosis of a paste that does not arrive: the launcher's clipboard holds and paste surroundings
+        // (a launcher built with the test feature) and the desk editor's keys, focus and pastes, in every
+        // sample's record. Set before the editor and the launcher start, so both inherit them.
+        let probe_log = data.join("probe.log");
+        // Kept beside the output file when there is one: the data folder goes with the run.
+        let records = std::env::var_os("FT_MEASURE_PERF204_RECORDS")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("FT_MEASURE_OUT").map(|o| PathBuf::from(format!("{}.records.txt", o.to_string_lossy()))))
+            .unwrap_or_else(|| data.join("perf204-records.txt"));
+        std::env::set_var("FT_TRACE_CLIPBOARD", "1");
+        std::env::set_var("FT_PROBE_LOG", &probe_log);
+        out.line(&format!("PERF-204 records: {}", records.display()));
         let desk = Desk::new();
         let _clip = kit::Clipboard::save();
         let m = start(&exe, &data);
@@ -350,7 +364,8 @@ fn main() {
             kit::copy_text(t);
         }
         std::thread::sleep(Duration::from_millis(500));
-        perf204(&mut out, &m, &desk, samples, &data.join("launcher.log"));
+        let traces = Traces { probe_log: &probe_log, records: &records };
+        perf204(&mut out, &m, &desk, samples, &data.join("launcher.log"), Some(traces));
         m.quit();
         drop(desk);
         out.line("done (PERF-204 only)");
@@ -548,7 +563,7 @@ fn main() {
         }
         out.series("PERF-01 after a history view: key-down to shown, in front, input focused", "ms", &ready_t);
         out.series("PERF-01 after a history view: key-down to the first screen frame equal to the final one (input box masked)", "ms", &frame_t);
-        perf204(&mut out, &m, &desk, samples, &data.join("launcher.log"));
+        perf204(&mut out, &m, &desk, samples, &data.join("launcher.log"), None);
         kit::set_clipboard_units(saved.as_deref());
     }
 
@@ -1077,7 +1092,9 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
 /// On a miss it records what the editor holds, the foreground window, and the launcher's log lines of that
 /// take: with a launcher built with the test feature they include the trace (the take's answer, the hide, the
 /// foreground given back and what became of the paste). At the end it counts what became of every paste.
-fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize, log: &Path) {
+/// With `traces` (the PERF-204-only run), every sample's record goes to a file: its outcome and times, and the
+/// launcher's and the desk editor's lines from the editor's emptying to the next sample.
+fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize, log: &Path, traces: Option<Traces>) {
     // `FT_MEASURE_PERF204_SAMPLES` sets the number of samples of this one, for a closer look at it.
     let samples = std::env::var("FT_MEASURE_PERF204_SAMPLES").ok().and_then(|v| v.parse().ok()).unwrap_or(samples);
     let _clip = kit::Clipboard::save();
@@ -1086,9 +1103,13 @@ fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize, log: &Path)
     let (mut hide_t, mut paste_t) = (Vec::new(), Vec::new());
     let mut pasted = 0;
     let log_len = || std::fs::read_to_string(log).map(|t| t.len()).unwrap_or(0);
+    let probe_len = || traces.as_ref().and_then(|t| std::fs::read_to_string(t.probe_log).ok()).map_or(0, |t| t.len());
+    let since = |path: &Path, at: usize| std::fs::read_to_string(path).unwrap_or_default().get(at..).unwrap_or("").to_string();
+    let mut records = traces.as_ref().map(|t| std::fs::File::create(t.records).expect("the records file"));
     let run_start = log_len();
     for sample in 0..samples {
         let log_at = log_len();
+        let probe_at = probe_len();
         desk.focus_editor();
         send_to(edit_of(desk.editor), 0x000C, 0);
         assert!(desk.editor_text().is_empty(), "PERF-204: the editor emptied");
@@ -1119,14 +1140,30 @@ fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize, log: &Path)
             let which = order.iter().position(|t| *t == got).map_or_else(|| format!("none of the texts, {} characters", got.chars().count()), |i| format!("row {i}"));
             out.line(&format!("PERF-204 miss in sample {}: row {row} wanted, the editor holds {which}", sample + 1));
             out.line(&format!("  hidden after {:.2} ms; foreground now {}", ms(hidden), describe_window(foreground())));
-            for l in std::fs::read_to_string(log).unwrap_or_default().get(log_at..).unwrap_or("").lines() {
+            for l in since(log, log_at).lines() {
                 out.line(&format!("  log: {l}"));
+            }
+            if let Some(t) = &traces {
+                for l in since(t.probe_log, probe_at).lines() {
+                    out.line(&format!("  probe: {l}"));
+                }
             }
         }
         hide_t.push(ms(hidden));
         let taken = order.remove(row);
         order.insert(0, taken);
         std::thread::sleep(Duration::from_millis(300));
+        if let (Some(f), Some(t)) = (records.as_mut(), &traces) {
+            use std::io::Write;
+            let outcome = if paste_t.last().is_some_and(|p| p.is_finite()) { "pasted".to_string() } else { format!("MISS, the editor holds {} characters", desk.editor_text().chars().count()) };
+            let _ = writeln!(f, "== sample {}: row {row}, {outcome}, hidden {:.2} ms, text {:.2} ms", sample + 1, ms(hidden), paste_t.last().copied().unwrap_or(f64::NAN));
+            for l in since(log, log_at).lines() {
+                let _ = writeln!(f, "launcher: {l}");
+            }
+            for l in since(t.probe_log, probe_at).lines() {
+                let _ = writeln!(f, "probe: {l}");
+            }
+        }
     }
     out.line(&format!("PERF-204 the whole text in the editor: {pasted} of {samples}"));
     // What became of each paste, as the trace says (a launcher with the test feature only).
@@ -1141,6 +1178,12 @@ fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize, log: &Path)
     }
     out.series("PERF-204 Enter key-down to the history window not visible", "ms", &hide_t);
     out.series("PERF-204 Enter key-down to the whole text in the editor", "ms", &paste_t);
+}
+
+/// Where the PERF-204-only run's diagnosis goes: the desk editor's log and every sample's record.
+struct Traces<'a> {
+    probe_log: &'a Path,
+    records: &'a Path,
 }
 
 /// Twelve texts of the kinds a person copies: Chinese and Latin, short and long, one of many lines.
