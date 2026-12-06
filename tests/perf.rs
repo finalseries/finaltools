@@ -38,7 +38,7 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
 };
 use ft_launcher_win::windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use ft_launcher_win::windows::Win32::System::Threading::GetProcessTimes;
-use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F9, VK_MENU, VK_RETURN, VK_SHIFT};
+use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F9, VK_MENU, VK_RETURN, VK_SHIFT};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
 use ft_launcher_win::util::Apartment;
 use kit::*;
@@ -529,6 +529,7 @@ fn main() {
         }
         out.series("PERF-01 after a history view: key-down to shown, in front, input focused", "ms", &ready_t);
         out.series("PERF-01 after a history view: key-down to the first screen frame equal to the final one (input box masked)", "ms", &frame_t);
+        perf204(&mut out, &m, &desk, samples);
         kit::set_clipboard_units(saved.as_deref());
     }
 
@@ -956,6 +957,57 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
             std::thread::sleep(Duration::from_millis(1500));
             sample("history: a text copied after the picture, 1.5 s later", &m);
         }
+        if kind == "take" {
+            // Phase 6c: a take of a text, of files and of a 1920 × 1080 picture, each sampled while hidden
+            // after the take, as the steps above are after a view. The picture is put on the clipboard by this
+            // program (the take) and then read from it here, as a program pasting it would.
+            let _clip = kit::Clipboard::save();
+            let take = |what: &str, downs: usize, read_picture: bool, record: &mut dyn FnMut(&str, &Measured)| {
+                front_editor_if_needed();
+                kit::history_hotkey();
+                assert!(wait_until(WAIT, || is_shown(m.hwnd)), "the history shown for the take of {what}");
+                std::thread::sleep(Duration::from_millis(800));
+                for _ in 0..downs {
+                    press(VK_DOWN);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                press(VK_RETURN);
+                assert!(wait_until(WAIT, || !is_shown(m.hwnd)), "hidden by the take of {what}");
+                let hidden = Instant::now();
+                if read_picture {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let size = kit::clipboard_picture_size();
+                    assert_eq!(size, Some((1920, 1080)), "the picture the take put on the clipboard");
+                }
+                for at in [1500u64, 2500, 4500, 6500] {
+                    std::thread::sleep(Duration::from_millis(at).saturating_sub(hidden.elapsed()));
+                    record(&format!("take: {what}, hidden, {:.1} s after the hide", at as f64 / 1000.0), &m);
+                }
+            };
+            // The second-newest row, a one-line text.
+            take("a text (pasted into the editor)", 1, false, &mut sample);
+            let dir = root.dir("take-files");
+            let files: Vec<String> = (1..=3)
+                .map(|k| {
+                    let p = dir.join(format!("file {k}.txt"));
+                    std::fs::write(&p, b"a file").unwrap();
+                    p.display().to_string()
+                })
+                .collect();
+            kit::copy_files(&files.iter().map(String::as_str).collect::<Vec<_>>());
+            kit::copy_text("a text after the files");
+            std::thread::sleep(Duration::from_millis(1500));
+            take("three files", 1, false, &mut sample);
+            kit::copy_picture(1920, 1080, 13);
+            std::thread::sleep(Duration::from_millis(1500));
+            kit::copy_text("a text after the picture of the take");
+            std::thread::sleep(Duration::from_millis(1500));
+            take("a 1920 × 1080 picture (read back from the clipboard)", 1, true, &mut sample);
+            // A text replaces the picture on the clipboard.
+            kit::copy_text("a text after the taken picture");
+            std::thread::sleep(Duration::from_millis(1500));
+            sample("take: a text copied after the taken picture, 1.5 s later", &m);
+        }
         kit::set_clipboard_units(saved.as_deref());
     }
     m.quit();
@@ -996,6 +1048,54 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
         out.line("  held when hidden after use:");
         print_breakdown(out, r);
     }
+}
+
+/// PERF-204 with the twelve texts in the history: Enter on a highlighted one-line text (at most 2,000 characters)
+/// to the history window not visible, and to the whole text in the desk's editor, a standard edit box that takes
+/// a paste at once. The editor is emptied and in front before each sample; the row is the second-newest one-line
+/// text, so each take writes content the clipboard does not hold yet.
+fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize) {
+    let _clip = kit::Clipboard::save();
+    // Newest first, as the history lists them.
+    let mut order: Vec<String> = twelve_texts().into_iter().rev().collect();
+    let (mut hide_t, mut paste_t) = (Vec::new(), Vec::new());
+    let mut pasted = 0;
+    for _ in 0..samples {
+        desk.focus_editor();
+        send_to(edit_of(desk.editor), 0x000C, 0);
+        assert!(desk.editor_text().is_empty(), "PERF-204: the editor emptied");
+        let row = order.iter().enumerate().skip(1).find(|(_, t)| !t.contains('\n')).map(|(i, _)| i).expect("a one-line text");
+        let text = order[row].clone();
+        assert!(text.chars().count() <= 2_000);
+        kit::history_hotkey();
+        assert!(wait_until(WAIT, || m.ready()), "the history shown");
+        std::thread::sleep(Duration::from_millis(400));
+        for _ in 0..row {
+            press(VK_DOWN);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // A person at the desk waits here, not inside the timed part.
+        kit::quiet_desk();
+        let t0 = Instant::now();
+        send(&[(VK_RETURN, false), (VK_RETURN, true)]);
+        while is_shown(m.hwnd) && t0.elapsed() < Duration::from_secs(2) {}
+        let hidden = t0.elapsed();
+        while desk.editor_text() != text && t0.elapsed() < Duration::from_secs(3) {}
+        let at = t0.elapsed();
+        if desk.editor_text() == text {
+            pasted += 1;
+            paste_t.push(ms(at));
+        } else {
+            paste_t.push(f64::INFINITY);
+        }
+        hide_t.push(ms(hidden));
+        let taken = order.remove(row);
+        order.insert(0, taken);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    out.line(&format!("PERF-204 the whole text in the editor: {pasted} of {samples}"));
+    out.series("PERF-204 Enter key-down to the history window not visible", "ms", &hide_t);
+    out.series("PERF-204 Enter key-down to the whole text in the editor", "ms", &paste_t);
 }
 
 /// Twelve texts of the kinds a person copies: Chinese and Latin, short and long, one of many lines.
