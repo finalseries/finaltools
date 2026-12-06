@@ -1055,6 +1055,8 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
 /// a paste at once. The editor is emptied and in front before each sample; the row is the second-newest one-line
 /// text, so each take writes content the clipboard does not hold yet.
 fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize) {
+    // `FT_MEASURE_PERF204_SAMPLES` sets the number of samples of this one, for a closer look at it.
+    let samples = std::env::var("FT_MEASURE_PERF204_SAMPLES").ok().and_then(|v| v.parse().ok()).unwrap_or(samples);
     let _clip = kit::Clipboard::save();
     // Newest first, as the history lists them.
     let mut order: Vec<String> = twelve_texts().into_iter().rev().collect();
@@ -1087,6 +1089,9 @@ fn perf204(out: &mut Out, m: &Measured, desk: &Desk, samples: usize) {
             paste_t.push(ms(at));
         } else {
             paste_t.push(f64::INFINITY);
+            let got = desk.editor_text();
+            let which = order.iter().position(|t| *t == got).map_or_else(|| format!("none of the texts, {} characters", got.chars().count()), |i| format!("row {i}"));
+            out.line(&format!("PERF-204 miss: row {row} wanted, the editor holds {which}"));
         }
         hide_t.push(ms(hidden));
         let taken = order.remove(row);
