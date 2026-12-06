@@ -629,6 +629,7 @@ impl IoWindow {
         let Some(mut p) = self.read.get() else { return };
         // SAFETY: opening on this thread's window; closed below on every path.
         if unsafe { OpenClipboard(Some(self.hwnd)) }.is_err() {
+            crate::diag::refused("a read");
             p.attempt += 1;
             match attempt_at(p.attempt, READ_DEADLINE_MS) {
                 Some(at) => {
@@ -643,11 +644,13 @@ impl IoWindow {
             }
             return;
         }
+        let from = crate::diag::now();
         let now = seq();
         if now != p.seq {
             // The content changed while the read waited: read the new content, with a new deadline.
             // SAFETY: opened above.
             let _ = unsafe { CloseClipboard() };
+            crate::diag::held("a read found changed", from);
             self.read.set(None);
             self.handle_number(now);
             return;
@@ -655,6 +658,7 @@ impl IoWindow {
         self.read_open(p.seq);
         // SAFETY: opened above.
         let _ = unsafe { CloseClipboard() };
+        crate::diag::held("a read", from);
     }
 
     fn begin_write(&self, job: Job, reply: SyncSender<WriteOutcome>) {
@@ -675,6 +679,7 @@ impl IoWindow {
         let Some(mut w) = self.write.borrow_mut().take() else { return };
         // SAFETY: opening on this thread's window; closed below on every path.
         if unsafe { OpenClipboard(Some(self.hwnd)) }.is_err() {
+            crate::diag::refused("a write");
             w.attempt += 1;
             match attempt_at(w.attempt, WRITE_DEADLINE_MS) {
                 Some(at) => {
@@ -689,6 +694,12 @@ impl IoWindow {
             }
             return;
         }
+        let from = crate::diag::now();
+        let why = match &w.job {
+            Job::Put { purpose: Purpose::Take, .. } => "a take's write",
+            Job::Put { .. } => "a write",
+            Job::Materialise(_) => "a delayed image's rendering",
+        };
         let outcome = match w.job {
             Job::Put { prepared, purpose } => {
                 self.before_write();
@@ -752,6 +763,8 @@ impl IoWindow {
                 WriteOutcome::Written { seq: n }
             }
         };
+        // Every path above has closed the clipboard; what ran after the close takes microseconds.
+        crate::diag::held(why, from);
         let _ = w.reply.send(outcome);
     }
 
@@ -781,12 +794,15 @@ impl IoWindow {
         // SAFETY: opening on this thread's window; closed right after.
         unsafe {
             if OpenClipboard(Some(self.hwnd)).is_err() {
+                crate::diag::refused("rendering all formats");
                 return;
             }
+            let from = crate::diag::now();
             if self.owner_is_us() {
                 self.render_now();
             }
             let _ = CloseClipboard();
+            crate::diag::held("rendering all formats", from);
         }
         self.register(seq(), Own::Ignore);
         self.set_render(None);

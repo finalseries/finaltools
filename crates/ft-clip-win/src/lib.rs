@@ -5,6 +5,7 @@
 //! Content is never logged: the log lines of this crate carry sequence numbers, ids, kinds, sizes, durations and
 //! error codes only (REQ-299).
 
+pub mod diag;
 pub mod engine;
 mod io;
 mod paths;

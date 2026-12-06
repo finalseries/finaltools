@@ -276,6 +276,11 @@ pub fn run(opts: Options) -> i32 {
         return 2;
     };
     open_log(&opts.data_dir);
+    // A diagnosing run (PERF-204's): the clipboard thread's holds and the paste's surroundings in the trace.
+    #[cfg(feature = "desktop-tests")]
+    if std::env::var_os("FT_TRACE_CLIPBOARD").is_some() {
+        ft_clip_win::diag::switch_on();
+    }
     let _instance = match instance::acquire(&opts.data_dir) {
         Acquired::First(i) => i,
         Acquired::HandedOver => {

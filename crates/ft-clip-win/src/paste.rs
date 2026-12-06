@@ -103,7 +103,22 @@ pub fn deliver(origin: Option<isize>, paste: bool) -> Delivered {
     }
     let held: Vec<u16> = MODIFIERS.iter().copied().filter(|k| key_down(*k)).collect();
     let all = strokes(&held, paste);
+    // The trace (off but in a diagnosing test build): the foreground thread's state right before the keys, the
+    // keys' send, and the state right after.
+    let before = crate::diag::on().then(crate::diag::foreground_state);
+    let sent_at = crate::diag::now();
     let inserted = send(&all);
+    crate::diag::line(|| {
+        format!(
+            "diag: paste keys {all:?} to {:#x}, {inserted} of {} inserted, sent from {sent_at:.6} to {:.6}, {:.1} ms after the wait began; before: {}; after: {}",
+            origin.0 as usize,
+            all.len(),
+            crate::diag::now(),
+            start.elapsed().as_secs_f64() * 1000.0,
+            before.unwrap_or_default(),
+            crate::diag::foreground_state()
+        )
+    });
     if inserted < all.len() {
         send(&left_down(&all, inserted));
         return Delivered::NotInserted;
