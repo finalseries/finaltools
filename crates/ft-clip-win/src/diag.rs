@@ -1,7 +1,11 @@
 //! A diagnostic trace of what surrounds a paste, for finding why a paste can go missing (PERF-204's runs): every
 //! hold of the clipboard by this program's clipboard thread, with its open and close times, and the state of the
-//! foreground window's thread around the paste keys. Off unless a test build of the launcher switches it on;
-//! when off it costs one atomic load at each place it could write.
+//! foreground window's thread around the paste keys, and a watcher of every clipboard holder after a take's write.
+//!
+//! Compiled only with this crate's `diag` feature, which only ft-launcher-win's `desktop-tests` turns on; every
+//! other build compiles the empty stand-in `diag_off.rs`, so no release build contains this code or its text.
+//! Even in a test build it stays off until the launcher starts with `FT_TRACE_CLIPBOARD` set; then each place
+//! it could write costs one atomic load.
 //!
 //! The lines carry times, window handles, thread and process ids, class names and sequence numbers, never
 //! content (REQ-299). Times are seconds since 1970 with microseconds, so they line up with other processes'.
