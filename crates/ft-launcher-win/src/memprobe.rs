@@ -25,6 +25,49 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 /// Sent by the measurement harness; the window writes the report and returns 1.
 pub const WM_MEMPROBE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x30;
 
+/// The test build's allocator: the system's, counting the bytes Rust code holds, so the report can tell this
+/// program's own allocations from those of the system's components in the same heap.
+pub struct Counting;
+
+static RUST_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// SAFETY: every call is passed on to the system allocator unchanged; only a counter is kept beside it.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on.
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            RUST_LIVE.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: as above.
+        unsafe { std::alloc::System.dealloc(ptr, layout) };
+        RUST_LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: as above.
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            RUST_LIVE.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as above.
+        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            RUST_LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+            RUST_LIVE.fetch_add(new_size, std::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+}
+
 const REGION: u16 = 1;
 const BUSY: u16 = 4;
 
@@ -37,6 +80,8 @@ struct Heap {
     /// Allocation bases of the address ranges the heap's walk reported.
     allocations: BTreeSet<usize>,
     walked: bool,
+    /// The default heap's busy blocks by size: count and bytes.
+    sizes: BTreeMap<usize, (usize, usize)>,
 }
 
 fn allocation_of(p: usize) -> Option<usize> {
@@ -55,7 +100,16 @@ fn heaps() -> Vec<Heap> {
     let default = unsafe { GetProcessHeap() }.map(|h| h.0 as usize).unwrap_or(0);
     let mut out = Vec::new();
     for h in handles {
-        let mut heap = Heap { handle: h.0 as usize, default: h.0 as usize == default, summary: None, busy: 0, blocks: 0, allocations: BTreeSet::new(), walked: false };
+        let mut heap = Heap {
+            handle: h.0 as usize,
+            default: h.0 as usize == default,
+            summary: None,
+            busy: 0,
+            blocks: 0,
+            allocations: BTreeSet::new(),
+            walked: false,
+            sizes: BTreeMap::new(),
+        };
         let mut s = HEAP_SUMMARY { cb: std::mem::size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
         // SAFETY: a heap of this process and our structure.
         if unsafe { HeapSummary(h, 0, &mut s) }.as_bool() {
@@ -75,6 +129,14 @@ fn heaps() -> Vec<Heap> {
                 } else if e.wFlags & BUSY != 0 {
                     heap.busy += e.cbData as usize;
                     heap.blocks += 1;
+                    if heap.default {
+                        let n = e.cbData as usize;
+                        // Blocks of 16 KB or more by exact size; smaller ones by power of two.
+                        let key = if n >= 16 * 1024 { n } else { n.next_power_of_two() };
+                        let slot = heap.sizes.entry(key).or_default();
+                        slot.0 += 1;
+                        slot.1 += n;
+                    }
                     if !regions.iter().any(|&(a, b)| p >= a && p < b) {
                         outside.push(p);
                     }
@@ -134,22 +196,74 @@ fn module_name(base: usize) -> String {
     }
 }
 
-fn threads() -> usize {
+/// This process's threads: id and description (the name a thread was given; empty when it has none).
+fn threads() -> Vec<(u32, String)> {
+    let mut out = Vec::new();
     // SAFETY: a snapshot closed below; the entry is ours and sized.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return 0 };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return out };
         let me = GetCurrentProcessId();
         let mut te = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut n = 0;
         let mut ok = Thread32First(snap, &mut te).is_ok();
         while ok {
             if te.th32OwnerProcessID == me {
-                n += 1;
+                let d = description(te.th32ThreadID);
+                out.push((te.th32ThreadID, format!("{}@{}", if d.is_empty() { "-" } else { &d }, start_of(te.th32ThreadID))));
             }
             ok = Thread32Next(snap, &mut te).is_ok();
         }
         let _ = CloseHandle(snap);
-        n
+    }
+    out
+}
+
+/// Where a thread started: the module holding its start address and the offset in it (ntdll's
+/// `NtQueryInformationThread` with `ThreadQuerySetWin32StartAddress`, looked up at run time).
+fn start_of(tid: u32) -> String {
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+    use windows::Win32::System::Threading::{OpenThread, THREAD_QUERY_INFORMATION};
+    type Query = unsafe extern "system" fn(HANDLE, u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+    // SAFETY: ntdll is always loaded; the function's signature is the documented one; the handle is closed here.
+    unsafe {
+        let Ok(ntdll) = GetModuleHandleW(windows::core::w!("ntdll.dll")) else { return String::new() };
+        let Some(f) = GetProcAddress(ntdll, s!("NtQueryInformationThread")) else { return String::new() };
+        let query: Query = std::mem::transmute(f);
+        let Ok(h) = OpenThread(THREAD_QUERY_INFORMATION, false, tid) else { return String::new() };
+        let mut start: usize = 0;
+        let status = query(h, 9, &mut start as *mut usize as *mut _, std::mem::size_of::<usize>() as u32, std::ptr::null_mut());
+        let _ = CloseHandle(h);
+        if status != 0 || start == 0 {
+            return String::new();
+        }
+        let mut m = HMODULE::default();
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(start as *const u16), &mut m).is_err() {
+            return format!("{start:#x}");
+        }
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(Some(m), &mut buf) as usize;
+        let name = String::from_utf16_lossy(&buf[..n]);
+        let base = name.rsplit('\\').next().unwrap_or(&name).to_string();
+        format!("{base}+{:#x}", start - m.0 as usize)
+    }
+}
+
+fn description(tid: u32) -> String {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle opened and closed here; the description's memory is freed with LocalFree as documented.
+    unsafe {
+        let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else { return String::new() };
+        let d = GetThreadDescription(h);
+        let _ = CloseHandle(h);
+        match d {
+            Ok(p) => {
+                let s = p.to_string().unwrap_or_default();
+                let _ = LocalFree(Some(HLOCAL(p.0 as _)));
+                s
+            }
+            Err(_) => String::new(),
+        }
     }
 }
 
@@ -213,7 +327,16 @@ pub fn report() -> String {
 
     let mut s = String::new();
     let _ = writeln!(s, "private {before} {after}");
-    let _ = writeln!(s, "threads {threads}");
+    let _ = writeln!(s, "threads {}", threads.len());
+    for (tid, name) in &threads {
+        let _ = writeln!(s, "thread {tid} {}", if name.is_empty() { "-" } else { name });
+    }
+    let _ = writeln!(s, "rust_live {}", RUST_LIVE.load(std::sync::atomic::Ordering::Relaxed));
+    for h in heaps.iter().filter(|h| h.default) {
+        for (size, (count, bytes)) in &h.sizes {
+            let _ = writeln!(s, "hblock {size} {count} {bytes}");
+        }
+    }
     for h in &heaps {
         let (alloc, commit, reserve) = h.summary.unwrap_or((0, 0, 0));
         let _ = writeln!(

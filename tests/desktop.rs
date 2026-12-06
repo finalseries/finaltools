@@ -850,3 +850,1011 @@ fn perf08_twenty_fast_characters() {
     assert_eq!(text_of(l.edit()), q);
     assert_eq!(desk.editor_text(), "", "PERF-08: nothing went to the editor");
 }
+
+/// 02-clipboard phase 6b: the history mode shown. Each history test saves the operator's clipboard text first and
+/// puts it back last (plan 4.1); its own copies are made by this test process into the kit's temporary data
+/// folder. The take, pin, delete and the menus are phase 6c's: the vectors that end in a take run up to it, as
+/// each test says.
+mod history {
+    use super::*;
+    use ft_launcher_win::app::{WM_TEST_FRONT, WM_TEST_HOLD};
+    use ft_launcher_win::windows::Win32::Foundation::HWND;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_TAB, VK_UP};
+
+    fn value(h: HWND) -> Option<isize> {
+        Some(h.0 as isize)
+    }
+
+    /// Starts the program and gives its clipboard thread time to begin listening; nothing on the clipboard at
+    /// start is collected (the engine's rule).
+    fn start(setup: &Setup) -> Launcher {
+        let l = setup.start();
+        std::thread::sleep(Duration::from_millis(400));
+        l
+    }
+
+    /// Copies these texts, oldest first, as another program would.
+    fn copy_all(texts: &[&str]) {
+        for t in texts {
+            copy_text(t);
+        }
+    }
+
+    fn row_texts(s: &State) -> Vec<&str> {
+        s.hrows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// A second editor left of the history window, which is centred, and below the desk's editor.
+    fn second_editor() -> Editor {
+        Editor::new("e2", 20, 330)
+    }
+
+    /// What the memory probe of the test build (`WM_MEMPROBE`) reports: the private bytes, and the sizes of the
+    /// private regions outside the heaps, stacks and images (where a picture the renderer keeps would be), largest
+    /// first.
+    struct Probe {
+        private: usize,
+        others: Vec<usize>,
+    }
+
+    fn probe(l: &Launcher, setup: &Setup) -> Probe {
+        let file = setup.data.join("memprobe.txt");
+        let _ = std::fs::remove_file(&file);
+        send_to(l.hwnd, ft_launcher_win::memprobe::WM_MEMPROBE, 0);
+        let text = std::fs::read_to_string(&file).expect("the probe's report");
+        let second = |rest: &str| rest.split(' ').nth(1).and_then(|n| n.parse().ok());
+        let private = text.lines().find_map(|line| line.strip_prefix("private ").and_then(second)).expect("private bytes");
+        let mut others: Vec<usize> = text.lines().filter_map(|line| line.strip_prefix("other ").and_then(second)).collect();
+        others.sort_unstable_by(|a, b| b.cmp(a));
+        Probe { private, others }
+    }
+
+    fn memprobe(l: &Launcher, setup: &Setup) -> Vec<usize> {
+        probe(l, setup).others
+    }
+
+    fn log_of(setup: &Setup) -> String {
+        std::fs::read_to_string(setup.data.join("launcher.log")).unwrap_or_default()
+    }
+
+    /// CW-01 and CW-02: the first keys after the hotkey reach the search box; the hotkey again hides it and the
+    /// editor, the origin, has the focus again; the clipboard is unchanged.
+    #[test]
+    fn cw_01_cw_02_the_history_takes_the_first_keys_and_the_hotkey_toggles_back() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw01");
+        let l = start(&setup);
+        copy_text("cw01 seed");
+        desk.focus_editor();
+        history_hotkey_then_text("abc");
+        let s = l.wait_shown("CW-01 text", |s| s.mode == "history" && s.htext == "abc");
+        assert_eq!(text_of(l.edit()), "abc", "CW-01: the search box");
+        assert_eq!(desk.editor_text(), "", "CW-01: the editor got none of the characters");
+        assert_eq!(s.origin, value(desk.editor), "CW-01: the origin is the editor");
+        let before = clipboard_units();
+        history_hotkey();
+        l.wait_hidden("CW-02 hidden");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "CW-02: the editor has the focus again; {}", desk_report());
+        assert_eq!(l.state().mode, "hidden");
+        assert_eq!(clipboard_units(), before, "CW-02: the clipboard is unchanged");
+    }
+
+    /// CW-03: Esc clears the box first, then hides.
+    #[test]
+    fn cw_03_escape_clears_then_hides() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw03");
+        let l = start(&setup);
+        l.history();
+        type_text("abc");
+        l.wait("CW-03 typed", |s| s.htext == "abc");
+        press(VK_ESCAPE);
+        l.wait("CW-03 cleared", |s| s.htext.is_empty());
+        assert!(l.shown(), "CW-03: still shown after the first Esc");
+        press(VK_ESCAPE);
+        l.wait_hidden("CW-03 hidden");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "CW-03: back to the editor");
+    }
+
+    /// CW-04: a click elsewhere hides it; the clipboard is unchanged.
+    #[test]
+    fn cw_04_a_click_elsewhere_hides() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw04");
+        let l = start(&setup);
+        copy_text("cw04 seed");
+        l.history();
+        let before = clipboard_units();
+        click_client(desk.editor, 200, 100, false);
+        l.wait_hidden("CW-04 hidden");
+        assert_eq!(clipboard_units(), before, "CW-04: the clipboard is unchanged");
+    }
+
+    /// CW-05 (REQ-250): each summon starts with an empty box, 全部 and the first row.
+    #[test]
+    fn cw_05_each_summon_starts_empty_on_all_with_the_first_row() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cw05");
+        let l = start(&setup);
+        copy_all(&["abc one", "abc two", "other"]);
+        l.history();
+        l.wait("CW-05 three rows", |s| s.hrows.len() == 3);
+        type_text("abc");
+        l.wait("CW-05 searched", |s| s.htext == "abc" && s.hrows.len() == 2);
+        press(VK_TAB);
+        press(VK_TAB);
+        l.wait("CW-05 filter 图片", |s| s.hfilter == "Image");
+        history_hotkey();
+        l.wait_hidden("CW-05 hidden");
+        l.history();
+        let s = l.wait("CW-05 fresh", |s| s.htext.is_empty() && s.hfilter == "All" && s.hrows.len() == 3);
+        assert_eq!(s.hselected, Some(0), "CW-05: the first row");
+        assert_eq!(text_of(l.edit()), "");
+    }
+
+    /// CW-06 up to the take (the take is phase 6c's): from the input window to the history in one step, the
+    /// origin still the editor.
+    #[test]
+    fn cw_06_from_the_input_window_to_the_history_the_origin_is_the_editor() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw06");
+        let l = start(&setup);
+        copy_text("hello");
+        l.summon();
+        history_hotkey();
+        let s = l.wait_shown("CW-06 the history", |s| s.mode == "history" && s.hrows.len() == 1);
+        assert_eq!(s.origin, value(desk.editor), "CW-06: the origin is the editor, not the input window");
+        assert_eq!(row_texts(&s), vec!["hello"]);
+        assert!(wait_until(WAIT, || foreground() == l.hwnd), "CW-06: the history in front");
+    }
+
+    /// CW-07 (REQ-254): no taskbar button and no Alt+Tab entry while the history is shown.
+    #[test]
+    fn cw_07_no_taskbar_button_and_no_alt_tab_entry() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cw07");
+        let l = start(&setup);
+        l.history();
+        // SAFETY: plain query.
+        let ex = unsafe { GetWindowLongPtrW(l.hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0, "CW-07: a tool window");
+        assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "CW-07: not an app window");
+    }
+
+    /// CW-08 (REQ-256): an empty history shows its empty state.
+    #[test]
+    fn cw_08_an_empty_history_shows_its_empty_state() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cw08");
+        let l = start(&setup);
+        l.history();
+        let s = l.wait("CW-08 empty", |s| s.hstatus.is_some());
+        assert_eq!(s.hstatus.as_deref(), Some("剪贴板历史为空"));
+        assert!(s.hrows.is_empty());
+    }
+
+    /// CW-09 (REQ-249): the history hotkey is taken; the program starts and says so.
+    #[test]
+    fn cw_09_a_taken_history_hotkey_is_reported() {
+        let _one = serial();
+        let _desk = Desk::new();
+        // SAFETY: a thread hotkey of this test process, released below.
+        let taken = unsafe { RegisterHotKey(None, 0x3F01, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x7A) }.is_ok();
+        assert!(taken, "the test could take the history hotkey first");
+        let setup = Setup::new("cw09");
+        let mut l = setup.start();
+        let s = l.wait("CW-09 notice", |s| s.notice.is_some());
+        // SAFETY: releasing the hotkey taken above.
+        unsafe {
+            let _ = UnregisterHotKey(None, 0x3F01);
+        }
+        let notice = s.notice.unwrap();
+        assert!(notice.contains("Ctrl+Alt+Shift+F11") && notice.contains("剪贴板历史"), "CW-09: {notice}");
+        assert!(wait_until(WAIT, || l.notice_shown()), "CW-09: the notice is on screen");
+        assert!(l.alive(), "CW-09: the program keeps running");
+    }
+
+    /// CW-10 (REQ-258): a copy while shown puts the new item first and keeps the highlight on the same item.
+    #[test]
+    fn cw_10_a_copy_while_shown_keeps_the_highlighted_item() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cw10");
+        let l = start(&setup);
+        copy_all(&["one", "two", "three", "four", "five"]);
+        l.history();
+        l.wait("CW-10 five rows", |s| s.hrows.len() == 5);
+        press(VK_DOWN);
+        press(VK_DOWN);
+        let s = l.wait("CW-10 third", |s| s.hselected == Some(2));
+        assert_eq!(s.hrows[2].text, "three");
+        copy_text("six");
+        let s = l.wait("CW-10 six rows", |s| s.hrows.len() == 6);
+        assert_eq!(s.hrows[0].text, "six", "CW-10: the new item first");
+        assert_eq!(s.hselected, Some(3), "CW-10: the same item, now the fourth row");
+        assert_eq!(s.hrows[3].text, "three");
+        assert!(l.shown());
+    }
+
+    /// CW-11 (REQ-263): the preview counts code points.
+    #[test]
+    fn cw_11_the_preview_counts_code_points() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cw11");
+        let l = start(&setup);
+        copy_text("甲\u{20000}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}");
+        l.history();
+        let s = l.wait("CW-11 preview", |s| s.hpreview.as_deref().is_some_and(|p| p.contains("\tlines\t")));
+        let p = s.hpreview.unwrap();
+        assert!(p.contains("  ·  7 个字符"), "CW-11: {p}");
+    }
+
+    /// CW-12 up to the take (the take is phase 6c's): shown without the focus with E2 in front, the hotkey
+    /// brings the history back as it was, the next character reaches it, and E2 becomes the origin. The history
+    /// is kept shown without the focus by the test build's hold message, then a click on E2.
+    #[test]
+    fn cw_12_the_history_without_the_focus_comes_back_and_takes_e2_as_origin() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let e2 = second_editor();
+        let setup = Setup::new("cw12");
+        let l = start(&setup);
+        copy_text("hello");
+        desk.focus_editor();
+        l.history();
+        type_text("he");
+        let s = l.wait("CW-12 typed", |s| s.htext == "he" && s.hrows.len() == 1);
+        assert_eq!(s.origin, value(desk.editor), "CW-12: E1 is the origin at first");
+        assert_eq!(send_to(l.hwnd, WM_TEST_HOLD, 0), 1);
+        click_client(e2.hwnd, 200, 100, false);
+        assert!(wait_until(WAIT, || foreground() == e2.hwnd), "CW-12: E2 in front; {}", desk_report());
+        assert!(l.shown(), "CW-12: the history stays shown without the focus");
+        history_hotkey_then_text("l");
+        let s = l.wait_shown("CW-12 back", |s| s.htext == "hel");
+        assert!(wait_until(WAIT, || foreground() == l.hwnd), "CW-12: the history in front again");
+        assert_eq!(e2.text(), "", "CW-12: the l did not reach E2");
+        assert_eq!(desk.editor_text(), "");
+        assert_eq!(row_texts(&s), vec!["hello"], "CW-12: the list is kept");
+        assert_eq!(s.origin, value(e2.hwnd), "CW-12: E2 is the origin now");
+    }
+
+    /// CW-13 up to the take (the take and REQ-282's notice are phase 6c's): with a window of FinalTools in front,
+    /// the hotkey brings the history back and there is no origin any more. The window of FinalTools is the test
+    /// build's front window.
+    #[test]
+    fn cw_13_with_a_window_of_finaltools_in_front_the_history_comes_back_without_an_origin() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw13");
+        let l = start(&setup);
+        copy_text("hello");
+        desk.focus_editor();
+        let s = l.history();
+        assert_eq!(s.origin, value(desk.editor));
+        assert_eq!(send_to(l.hwnd, WM_TEST_FRONT, 0), 1);
+        assert!(wait_until(WAIT, || class_of(foreground()) == "FinalTools.TestFront"), "CW-13: our own window in front; {}", desk_report());
+        assert!(l.shown(), "CW-13: the history stays shown");
+        history_hotkey();
+        assert!(wait_until(WAIT, || foreground() == l.hwnd), "CW-13: the history has the focus again");
+        let s = l.wait_shown("CW-13 no origin", |s| s.origin.is_none());
+        assert_eq!(s.mode, "history");
+        send_to(l.hwnd, WM_TEST_FRONT, 1);
+        press(VK_ESCAPE);
+        l.wait_hidden("CW-13 hidden");
+        assert_eq!(desk.editor_text(), "", "CW-13: E1's document is unchanged");
+    }
+
+    /// CW-14 (REQ-255, WIN-204): the input window shown with `abc`, the gate refusing: the history hotkey
+    /// switches nothing and the next key reaches the input box. The gate is the test build's gate file.
+    #[test]
+    fn cw_14_a_refused_switch_leaves_the_input_window_as_it_is() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cw14");
+        let l = start(&setup);
+        l.summon();
+        l.search("abc");
+        std::fs::write(&setup.gate, "").unwrap();
+        history_hotkey_then_text("d");
+        let s = l.wait_shown("CW-14 abcd", |s| s.text == "abcd");
+        std::fs::remove_file(&setup.gate).unwrap();
+        assert_eq!(s.mode, "launcher", "CW-14: the history did not appear");
+        assert_eq!(foreground(), l.hwnd, "CW-14: the focus stayed");
+    }
+
+    /// The code owner's ruling of 2026-12-06, the mirror of CW-14: the history shown with `ab`, the gate
+    /// refusing: the launcher's hotkey switches nothing and the next key reaches the search box.
+    #[test]
+    fn owners_ruling_2026_12_06_a_refused_switch_leaves_the_history_as_it_is() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("mirror");
+        let l = start(&setup);
+        l.history();
+        type_text("ab");
+        l.wait("typed", |s| s.htext == "ab");
+        std::fs::write(&setup.gate, "").unwrap();
+        hotkey_then_text(FIRST_KEY_GAP, "c");
+        let s = l.wait_shown("abc", |s| s.htext == "abc");
+        std::fs::remove_file(&setup.gate).unwrap();
+        assert_eq!(s.mode, "history", "the input window did not appear");
+        assert_eq!(foreground(), l.hwnd);
+    }
+
+    /// The code owner's ruling of 2026-12-06: the history shown without the focus, the gate refusing: its hotkey
+    /// leaves it where it is, behind E2, with the origin it had.
+    #[test]
+    fn owners_ruling_2026_12_06_a_refused_refocus_leaves_the_history_where_it_is() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let e2 = second_editor();
+        let setup = Setup::new("refocus");
+        let l = start(&setup);
+        desk.focus_editor();
+        l.history();
+        type_text("x");
+        l.wait("typed", |s| s.htext == "x");
+        assert_eq!(send_to(l.hwnd, WM_TEST_HOLD, 0), 1);
+        click_client(e2.hwnd, 200, 100, false);
+        assert!(wait_until(WAIT, || foreground() == e2.hwnd), "E2 in front");
+        std::fs::write(&setup.gate, "").unwrap();
+        history_hotkey();
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::remove_file(&setup.gate).unwrap();
+        assert_eq!(foreground(), e2.hwnd, "not brought to the front");
+        let s = l.state();
+        assert!(l.shown() && s.mode == "history" && s.htext == "x", "left as it was");
+        assert_eq!(s.origin, value(desk.editor), "the origin is unchanged");
+        assert_eq!(e2.text(), "");
+    }
+
+    /// REQ-249, the code owner's ruling of 2026-12-06: equal hotkeys at start; the launcher keeps its hotkey, the
+    /// history's is not registered, and the user is told to change it.
+    #[test]
+    fn req_249_owners_ruling_2026_12_06_equal_hotkeys_at_start_the_launcher_keeps_its_hotkey() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mut setup = Setup::new("equal");
+        setup.history_hotkey = HOTKEY;
+        let l = start(&setup);
+        let s = l.wait("notice", |s| s.notice.is_some());
+        let notice = s.notice.unwrap();
+        assert!(notice.contains("相同") && notice.contains("Ctrl+Alt+Shift+F9"), "{notice}");
+        let s = l.summon();
+        assert_eq!(s.mode, "launcher", "the hotkey summons the input window");
+        assert!(
+            wait_until(WAIT, || log_of(&setup).contains("equals the launcher's; not registered")),
+            "the history hotkey is not registered"
+        );
+    }
+
+    /// CN-01 to CN-06 (REQ-273, REQ-274): the highlight moves, wraps and goes to the first row of a new result;
+    /// typing after an arrow goes to the box; a click on a row highlights it and the preview shows it.
+    #[test]
+    fn cn_01_to_cn_06_the_highlight_moves_wraps_and_follows_the_list() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cn");
+        let l = start(&setup);
+        copy_all(&["e five", "d four", "c three", "b two", "a one"]);
+        l.history();
+        l.wait("five rows", |s| s.hrows.len() == 5 && s.hselected == Some(0));
+        press(VK_DOWN);
+        l.wait("CN-01", |s| s.hselected == Some(1));
+        for _ in 0..3 {
+            press(VK_DOWN);
+        }
+        l.wait("on 5", |s| s.hselected == Some(4));
+        press(VK_DOWN);
+        l.wait("CN-02 wraps to 1", |s| s.hselected == Some(0));
+        press(VK_UP);
+        l.wait("CN-03 wraps to 5", |s| s.hselected == Some(4));
+        press(VK_UP);
+        press(VK_UP);
+        l.wait("on 3", |s| s.hselected == Some(2));
+        type_text("o");
+        let s = l.wait("CN-04 the first of the new result", |s| s.htext == "o" && s.hrows.len() == 3);
+        assert_eq!(s.hselected, Some(0), "CN-04");
+        press(VK_ESCAPE);
+        l.wait("cleared", |s| s.htext.is_empty() && s.hrows.len() == 5);
+        press(VK_DOWN);
+        type_text("x");
+        l.wait("CN-05 x in the box", |s| s.htext == "x");
+        press(VK_ESCAPE);
+        let s = l.wait("cleared again", |s| s.htext.is_empty() && s.hrows.len() == 5 && s.hselected == Some(0));
+        let before = clipboard_units();
+        // CN-06: a click on the fourth row.
+        let dpi = ft_launcher_win::monitors::enumerate().infos[s.hplace[0] as usize].dpi;
+        click_client(l.hwnd, dpi.px(120), dpi.px(56 + 3 * 44 + 22), false);
+        let s = l.wait("CN-06 the fourth", |s| s.hselected == Some(3));
+        assert_eq!(s.hrows[3].text, "d four");
+        l.wait("CN-06 the preview", |s| s.hpreview.as_deref().is_some_and(|p| p.ends_with("\td four")));
+        assert!(l.shown(), "CN-06: still shown");
+        assert_eq!(clipboard_units(), before, "CN-06: the clipboard is unchanged");
+    }
+
+    /// CK-17 (REQ-216, REQ-245, REQ-262): a file list with a path gone at copy time: the row counts one file, the
+    /// preview marks the gone path and says nothing of its kind.
+    #[test]
+    fn ck_17_a_path_gone_at_copy_time_is_marked_gone_and_not_counted() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("ck17");
+        let l = start(&setup);
+        let dir = setup.root.dir("t");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, "a").unwrap();
+        let none = dir.join("none.txt");
+        copy_files(&[&a.display().to_string(), &none.display().to_string()]);
+        l.history();
+        let s = l.wait("CK-17 row", |s| s.hrows.len() == 1);
+        assert_eq!(s.hrows[0].kind, "文件");
+        assert_eq!(s.hrows[0].text, "a.txt  等 2 项：1 个文件", "CK-17: the summary");
+        let s = l.wait("CK-17 preview", |s| s.hpreview.as_deref().is_some_and(|p| p.contains("\tlines\t")));
+        let p = s.hpreview.unwrap();
+        assert!(p.contains(&format!("{}（文件）", a.display())), "CK-17: a.txt is a file: {p}");
+        assert!(p.contains(&format!("{}（已失效）", none.display())), "CK-17: none.txt gone, no kind: {p}");
+    }
+
+    /// CQ-20, CQ-26, CQ-27, CQ-31 and CQ-32 on the real window (a smoke test; the matcher's own vectors are pure
+    /// tests).
+    #[test]
+    fn cq_20_26_27_31_32_rows_show_their_hits() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cq");
+        let l = start(&setup);
+        let dir = setup.root.dir("q");
+        let zb = dir.join("周报.xlsx");
+        std::fs::write(&zb, "x").unwrap();
+        let readme = dir.join("readme.md");
+        let a1 = dir.join("alpha-1.txt");
+        let a2 = dir.join("alpha-2.txt");
+        for f in [&readme, &a1, &a2] {
+            std::fs::write(f, "x").unwrap();
+        }
+        copy_text("微信");
+        copy_files(&[&zb.display().to_string()]);
+        copy_text(&format!("{}needle", "甲".repeat(500)));
+        copy_files(&[&readme.display().to_string(), &a1.display().to_string(), &a2.display().to_string()]);
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        copy_files(&[&format!("{drive}\\")]);
+        copy_files(&["\\\\server\\share\\"]);
+        l.history();
+        let s = l.wait("all rows", |s| s.hrows.len() == 6 && s.hrows.iter().all(|r| !r.text.is_empty()));
+        assert!(row_texts(&s).iter().any(|t| t.starts_with(&format!("{drive}\\"))), "CQ-32: {:?}", row_texts(&s));
+        assert!(row_texts(&s).contains(&"\\\\server\\share"), "CQ-32: {:?}", row_texts(&s));
+        // CQ-20: the fragment with needle, marked.
+        let s = l.history_search("needle");
+        assert_eq!(s.hrows.len(), 1);
+        let r = &s.hrows[0];
+        assert!(r.text.starts_with('…') && r.text.contains("needle"), "CQ-20: {}", r.text);
+        let at = r.text.chars().position(|c| c == 'n').unwrap() as u32;
+        assert_eq!(r.marks, (at..at + 6).collect::<Vec<_>>(), "CQ-20 marks");
+        press(VK_ESCAPE);
+        // CQ-26: 微信 by its initials.
+        let s = l.history_search("wx");
+        let r = s.hrows.iter().find(|r| r.text == "微信").expect("CQ-26 hit");
+        assert_eq!(r.marks, vec![0, 1], "CQ-26 marks");
+        press(VK_ESCAPE);
+        // CQ-27: 周报.xlsx.
+        let s = l.history_search("zb");
+        let r = s.hrows.iter().find(|r| r.text.starts_with("周报.xlsx")).expect("CQ-27 hit");
+        assert_eq!(r.marks, vec![0, 1], "CQ-27 marks");
+        press(VK_ESCAPE);
+        // CQ-31: the first name that hits.
+        let s = l.history_search("alpha");
+        assert_eq!(s.hrows.len(), 1);
+        assert!(s.hrows[0].text.starts_with("alpha-1.txt"), "CQ-31: {}", s.hrows[0].text);
+        assert_eq!(s.hrows[0].marks, vec![0, 1, 2, 3, 4], "CQ-31 marks");
+        press(VK_ESCAPE);
+        // CQ-32: the drive and the share each hit by their own query only.
+        let s = l.history_search(&format!("{}\\", drive.to_lowercase()));
+        assert_eq!(s.hrows.len(), 1, "CQ-32 drive: {:?}", row_texts(&s));
+        assert!(s.hrows[0].text.starts_with(&format!("{drive}\\")));
+        press(VK_ESCAPE);
+        let s = l.history_search("share");
+        assert_eq!(row_texts(&s), vec!["\\\\server\\share"], "CQ-32 share");
+    }
+
+    /// CK-04 shown (REQ-261, REQ-263): a 640 × 480 picture is an image row in the normal zone with a thumbnail;
+    /// the preview shows the picture fitted into the pane and gives its size.
+    #[test]
+    fn ck_04_a_picture_row_has_a_thumbnail_and_the_preview_shows_it() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("ck04");
+        let l = start(&setup);
+        copy_picture(640, 480, 7);
+        assert_eq!(clipboard_text(), None, "the copy has no text");
+        l.history();
+        let s = l.wait("CK-04 row", |s| s.hrows.len() == 1 && s.hrows[0].thumb);
+        assert_eq!((s.hrows[0].kind.as_str(), s.hrows[0].zone.as_str()), ("图片", "Normal"));
+        let s = l.wait("CK-04 preview", |s| s.hpreview.as_deref().is_some_and(|p| p.contains("\tpicture\t")));
+        let p = s.hpreview.unwrap();
+        assert!(p.contains("640 × 480"), "CK-04: the size: {p}");
+        let f: Vec<&str> = p.split('\t').collect();
+        let (w, h): (u32, u32) = (f[3].parse().unwrap(), f[4].parse().unwrap());
+        assert!(w <= 640 && h <= 480 && w > 0 && (w * 480).abs_diff(h * 640) <= 640, "fitted with its aspect: {w} × {h}");
+    }
+
+    /// CR-06 (REQ-202, REQ-259): the source application is the one in front at the copy.
+    #[test]
+    fn cr_06_the_row_shows_the_application_in_front_at_the_copy() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cr06");
+        let l = start(&setup);
+        desk.focus_editor();
+        copy_text("from-a");
+        l.history();
+        let s = l.wait("CR-06 row", |s| s.hrows.len() == 1);
+        assert!(s.hrows[0].source.contains("ft-probe"), "CR-06: {:?}", s.hrows[0].source);
+    }
+
+    /// D-01 for the history window (WIN-201): inside the work area of the monitor under the pointer, centred, its
+    /// width 760 logical units at the monitor's scale.
+    #[test]
+    fn d01_history_pointer_monitor_placement() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("hd01");
+        let l = start(&setup);
+        l.history();
+        let rc = rect_of(l.hwnd);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let at = mons.place_input(ft_launcher_win::monitors::Monitors::pointer_now());
+        let m = &mons.infos[at.pointer_monitor];
+        let w = &m.work;
+        assert!(rc.left >= w.left && rc.top >= w.top && rc.right <= w.right && rc.bottom <= w.bottom, "D-01 inside the work area: {rc:?} {w:?}");
+        assert!(((rc.left + rc.right) - (w.left + w.right)).abs() <= 2, "D-01 centred");
+        assert_eq!(rc.right - rc.left, m.dpi.px(760).min(w.width()), "W x scale");
+    }
+
+    /// D-06 and REQ-257 for the history window: never dragged it is centred on the primary monitor; it comes
+    /// back where it was dropped; the input window's place is its own.
+    #[test]
+    fn d06_history_remembers_its_own_position() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m = *mons.infos.iter().find(|m| m.primary).unwrap();
+        let mut setup = Setup::new("hd06");
+        setup.settings.summon_position = SummonPosition::Remembered;
+        let l = start(&setup);
+        l.summon();
+        let launcher = rect_of(l.hwnd);
+        press(VK_ESCAPE);
+        l.wait_hidden("launcher hidden");
+        l.history();
+        let before = rect_of(l.hwnd);
+        let w = m.work;
+        assert!(((before.left + before.right) - (w.left + w.right)).abs() <= 2, "never dragged: centred on the primary monitor: {before:?}");
+        drag(before.left + m.dpi.px(6), before.top + m.dpi.px(30), -200, 60);
+        let after = l.wait("dragged", |s| s.hplace.get(1).is_some_and(|x| *x != before.left));
+        assert_eq!((after.hplace[1], after.hplace[2]), (before.left - 200, before.top + 60));
+        press(VK_ESCAPE);
+        l.wait_hidden("history hidden");
+        l.history();
+        let again = rect_of(l.hwnd);
+        assert_eq!((again.left, again.top), (before.left - 200, before.top + 60), "D-06: the same place");
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.summon();
+        let launcher_again = rect_of(l.hwnd);
+        assert_eq!((launcher_again.left, launcher_again.top), (launcher.left, launcher.top), "the input window's place is its own");
+    }
+
+    /// CM-05 and WIN-203 on one monitor: a work area smaller than the window. The window shrinks to fit inside it
+    /// and drops the preview, and the list can still be browsed and searched (the take is phase 6c's). The small
+    /// work area is the test build's cut of every work area to 500 × 300 pixels.
+    #[test]
+    fn cm_05_a_small_work_area_shrinks_the_history_window() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mut setup = Setup::new("cm05");
+        setup.work_area = Some((500, 300));
+        let l = start(&setup);
+        copy_all(&["test", "other one", "other two"]);
+        let s = l.history();
+        let rc = rect_of(l.hwnd);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m = &mons.infos[s.hplace[0] as usize];
+        let (right, bottom) = ((m.work.left + 500).min(m.work.right), (m.work.top + 300).min(m.work.bottom));
+        assert!(rc.left >= m.work.left && rc.top >= m.work.top && rc.right <= right && rc.bottom <= bottom, "CM-05 inside: {rc:?}");
+        let s = l.wait("rows", |s| s.hrows.len() == 3);
+        assert_eq!(s.hplace[6], 0, "WIN-203: no preview pane");
+        assert!(s.hplace[5] < 9, "WIN-203: fewer rows");
+        press(VK_DOWN);
+        l.wait("browsed", |s| s.hselected == Some(1));
+        let s = l.history_search("test");
+        assert_eq!(row_texts(&s), vec!["test"]);
+    }
+
+    /// Twelve texts for the memory vectors: Chinese and Latin, short and long, and one of 40 lines for the preview.
+    fn twelve_texts() -> Vec<String> {
+        let long = (1..=40).map(|k| format!("第{k}行：会议纪要与记事本 line {k} of the preview\n")).collect::<Vec<_>>().concat();
+        let mut v: Vec<String> = [
+            "微信",
+            "https://example.com/a/very/long/path/of/a/link?with=query&and=more",
+            "会议纪要：下周二上午十点，三楼会议室",
+            "cargo test --workspace",
+            "网易云音乐 每日推荐",
+            "Quarterly report, final draft",
+            "银行客户端的转账说明与注意事项",
+            "SELECT * FROM items WHERE zone = 'normal'",
+            "记事本",
+            "计算器 12345 + 67890",
+            "腾讯会议 号码 123 456 789",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        v.push(long);
+        v
+    }
+
+    /// PERF-208 and plan 1.6's hide from the history mode, the renderer diagnostic of plan 1.8 S2. The baseline is
+    /// the launcher hidden after a summon, once its own block has gone back (6.5 s). While the history is shown the
+    /// rasteriser holds one private block of 4 MB or more outside the heaps; sampled from 4.5 s after a hide from
+    /// the history mode, there is none, and the private bytes are at most the baseline plus S2's 1.5 MB. With no
+    /// release at the hide, or the 1 × 1 frame of design.md section 4 instead, the rasteriser's per-thread scratch
+    /// stays (6 to 12 MB at twelve rows) and this fails.
+    #[test]
+    fn perf_208_after_a_history_hide_no_rasteriser_block_of_the_history_size_stays() {
+        const FOUR_MB: usize = 4 * 1024 * 1024;
+        const S2_LINE: usize = 1536 * 1024;
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("perf208");
+        let l = start(&setup);
+        l.summon();
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        let texts = twelve_texts();
+        for t in &texts {
+            copy_text(t);
+        }
+        std::thread::sleep(Duration::from_millis(6500));
+        let base = probe(&l, &setup).private;
+        let large = |sizes: &[usize]| sizes.iter().copied().filter(|b| *b >= FOUR_MB).collect::<Vec<_>>();
+        l.history();
+        l.wait("rows", |s| s.hrows.len() == texts.len());
+        let shown = memprobe(&l, &setup);
+        eprintln!("PERF-208 shown: {:?}", &shown[..shown.len().min(4)]);
+        assert_eq!(large(&shown).len(), 1, "the probe sees the history-size block while shown: {shown:?}");
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        let t = Instant::now();
+        std::thread::sleep(Duration::from_millis(4500));
+        for _ in 0..4 {
+            let hidden = probe(&l, &setup);
+            let at = t.elapsed().as_millis();
+            eprintln!("PERF-208 {at} ms after the hide: private {} (baseline {base}); {:?}", hidden.private, &hidden.others[..hidden.others.len().min(4)]);
+            assert!(large(&hidden.others).is_empty(), "PERF-208: a block of 4 MB or more stays after the hide: {:?}", hidden.others);
+            assert!(
+                hidden.private <= base + S2_LINE,
+                "PERF-208: {at} ms after the hide the private bytes are {} against the baseline {base}, more than S2's 1.5 MB above it",
+                hidden.private
+            );
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    }
+
+    /// The launcher's result area as shown on screen: the window below its input box, as 32-bit pixels.
+    fn result_area(l: &Launcher) -> Vec<u8> {
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+        let (win, edit) = (rect_of(l.hwnd), rect_of(l.edit()));
+        let (x, y, w, h) = (win.left, edit.bottom, win.right - win.left, win.bottom - edit.bottom);
+        assert!(w > 0 && h > 0, "a result area below the input box: {win:?} {edit:?}");
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap.
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp.into());
+            let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY);
+            GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+        buf
+    }
+
+    /// The result area once two captures 300 ms apart agree (icons arrive after the first frame).
+    fn settled_result_area(l: &Launcher) -> Vec<u8> {
+        let mut last = result_area(l);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = result_area(l);
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the launcher's result area did not settle");
+    }
+
+    /// Plan 1.6: a hide from the history mode lets the renderer's factory go, so the launcher summoned right after
+    /// it draws with a new one. It finds, selects and draws as before: the same query's result area is the same,
+    /// pixel for pixel, as before any history view, and Down, Esc and Esc work as before.
+    #[test]
+    fn the_launcher_right_after_a_history_hide_draws_and_works_as_before() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("afterhist");
+        let dir = setup.root.dir("资料");
+        let files: Vec<_> = ["factory-one.txt", "factory-two.txt"].iter().map(|n| dir.join(n)).collect();
+        for f in &files {
+            std::fs::write(f, b"after a history hide").unwrap();
+        }
+        setup.write_user_data(&user_with(&[(&files[0], false), (&files[1], false)]));
+        let l = start(&setup);
+        copy_all(&twelve_texts().iter().map(|t| t.as_str()).collect::<Vec<_>>());
+        l.summon();
+        let before = l.search("factory");
+        assert_eq!(before.rows.len(), 2, "two results: {:?}", before.names());
+        let before_pixels = settled_result_area(&l);
+        assert!(before_pixels.chunks(4).any(|p| p != &before_pixels[..4]), "the result area is drawn, not one colour");
+        l.clear();
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.history();
+        l.wait("rows", |s| s.hrows.len() == 12);
+        press(VK_ESCAPE);
+        l.wait_hidden("history hidden");
+        l.summon();
+        let after = l.search("factory");
+        assert_eq!((after.names(), after.selected), (before.names(), before.selected), "the same results and selection");
+        assert_eq!(after.mode, before.mode, "the launcher mode");
+        let after_pixels = settled_result_area(&l);
+        assert_eq!(after_pixels.len(), before_pixels.len(), "the same result area");
+        let differ = after_pixels.chunks(4).zip(before_pixels.chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "the result area drawn with the new factory differs from before in {differ} pixels");
+        press(VK_DOWN);
+        l.wait("Down moves the selection", |s| s.selected == Some(1));
+        press(VK_ESCAPE);
+        l.wait("Esc clears", |s| s.text.is_empty());
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc hides");
+    }
+
+    /// The vectors that need LAYOUT-1 (three monitors, M2 at 150 %, M3 portrait at negative coordinates). On a
+    /// desk with fewer monitors they are skipped, saying so; they run on a LAYOUT-1 desk.
+    fn layout_1(vector: &str) -> bool {
+        let n = ft_launcher_win::monitors::enumerate().infos.len();
+        if n < 3 {
+            eprintln!("{vector}: skipped: needs LAYOUT-1 (three monitors); this desk has {n}");
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn d02_history_on_m2_at_150_percent() {
+        if !layout_1("D-02 (history)") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("hd02");
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let (i, m) = mons.infos.iter().enumerate().find(|(_, m)| m.dpi.0 == 144).expect("M2 at 150 %");
+        pointer_to(m.work.left + m.work.width() / 2, m.work.top + m.work.height() / 2);
+        let s = l.history();
+        assert_eq!(s.hplace[0], i as i32, "D-02 on M2");
+        assert_eq!(s.hplace[3], m.dpi.px(760).min(m.work.width()), "D-02 W x 1.5");
+    }
+
+    #[test]
+    fn d03_history_on_m3_portrait_fully_visible() {
+        if !layout_1("D-03 (history)") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("hd03");
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m = *mons.infos.iter().find(|m| m.bounds.left < 0).expect("M3 at negative coordinates");
+        pointer_to(m.work.left + m.work.width() / 2, m.work.top + m.work.height() / 2);
+        l.history();
+        let rc = rect_of(l.hwnd);
+        assert!(rc.left >= m.work.left && rc.right <= m.work.right && rc.top >= m.work.top && rc.bottom <= m.work.bottom, "D-03 fully visible");
+    }
+
+    #[test]
+    fn d04_history_primary_monitor_mode() {
+        if !layout_1("D-04 (history)") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mut setup = Setup::new("hd04");
+        setup.settings.summon_position = SummonPosition::PrimaryMonitor;
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m2 = *mons.infos.iter().find(|m| m.dpi.0 == 144).expect("M2");
+        pointer_to(m2.work.left + 50, m2.work.top + 50);
+        let s = l.history();
+        let primary = mons.infos.iter().position(|m| m.primary).unwrap();
+        assert_eq!(s.hplace[0], primary as i32, "D-04 on M1");
+    }
+
+    #[test]
+    fn d05_history_foreground_window_monitor_mode() {
+        if !layout_1("D-05 (history)") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mons = ft_launcher_win::monitors::enumerate();
+        let (i, m2) = mons.infos.iter().enumerate().find(|(_, m)| m.dpi.0 == 144).map(|(i, m)| (i, *m)).expect("M2");
+        let e2 = Editor::new("d05", m2.work.left + 20, m2.work.top + 20);
+        let mut setup = Setup::new("hd05");
+        setup.settings.summon_position = SummonPosition::ForegroundWindowMonitor;
+        let l = start(&setup);
+        click_client(e2.hwnd, 200, 100, false);
+        assert!(wait_until(WAIT, || foreground() == e2.hwnd));
+        let m1 = mons.infos.iter().find(|m| m.primary).unwrap();
+        pointer_to(m1.work.left + 50, m1.work.top + 50);
+        history_hotkey();
+        let s = l.wait_shown("D-05", |s| s.mode == "history");
+        assert_eq!(s.hplace[0], i as i32, "D-05 on M2");
+    }
+
+    #[test]
+    fn d08_history_follows_the_pointer_to_m2_at_its_scale() {
+        if !layout_1("D-08 (history)") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("hd08");
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m1 = *mons.infos.iter().find(|m| m.primary).unwrap();
+        let (i, m2) = mons.infos.iter().enumerate().find(|(_, m)| m.dpi.0 == 144).map(|(i, m)| (i, *m)).expect("M2");
+        pointer_to(m1.work.left + 50, m1.work.top + 50);
+        l.history();
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        pointer_to(m2.work.left + 50, m2.work.top + 50);
+        let s = l.history();
+        assert_eq!(s.hplace[0], i as i32);
+        assert_eq!(s.hplace[3], m2.dpi.px(760).min(m2.work.width()), "D-08 at M2's scale");
+    }
+
+    #[test]
+    fn cm_01_both_windows_on_the_monitor_under_the_pointer() {
+        if !layout_1("CM-01") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cm01");
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m2 = *mons.infos.iter().find(|m| m.dpi.0 == 144).expect("M2");
+        pointer_to(m2.work.left + 50, m2.work.top + 50);
+        l.summon();
+        let a = rect_of(l.hwnd);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.history();
+        let b = rect_of(l.hwnd);
+        for r in [a, b] {
+            assert!(((r.left + r.right) - (m2.work.left + m2.work.right)).abs() <= 2, "CM-01 centred on M2: {r:?}");
+        }
+    }
+
+    #[test]
+    fn cm_02_a_never_dragged_history_in_remembered_mode_goes_where_the_primary_mode_puts_it() {
+        if !layout_1("CM-02") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mut setup = Setup::new("cm02");
+        setup.settings.summon_position = SummonPosition::Remembered;
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m1 = *mons.infos.iter().find(|m| m.primary).unwrap();
+        let m2 = *mons.infos.iter().find(|m| m.dpi.0 == 144).expect("M2");
+        l.summon();
+        let r = rect_of(l.hwnd);
+        drag(r.left + m1.dpi.px(6), r.top + m1.dpi.px(30), m2.work.left + 100 - r.left, m2.work.top + 100 - r.top);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.history();
+        let h = rect_of(l.hwnd);
+        assert!(((h.left + h.right) - (m1.work.left + m1.work.right)).abs() <= 2, "CM-02 on M1 as in the primary mode");
+    }
+
+    #[test]
+    fn cm_03_the_history_comes_back_where_it_was_dropped_on_m3() {
+        if !layout_1("CM-03") {
+            return;
+        }
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let mut setup = Setup::new("cm03");
+        setup.settings.summon_position = SummonPosition::Remembered;
+        let l = start(&setup);
+        let mons = ft_launcher_win::monitors::enumerate();
+        let m3 = *mons.infos.iter().find(|m| m.bounds.left < 0).expect("M3");
+        l.history();
+        let r = rect_of(l.hwnd);
+        let dpi = mons.infos[mons.of_window(l.hwnd)].dpi;
+        drag(r.left + dpi.px(6), r.top + dpi.px(30), m3.work.left + 20 - r.left, m3.work.top + 20 - r.top);
+        let dropped = rect_of(l.hwnd);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.summon();
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.history();
+        let again = rect_of(l.hwnd);
+        assert_eq!((again.left, again.top), (dropped.left, dropped.top), "CM-03 at the drop on M3");
+    }
+}

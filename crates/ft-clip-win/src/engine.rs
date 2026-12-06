@@ -24,11 +24,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ft_clip_core::capture::{Clipboard, Decision, Shape};
-use ft_clip_core::content::{Content, FilePath, FilesBody, TextShape};
+use ft_clip_core::content::{Content, FilePath, FilesBody, ImageBody, TextShape};
 use ft_clip_core::history::{file_take, Change, Clear, History, Readouts, Refusal, Store, StoreFailed, Written};
 use ft_clip_core::model::{Entry, ItemId, Kind, SourceId, Time};
+use ft_clip_core::content::PathKind;
+use ft_clip_core::search::names::{char_count, files_row, search_names, shown, text_row, RowText};
+use ft_clip_core::session::layout::fit;
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_core::store::record::Cause;
+use ft_common::placement::PointPx;
 use ft_win_common::util::log;
 
 use crate::io::{Captured, FromIo, IoHooks, Origin, Purpose, RenderSource, WriteContent};
@@ -36,7 +40,7 @@ pub use crate::io::{attempt_at, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, W
 use crate::io::Io;
 use crate::paths::{self, KIND_DEADLINE};
 use crate::source::{self, Names, FINALTOOLS};
-use crate::store::{clipboard_dir, FileStore, OpenReport, Options};
+use crate::store::{clipboard_dir, scaled, FileStore, OpenReport, Options};
 
 /// The wall clock the history's times come from.
 pub trait Clock: Send {
@@ -88,6 +92,31 @@ pub struct TakeReply {
     pub paste: bool,
     /// What the clipboard thread reported for the write, when one was made.
     pub write: Option<WriteOutcome>,
+}
+
+/// What a row shows of an item that is not shown as a hit's fragment (REQ-259 to REQ-262).
+#[derive(Clone)]
+pub enum RowSummary {
+    /// The summary of REQ-260.
+    Text(RowText),
+    /// The thumbnail (REQ-261).
+    Image(ImageBody),
+    /// The first path's name and what it was (REQ-262); the counts come from the item's measure.
+    Files { name: RowText, first: PathKind, paths: usize },
+    /// The content cannot be read: a damaged text, or an image whose pixel file is missing (REQ-243).
+    Unavailable,
+}
+
+/// What the preview pane shows of an item (REQ-263).
+#[derive(Clone)]
+pub enum Preview {
+    /// The whole text as it is shown (REQ-260's seven line breaks kept as breaks), and its length in code points.
+    Text { text: String, chars: u64 },
+    /// The picture scaled to the pane, and its own size.
+    Image { shown: ImageBody, width: u32, height: u32 },
+    /// Every path, what it was when copied, and whether it exists now (REQ-245).
+    Files(Vec<(FilePath, bool)>),
+    Unavailable,
 }
 
 /// The history as the user sees it at one instant (REQ-227, REQ-234, REQ-298).
@@ -142,6 +171,7 @@ impl Engine {
             sources,
             names: Names::default(),
             changed: false,
+            windows: Vec::new(),
         };
         let thread = std::thread::Builder::new()
             .name("clip-engine".into())
@@ -226,6 +256,53 @@ impl Engine {
         self.call(move |core| core.copy_for_user(content)).unwrap_or(WriteOutcome::Busy)
     }
 
+    /// Posts `msg` to `hwnd` after every change of the history, until the window is gone (REQ-258).
+    pub fn notify(&self, hwnd: isize, msg: u32) {
+        let _ = self.call(move |core| core.windows.push((hwnd, msg)));
+    }
+
+    /// The history window's remembered position (REQ-257).
+    pub fn remembered(&self) -> Option<PointPx> {
+        self.call(|core| core.store.remembered()).flatten()
+    }
+
+    /// Keeps the history window's remembered position (REQ-257).
+    pub fn remember(&self, at: PointPx) {
+        if let Some(Err(e)) = self.call(move |core| core.store.remember(at)) {
+            log(&format!("clip-engine: the remembered position was not kept: {e:?}"));
+        }
+    }
+
+    /// The search names of each item (REQ-267), in the order given; an item not held has none.
+    pub fn search_names(&self, ids: Vec<ItemId>) -> Vec<Vec<String>> {
+        self.call(move |core| ids.iter().map(|id| core.names_of(*id)).collect()).unwrap_or_default()
+    }
+
+    /// Search name `name` of an item; `None` when it cannot be read.
+    pub fn search_name(&self, id: ItemId, name: usize) -> Option<String> {
+        self.call(move |core| core.names_of(id).into_iter().nth(name)).flatten()
+    }
+
+    /// The summaries of these items' rows, in the order given.
+    pub fn summaries(&self, ids: Vec<ItemId>) -> Vec<RowSummary> {
+        self.call(move |core| ids.iter().map(|id| core.summary(*id)).collect()).unwrap_or_default()
+    }
+
+    /// The row of a hit (REQ-270): search name `name` of the item, with these characters marked.
+    pub fn hit_row(&self, id: ItemId, name: usize, marks: Vec<u32>) -> Option<RowText> {
+        self.call(move |core| match core.store.kind(id)? {
+            Kind::Text => core.store.text(id).ok().map(|t| text_row(t.units(), &marks)),
+            Kind::Files => core.store.files(id).ok().map(|f| files_row(f.paths(), Some((name, &marks)))),
+            Kind::Image => None,
+        })
+        .flatten()
+    }
+
+    /// The preview of an item, a picture scaled to fit `pane` pixels (REQ-263).
+    pub fn preview(&self, id: ItemId, pane: (u32, u32)) -> Preview {
+        self.call(move |core| core.preview(id, pane)).unwrap_or(Preview::Unavailable)
+    }
+
     /// Handles a change of the clipboard that no update reported (plan 1.4: a catch-up read at a summon).
     pub fn catch_up(&self) {
         let _ = self.call(|core| core.io.catch_up());
@@ -280,6 +357,8 @@ struct Core {
     names: Names,
     /// A change was kept since the last [`Event::Changed`].
     changed: bool,
+    /// Windows told of every change by a posted message: (window, message).
+    windows: Vec<(isize, u32)>,
 }
 
 /// The store as the history sees it from the engine: the file store, plus the rendering of a taken image
@@ -365,6 +444,60 @@ impl Core {
     fn announce(&mut self) {
         if std::mem::take(&mut self.changed) {
             self.broadcast(Event::Changed);
+            self.windows.retain(|(hwnd, msg)| crate::sys::post(*hwnd, *msg));
+        }
+    }
+
+    /// An item's search names (REQ-267), read without touching an image's pixels: an image has none.
+    fn names_of(&self, id: ItemId) -> Vec<String> {
+        match self.store.kind(id) {
+            Some(Kind::Text) => self.store.text(id).map(|t| search_names(&Content::Text(t))).unwrap_or_default(),
+            Some(Kind::Files) => self.store.files(id).map(|f| search_names(&Content::Files(f))).unwrap_or_default(),
+            Some(Kind::Image) | None => Vec::new(),
+        }
+    }
+
+    /// A row's summary. An image row checks only that its pixel file is there with its length (REQ-243); its
+    /// pixels are read for a preview or a take.
+    fn summary(&mut self, id: ItemId) -> RowSummary {
+        let Some(kind) = self.store.kind(id) else { return RowSummary::Unavailable };
+        match kind {
+            Kind::Text => self.store.text(id).map_or(RowSummary::Unavailable, |t| RowSummary::Text(text_row(t.units(), &[]))),
+            Kind::Files => match self.store.files(id) {
+                Ok(f) => match f.paths().first() {
+                    Some(first) => RowSummary::Files { name: files_row(f.paths(), None), first: first.kind, paths: f.paths().len() },
+                    None => RowSummary::Unavailable,
+                },
+                Err(_) => RowSummary::Unavailable,
+            },
+            Kind::Image => {
+                if !self.store.pixels_present(id) {
+                    return RowSummary::Unavailable;
+                }
+                self.store.thumbnail(id).map_or(RowSummary::Unavailable, RowSummary::Image)
+            }
+        }
+    }
+
+    fn preview(&mut self, id: ItemId, pane: (u32, u32)) -> Preview {
+        match self.store.content(id) {
+            Ok(Content::Text(t)) => Preview::Text { text: shown(t.units()), chars: char_count(t.units()) },
+            Ok(Content::Image(image)) => {
+                let (w, h) = (image.width(), image.height());
+                let (sw, sh) = fit(w, h, pane.0, pane.1);
+                Preview::Image { shown: scaled(&image, sw, sh), width: w, height: h }
+            }
+            Ok(Content::Files(f)) => {
+                let names: Vec<String> = f.paths().iter().map(|p| p.path.clone()).collect();
+                let exist = paths::exist(&names);
+                Preview::Files(f.paths().iter().cloned().zip(exist).collect())
+            }
+            Err(_) => {
+                if self.store.kind(id) == Some(Kind::Image) {
+                    self.store.check_image(id);
+                }
+                Preview::Unavailable
+            }
         }
     }
 

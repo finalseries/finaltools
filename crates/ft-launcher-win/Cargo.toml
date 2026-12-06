@@ -8,6 +8,9 @@ publish = false
 description = "Windows adapters for the launcher: window, input, rendering, sources, launching."
 
 [dependencies]
+ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
+ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
+ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 

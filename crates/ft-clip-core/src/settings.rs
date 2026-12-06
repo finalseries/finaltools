@@ -5,6 +5,7 @@
 use std::ops::RangeInclusive;
 
 use ft_common::summon::Hotkey;
+use serde::{Deserialize, Serialize};
 
 pub const MB: u64 = 1_048_576;
 
@@ -12,13 +13,16 @@ pub const MB: u64 = 1_048_576;
 pub const PIN_LIMIT: usize = 100;
 
 /// REQ-278.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TakeMode {
     Paste,
     CopyOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Kept in `clipboard.json` in the data folder ([`encode`], [`decode`]); a setting the file leaves out has its
+/// default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClipSettings {
     /// 记录剪贴板历史 (REQ-208).
     pub record: bool,
@@ -94,4 +98,45 @@ impl Default for ClipSettings {
             default_take: TakeMode::Paste,
         }
     }
+}
+
+/// The settings file, beside the launcher's files in the data folder (REQ-297).
+pub const FILE: &str = "clipboard.json";
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct Stored<T> {
+    v: u32,
+    data: T,
+}
+
+/// Why `clipboard.json` could not be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// Not JSON, or not the expected shape.
+    Unreadable,
+    /// Written by a newer format this build does not know.
+    Version(u32),
+    /// A value outside its declared range (REQ-297).
+    OutOfRange(Setting),
+}
+
+/// The file's text for these settings.
+pub fn encode(s: &ClipSettings) -> String {
+    serde_json::to_string_pretty(&Stored { v: FORMAT_VERSION, data: s }).expect("plain data serializes")
+}
+
+/// The settings in a file's text: a format this build knows, every value within its range.
+pub fn decode(text: &str) -> Result<ClipSettings, LoadError> {
+    #[derive(Deserialize)]
+    struct Head {
+        v: u32,
+    }
+    let head: Head = serde_json::from_str(text).map_err(|_| LoadError::Unreadable)?;
+    if head.v != FORMAT_VERSION {
+        return Err(LoadError::Version(head.v));
+    }
+    let stored: Stored<ClipSettings> = serde_json::from_str(text).map_err(|_| LoadError::Unreadable)?;
+    stored.data.check().map_err(LoadError::OutOfRange)?;
+    Ok(stored.data)
 }

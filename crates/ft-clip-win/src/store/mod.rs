@@ -29,23 +29,25 @@ use std::path::{Path, PathBuf};
 
 use ft_clip_core::content::{Content, FilesBody, ImageBody, PathIdentity, TextBody};
 use ft_clip_core::history::{Change, History, Store, StoreFailed};
-use ft_clip_core::model::{ItemId, SourceId};
+use ft_clip_core::model::{ItemId, Kind, SourceId};
 use ft_clip_core::settings::ClipSettings;
 use ft_clip_core::store::blob::{
-    image_from_file, pixel_file, text_from_blob, thumb_size, BlobKind, BlobName, Listed, PixelCheck, PixelHead, PIXEL_HEAD_LEN,
+    image_from_file, pixel_file, pixel_file_len, text_from_blob, thumb_size, BlobKind, BlobName, Listed, PixelCheck, PixelHead,
+    PIXEL_HEAD_LEN,
 };
 use ft_clip_core::store::compact::compact;
 use ft_clip_core::store::frame::{LogHead, Sync};
 use ft_clip_core::store::ledger::{change_steps, record_frame, Kill, Ledger, Span, Step, Where};
 use ft_clip_core::store::load::{compaction_due, load, record_at, Damage, Loaded};
 use ft_clip_core::store::record::{Body, Cause, Record};
+use ft_common::placement::PointPx;
 use ft_win_common::files::set_aside;
 
 use crate::sys;
 use disk::Disk;
 
 pub use disk::label;
-pub use thumb::thumbnail;
+pub use thumb::{scaled, thumbnail};
 
 /// The bytes a pixel file is read in.
 const READ_CHUNK: usize = 64 * 1024;
@@ -130,6 +132,8 @@ pub struct FileStore {
     sources: BTreeMap<u32, String>,
     /// Images whose pixels are known to be missing or damaged (REQ-243).
     unavailable: BTreeSet<ItemId>,
+    /// The history window's remembered position, the newest the log holds (REQ-257).
+    state: Option<PointPx>,
 }
 
 /// `<data folder>\clipboard`.
@@ -156,6 +160,7 @@ impl FileStore {
             cause: None,
             sources: BTreeMap::new(),
             unavailable: BTreeSet::new(),
+            state: None,
         };
         let mut report = OpenReport::default();
         store.disk.make_dirs();
@@ -221,6 +226,7 @@ impl FileStore {
         self.ledger = loaded.ledger;
         self.sources = loaded.sources;
         self.unavailable = loaded.unavailable;
+        self.state = loaded.state;
         loaded.thumbs
     }
 
@@ -345,6 +351,18 @@ impl FileStore {
         Ok(())
     }
 
+    /// The history window's remembered position (REQ-257).
+    pub fn remembered(&self) -> Option<PointPx> {
+        self.state
+    }
+
+    /// Keeps the history window's remembered position (REQ-257); a compaction keeps the newest.
+    pub fn remember(&mut self, at: PointPx) -> Result<(), StoreFailed> {
+        self.append(&Record::State { at })?;
+        self.state = Some(at);
+        Ok(())
+    }
+
     /// The newest name of each source id.
     pub fn sources(&self) -> &BTreeMap<u32, String> {
         &self.sources
@@ -378,6 +396,15 @@ impl FileStore {
     /// An image whose pixels were found missing or damaged (REQ-243).
     pub fn is_unavailable(&self, id: ItemId) -> bool {
         self.unavailable.contains(&id)
+    }
+
+    /// The kind of a held item, from the ledger alone.
+    pub fn kind(&self, id: ItemId) -> Option<Kind> {
+        self.ledger.get(id).map(|l| match l.body {
+            Where::InlineText | Where::TextBlob { .. } => Kind::Text,
+            Where::Paths => Kind::Files,
+            Where::Image { .. } => Kind::Image,
+        })
     }
 
     /// An item's content, checked.
@@ -433,6 +460,19 @@ impl FileStore {
         if ok {
             self.unavailable.remove(&id);
         } else if self.ledger.get(id).is_some() {
+            self.unavailable.insert(id);
+        }
+        ok
+    }
+
+    /// Whether an image's pixel file is there with its length, a check that reads no pixels: what a row shows
+    /// before the picture itself is read (REQ-243). A file found missing marks the image unavailable.
+    pub fn pixels_present(&mut self, id: ItemId) -> bool {
+        let Ok((width, height)) = self.image_size(id) else { return false };
+        let name = BlobName::new(id, BlobKind::Pixels).file_name();
+        let ok = !self.unavailable.contains(&id)
+            && std::fs::metadata(self.disk.blob_path(&name)).is_ok_and(|m| m.len() == pixel_file_len(width, height));
+        if !ok {
             self.unavailable.insert(id);
         }
         ok

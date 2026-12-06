@@ -1,6 +1,6 @@
-//! Changes that reach the running launcher from outside its window (REQ-60): new settings from a settings
-//! module in this process or from the settings file in the data folder, and launch outcomes from the launch
-//! threads. Each is kept in a shared mailbox and announced with a posted message; when posting fails, the
+//! Changes that reach the running launcher from outside its window (REQ-60, 02's REQ-297): new settings, the
+//! launcher's or the clipboard history's, from a settings module in this process or from their files in the data
+//! folder, and launch outcomes from the launch threads. Each is kept in a shared mailbox and announced with a posted message; when posting fails, the
 //! mailbox is still drained on the next message the window thread handles.
 
 use std::collections::VecDeque;
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use ft_clip_core::settings::{self as clip, ClipSettings};
 use ft_launcher_core::persist::{decode_settings, SETTINGS_FILE};
 use ft_launcher_core::session::LaunchOutcome;
 use ft_launcher_core::settings::Settings;
@@ -22,51 +23,71 @@ use crate::util::{guarded, log};
 
 /// Posted to the launcher window when new settings wait in its `SettingsLink`.
 pub const WM_SETTINGS: u32 = WM_APP + 5;
+/// Posted to the launcher window when new clipboard history settings wait in its `ClipSettingsLink`.
+pub const WM_CLIP_SETTINGS: u32 = WM_APP + 8;
 
-#[derive(Default)]
-struct LinkState {
+struct LinkState<T> {
     hwnd: isize,
-    pending: Option<Settings>,
+    msg: u32,
+    pending: Option<T>,
 }
 
 /// The in-process entry point for settings: a later settings module calls `apply` from any thread, and the
 /// running launcher applies the settings without a restart. Cheap to clone; every clone reaches the same
 /// launcher.
-#[derive(Clone, Default)]
-pub struct SettingsLink(Arc<Mutex<LinkState>>);
+pub struct Link<T>(Arc<Mutex<LinkState<T>>>);
 
-impl SettingsLink {
-    pub fn new() -> SettingsLink {
-        SettingsLink::default()
+/// The launcher's settings (REQ-60).
+pub type SettingsLink = Link<Settings>;
+/// The clipboard history's settings (02's REQ-297).
+pub type ClipSettingsLink = Link<ClipSettings>;
+
+impl<T> Clone for Link<T> {
+    fn clone(&self) -> Self {
+        Link(self.0.clone())
+    }
+}
+
+impl<T> Default for Link<T> {
+    fn default() -> Self {
+        Link(Arc::new(Mutex::new(LinkState { hwnd: 0, msg: 0, pending: None })))
+    }
+}
+
+impl<T> Link<T> {
+    pub fn new() -> Link<T> {
+        Link::default()
     }
 
     /// Hands new settings to the launcher. Settings given before the launcher window exists are applied
     /// when it does; of several given quickly, the newest wins.
-    pub fn apply(&self, settings: Settings) {
-        let hwnd = match self.0.lock() {
+    pub fn apply(&self, settings: T) {
+        let (hwnd, msg) = match self.0.lock() {
             Ok(mut s) => {
                 s.pending = Some(settings);
-                s.hwnd
+                (s.hwnd, s.msg)
             }
             Err(_) => return,
         };
-        post(hwnd, WM_SETTINGS);
+        post(hwnd, msg);
     }
 
-    pub(crate) fn attach(&self, hwnd: HWND) {
+    /// From now on, new settings are announced to `hwnd` with `msg`.
+    pub(crate) fn attach(&self, hwnd: HWND, msg: u32) {
         let pending = match self.0.lock() {
             Ok(mut s) => {
                 s.hwnd = hwnd.0 as isize;
+                s.msg = msg;
                 s.pending.is_some()
             }
             Err(_) => false,
         };
         if pending {
-            post(hwnd.0 as isize, WM_SETTINGS);
+            post(hwnd.0 as isize, msg);
         }
     }
 
-    pub(crate) fn take(&self) -> Option<Settings> {
+    pub(crate) fn take(&self) -> Option<T> {
         self.0.lock().ok().and_then(|mut s| s.pending.take())
     }
 }
@@ -115,7 +136,7 @@ impl Drop for StopEvent {
     }
 }
 
-/// Watches the settings file in the data folder: when it changes and parses, its settings go through the
+/// Watches a settings file in the data folder: when it changes and parses, its settings go through the
 /// link like any other change. A file that does not parse while running is left alone (an editor may be in
 /// the middle of writing it) and logged. Stops when dropped.
 pub struct SettingsFileWatch {
@@ -132,14 +153,29 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 }
 
 impl SettingsFileWatch {
+    /// Watches `settings.json`, the launcher's settings.
     pub fn start(dir: &Path, link: SettingsLink) -> Option<SettingsFileWatch> {
+        Self::watch(dir, SETTINGS_FILE, "settings", move |t| decode_settings(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
+    }
+
+    /// Watches `clipboard.json`, the clipboard history's settings (02's REQ-297).
+    pub fn start_clip(dir: &Path, link: ClipSettingsLink) -> Option<SettingsFileWatch> {
+        Self::watch(dir, clip::FILE, "clipboard settings", move |t| clip::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
+    }
+
+    fn watch(
+        dir: &Path,
+        name: &'static str,
+        what: &'static str,
+        apply: impl Fn(&str) -> Result<(), String> + Send + 'static,
+    ) -> Option<SettingsFileWatch> {
         // SAFETY: an unnamed manual-reset event, owned by `StopEvent`.
         let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }.ok()?));
         let watch = OwnedWatch::new(dir, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME)?;
-        let file: PathBuf = dir.join(SETTINGS_FILE);
+        let file: PathBuf = dir.join(name);
         let inner = stop.clone();
         let thread = std::thread::Builder::new()
-            .name("settings-watch".into())
+            .name(format!("{what} watch").replace(' ', "-"))
             .spawn(move || {
                 let mut seen = stamp(&file);
                 loop {
@@ -147,14 +183,14 @@ impl SettingsFileWatch {
                     // SAFETY: both handles stay open while this thread runs.
                     let r = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
                     if r != WAIT_OBJECT_0 && r.0 != WAIT_OBJECT_0.0 + 1 {
-                        log("settings watch: waiting failed; the settings file is no longer watched");
+                        log(&format!("{what} watch: waiting failed; the file is no longer watched"));
                         return;
                     }
                     if r == WAIT_OBJECT_0 {
                         return;
                     }
                     if !watch.rearm() {
-                        log("settings watch: the data folder can no longer be watched");
+                        log(&format!("{what} watch: the data folder can no longer be watched"));
                         return;
                     }
                     // SAFETY: waiting on our own event; returns early when stopping.
@@ -168,9 +204,8 @@ impl SettingsFileWatch {
                     seen = now;
                     // One change is one job: a panic while reading or applying it is logged and the watch goes on.
                     let _ = guarded("settings watch", || {
-                        match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| decode_settings(&t).map_err(|e| format!("{e:?}"))) {
-                            Ok(s) => link.apply(s),
-                            Err(e) => log(&format!("settings file changed but could not be used ({e}); left as it is")),
+                        if let Err(e) = std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| apply(&t)) {
+                            log(&format!("{what} file changed but could not be used ({e}); left as it is"));
                         }
                     });
                 }

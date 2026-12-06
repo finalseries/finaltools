@@ -8,6 +8,22 @@ use ft_launcher_win::app::{run, Options};
 use ft_launcher_win::sources::SourceDirs;
 use ft_launcher_win::storage::default_data_dir;
 
+/// Test builds only: the allocator that counts what Rust code holds, for the memory probe.
+#[cfg(feature = "desktop-tests")]
+#[global_allocator]
+static ALLOC: ft_launcher_win::memprobe::Counting = ft_launcher_win::memprobe::Counting;
+
+/// Test builds only: a summon gate that refuses while its file exists.
+#[cfg(feature = "desktop-tests")]
+struct FileGate(PathBuf);
+
+#[cfg(feature = "desktop-tests")]
+impl ft_launcher_core::session::SummonGate for FileGate {
+    fn allows_summon(&self) -> bool {
+        !self.0.exists()
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -17,7 +33,8 @@ fn main() {
     #[cfg(feature = "desktop-tests")]
     let opts = {
         // Test builds only: injected source folders (`none` turns a source off), no packaged apps, no input
-        // method on the input boxes, and a state file for the desktop tests.
+        // method on the input boxes, a state file for the desktop tests, a gate they control, and smaller work
+        // areas.
         use ft_launcher_core::catalog::SourceId;
         use ft_launcher_win::sources::Folder;
         for (name, s) in [
@@ -36,6 +53,15 @@ fn main() {
         let mut opts = Options::new(data_dir, sources);
         opts.detach_input_method = args.iter().any(|a| a == "--no-ime");
         opts.state_file = value("--state-file").map(PathBuf::from);
+        // The summon gate refuses while this file exists: the do-not-disturb case of WIN-204 and CW-14.
+        if let Some(path) = value("--gate-file") {
+            opts.gate = Box::new(FileGate(PathBuf::from(path)));
+        }
+        // Every work area cut to at most this many pixels, `<width>x<height>` (CM-05).
+        opts.work_area = value("--work-area").and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        });
         opts
     };
     #[cfg(not(feature = "desktop-tests"))]

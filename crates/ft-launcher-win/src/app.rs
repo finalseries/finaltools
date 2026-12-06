@@ -11,6 +11,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
+use ft_clip_core::settings::ClipSettings;
+use ft_clip_win::engine::{Engine, EngineOptions};
+use ft_common::summon::{EqualHotkeys, Hotkeys};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
@@ -34,7 +38,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, 
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_UP,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -42,7 +46,8 @@ use crate::dialogs::{ask_alias, modal_open, ours, pick_path, text_of, track_menu
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
-use crate::live::{LaunchMailbox, SettingsFileWatch, SettingsLink, WM_SETTINGS};
+use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
+use crate::live::{ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink, WM_CLIP_SETTINGS, WM_SETTINGS};
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::render::{Marked, Renderer, Scene, SceneLine, FONT, ICON_DIP};
@@ -54,7 +59,20 @@ use crate::util::{flush_log, guarded, log, open_log, Apartment};
 const WM_INDEXER: u32 = WM_APP + 2;
 const WM_ICON: u32 = WM_APP + 3;
 const WM_LAUNCHED: u32 = WM_APP + 4;
+/// The engine: the history changed (02's REQ-258).
+const WM_HISTORY_CHANGED: u32 = WM_APP + 6;
+/// The history worker answered.
+const WM_HISTORY_WORKER: u32 = WM_APP + 7;
+/// The clipboard history's engine has started, or could not.
+const WM_ENGINE_STARTED: u32 = WM_APP + 9;
+/// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
+/// Test builds only: a window of FinalTools comes to the front (CW-13); wParam 1 closes it again.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_FRONT: u32 = WM_APP + 0x32;
 const HOTKEY_ID: i32 = 1;
+const HISTORY_HOTKEY_ID: i32 = 2;
 const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
 const NOTICE_MS: u32 = 8000;
@@ -72,12 +90,18 @@ pub struct Options {
     /// The in-process entry point for settings (REQ-60). The settings file in the data folder is watched and
     /// goes through it too.
     pub settings: SettingsLink,
+    /// The in-process entry point for the clipboard history's settings (02's REQ-297); `clipboard.json` in the data
+    /// folder is watched and goes through it too.
+    pub clip_settings: ClipSettingsLink,
     /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
     #[cfg(feature = "desktop-tests")]
     pub detach_input_method: bool,
     /// Test builds only: after every event, write what the window shows to this file.
     #[cfg(feature = "desktop-tests")]
     pub state_file: Option<PathBuf>,
+    /// Test builds only: every monitor's work area cut to at most this width and height in pixels (CM-05).
+    #[cfg(feature = "desktop-tests")]
+    pub work_area: Option<(i32, i32)>,
 }
 
 impl Options {
@@ -88,10 +112,13 @@ impl Options {
             sources,
             gate: Box::new(AllowAll),
             settings: SettingsLink::new(),
+            clip_settings: ClipSettingsLink::new(),
             #[cfg(feature = "desktop-tests")]
             detach_input_method: false,
             #[cfg(feature = "desktop-tests")]
             state_file: None,
+            #[cfg(feature = "desktop-tests")]
+            work_area: None,
         }
     }
 }
@@ -105,6 +132,16 @@ struct Handles {
 
 struct App {
     session: Session,
+    /// The history mode (02-clipboard).
+    history: HistoryMode,
+    /// The two hotkeys as the settings give them (REQ-249).
+    hotkeys: Hotkeys,
+    clip_link: ClipSettingsLink,
+    _clip_watch: Option<SettingsFileWatch>,
+    /// The clipboard history's settings now in force.
+    clip: ClipSettings,
+    /// The engine while it starts on its own thread.
+    engine_start: Option<EngineStart>,
     store: Store,
     monitors: Monitors,
     gate: Box<dyn SummonGate>,
@@ -133,6 +170,9 @@ struct App {
     state_file: Option<PathBuf>,
     #[cfg(feature = "desktop-tests")]
     menu_open: Option<Vec<String>>,
+    /// Test builds only: the window of FinalTools that CW-13 brings to the front.
+    #[cfg(feature = "desktop-tests")]
+    test_front: HWND,
 }
 
 thread_local! {
@@ -235,8 +275,15 @@ pub fn run(opts: Options) -> i32 {
     };
     let settings = store.load_settings();
     let user = store.load_user_data();
-    let monitors = monitors::enumerate();
+    let clip_settings = store.load_clip_settings();
+    #[cfg(feature = "desktop-tests")]
+    if let Some(cut) = opts.work_area {
+        let _ = WORK_AREA.set(cut);
+    }
+    let monitors = enumerate_monitors();
     let session = Session::new(settings.clone(), user, monitors.infos.clone());
+    let hotkeys = Hotkeys::new(settings.hotkey, clip_settings.hotkey);
+    let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
 
     H.with(|c| c.set(h));
     #[cfg(feature = "desktop-tests")]
@@ -256,8 +303,15 @@ pub fn run(opts: Options) -> i32 {
     if settings_watch.is_none() {
         log("the settings file cannot be watched; settings changes reach this launcher through its link only");
     }
+    let clip_watch = SettingsFileWatch::start_clip(&opts.data_dir, opts.clip_settings.clone());
     let app = App {
         session,
+        history,
+        hotkeys,
+        clip_link: opts.clip_settings.clone(),
+        _clip_watch: clip_watch,
+        clip: clip_settings,
+        engine_start: None,
         store,
         monitors,
         gate: opts.gate,
@@ -285,18 +339,22 @@ pub fn run(opts: Options) -> i32 {
         state_file: opts.state_file.clone(),
         #[cfg(feature = "desktop-tests")]
         menu_open: None,
+        #[cfg(feature = "desktop-tests")]
+        test_front: HWND::default(),
     };
     APP.with(|c| *c.borrow_mut() = Some(app));
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
     let user_items = user_item_paths();
-    apply(Effect::RegisterHotkey(settings.hotkey));
+    register_hotkeys();
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
-    opts.settings.attach(h.hwnd);
+    opts.settings.attach(h.hwnd, WM_SETTINGS);
     // SAFETY: naming our own window; from here a second start finds it.
     if unsafe { SetWindowTextW(h.hwnd, &HSTRING::from(instance::window_title(&opts.data_dir))) }.is_err() {
         log("the launcher window could not be named; a second start will not find it");
     }
+    start_engine(&opts.data_dir, clip_settings, h.hwnd);
+    opts.clip_settings.attach(h.hwnd, WM_CLIP_SETTINGS);
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -315,8 +373,16 @@ pub fn run(opts: Options) -> i32 {
             DispatchMessageW(&msg);
         }
     }
-    // Dropping the app finishes every pending write and stops its threads.
+    // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
+    // engine.
     let app = APP.with(|c| c.borrow_mut().take());
+    let app = app.map(|mut a| {
+        if let Some(start) = a.engine_start.take() {
+            let _ = start.thread.join();
+        }
+        a.history.shutdown();
+        a
+    });
     drop(app);
     flush_log(Duration::from_secs(2));
     0
@@ -346,7 +412,7 @@ impl Drop for App {
 
 /// Launch outcomes and settings that wait in their mailboxes.
 fn drain_mailboxes() {
-    let Some((outcomes, settings)) = with(|a| (a.launched.drain(), a.settings_link.take())) else { return };
+    let Some((outcomes, settings, clip)) = with(|a| (a.launched.drain(), a.settings_link.take(), a.clip_link.take())) else { return };
     for (ticket, outcome) in outcomes {
         log(&format!("launch {ticket}: {outcome:?}"));
         dispatch(Event::LaunchFinished { ticket, outcome });
@@ -354,13 +420,35 @@ fn drain_mailboxes() {
     if let Some(s) = settings {
         apply_settings(s);
     }
+    if let Some(s) = clip {
+        apply_clip_settings(s);
+    }
 }
 
-/// New settings, from the link or the settings file, applied without a restart (REQ-60).
-fn apply_settings(s: ft_launcher_core::settings::Settings) {
+/// New settings, from the link or the settings file, applied without a restart (REQ-60). A hotkey equal to the
+/// history's is refused with a notice and the earlier one stays (02's REQ-249).
+fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
+    let Some((before, refused)) = with(|a| (a.hotkeys.history_registered(), a.hotkeys.set_launcher(s.hotkey).err())) else { return };
+    if let Some(e) = refused {
+        s.hotkey = with(|a| a.hotkeys.launcher()).unwrap_or(s.hotkey);
+        show_notice(&equal_hotkeys_text(e, false));
+    }
     let changed = with(|a| *a.session.settings() != s).unwrap_or(false);
     if changed {
-        dispatch(Event::SettingsChanged(s));
+        dispatch(Event::SettingsChanged(s.clone()));
+    }
+    // The history follows the launcher's 呼出位置 (REQ-257).
+    let history = with(|a| {
+        let mut h = *a.history.session.settings();
+        h.position = s.summon_position;
+        (h != *a.history.session.settings()).then_some(h)
+    })
+    .flatten();
+    if let Some(h) = history {
+        history_dispatch(clip::Event::SettingsChanged(h));
+    }
+    if with(|a| a.hotkeys.history_registered()).flatten() != before {
+        register_history_hotkey();
     }
 }
 
@@ -525,7 +613,27 @@ fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
             dispatch(event);
         }
         surface::Effect::Deliver { mode: Mode::History, input } => {
-            log(&format!("surface: the history mode is not part of this build; {input:?} dropped"));
+            let hidden = !with(|a| a.history.session.visible()).unwrap_or(false);
+            let event = match (input, at) {
+                (Input::Hotkey { focused }, Some(at)) => clip::Event::Hotkey { focused, at },
+                // The other half of a switch (REQ-255): the history is hidden, so its hotkey summons it.
+                (Input::Summon, Some(at)) => clip::Event::Hotkey { focused: false, at },
+                (Input::Replaced, _) => clip::Event::Replaced,
+                (_, None) => {
+                    log("surface: a summon without a place; nothing summoned");
+                    return;
+                }
+            };
+            if hidden && !matches!(event, clip::Event::Replaced) {
+                // A summon: what the clipboard holds now is collected first (plan 1.4), then the list is read.
+                if let Some(e) = with(|a| a.history.engine.clone()).flatten() {
+                    e.catch_up();
+                }
+                if let Some(items) = with(|a| a.history.load()) {
+                    history_dispatch(clip::Event::HistoryChanged(items));
+                }
+            }
+            history_dispatch(event);
         }
         surface::Effect::Refused { .. } => log("hotkey: the summon gate refused"),
         surface::Effect::Hide(how) => hide_window(how),
@@ -605,7 +713,8 @@ fn apply(effect: Effect) {
         }
         Effect::SetText(text) => set_text(&text),
         Effect::Redraw => {
-            if let Some(p) = with(|a| a.session.placement().copied()).flatten() {
+            // Only while the launcher shows the window: the history's size is its own.
+            if let Some(p) = with(|a| a.session.placement().copied().filter(|_| a.surface.shown() != Some(Mode::History))).flatten() {
                 resize(p);
             }
             ask_icons();
@@ -682,6 +791,486 @@ fn apply(effect: Effect) {
         Effect::SaveUserData => {
             with(|a| a.store.save_user_data(a.session.user()));
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ history
+
+/// Test builds only: every monitor's work area cut to this size (CM-05).
+#[cfg(feature = "desktop-tests")]
+static WORK_AREA: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+
+/// The monitors now; in test builds with their work areas cut when the tests ask for it.
+fn enumerate_monitors() -> Monitors {
+    #[cfg_attr(not(feature = "desktop-tests"), allow(unused_mut))]
+    let mut m = monitors::enumerate();
+    #[cfg(feature = "desktop-tests")]
+    if let Some((w, h)) = WORK_AREA.get() {
+        for i in &mut m.infos {
+            i.work.right = i.work.right.min(i.work.left + w);
+            i.work.bottom = i.work.bottom.min(i.work.top + h);
+        }
+    }
+    m
+}
+
+/// The history window's settings: its own hotkey and take, and the launcher's 呼出位置 (REQ-257).
+fn history_settings(launcher: &ft_launcher_core::settings::Settings, clip: &ClipSettings) -> clip::Settings {
+    clip::Settings { take: clip.default_take, position: launcher.summon_position, hotkey: clip.hotkey }
+}
+
+/// The history's session. Its gate always allows: the surface asks the program's gate for every press (WIN-204).
+fn history_session(
+    launcher: &ft_launcher_core::settings::Settings,
+    clip: &ClipSettings,
+    monitors: &Monitors,
+    remembered: Option<PointPx>,
+) -> clip::Session {
+    clip::Session::new(history_settings(launcher, clip), monitors.infos.clone(), remembered, Box::new(AllowAll))
+}
+
+/// The clipboard history's engine while it starts: the store is opened and the clipboard thread started on a
+/// thread of their own, so neither the launcher's start nor a summon right after it waits for them.
+struct EngineStart {
+    thread: std::thread::JoinHandle<()>,
+    answer: Receiver<Result<Engine, String>>,
+    /// The settings it was started with.
+    settings: ClipSettings,
+    /// Its answer has arrived.
+    ready: bool,
+}
+
+/// Starts the clipboard history's engine and clipboard threads (plan 1.1) on a thread of their own; the window is
+/// told when they are ready.
+fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) {
+    let dir = data_dir.to_path_buf();
+    let window = hwnd.0 as isize;
+    let (tx, answer) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new().name("clip-start".into()).spawn(move || {
+        let options = EngineOptions { settings, ..EngineOptions::default() };
+        let _ = tx.send(Engine::start(&dir, options));
+        // SAFETY: posting a message with no pointers in it; a window that is gone makes the call fail.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(window as *mut _)), WM_ENGINE_STARTED, WPARAM(0), LPARAM(0));
+        }
+    });
+    match thread {
+        Ok(thread) => {
+            with(|a| a.engine_start = Some(EngineStart { thread, answer, settings, ready: false }));
+        }
+        Err(e) => log(&format!("clipboard history: the engine could not be started ({e}); the history stays empty")),
+    }
+}
+
+/// Takes the started engine into the history mode: when its answer has arrived and the history is not shown (a
+/// shown history takes it at its next hide).
+fn attach_engine() {
+    if history_shown() {
+        return;
+    }
+    let Some(start) = with(|a| if a.engine_start.as_ref().is_some_and(|s| s.ready) { a.engine_start.take() } else { None }).flatten() else {
+        return;
+    };
+    let _ = start.thread.join();
+    let engine = match start.answer.try_recv() {
+        Ok(Ok(e)) => Arc::new(e),
+        Ok(Err(e)) => {
+            log(&format!("clipboard history: the engine could not start ({e}); the history stays empty"));
+            return;
+        }
+        Err(_) => {
+            log("clipboard history: the engine's start gave no answer; the history stays empty");
+            return;
+        }
+    };
+    let Some(now) = with(|a| a.clip) else { return };
+    if now != start.settings {
+        if let Err(r) = engine.set_settings(now) {
+            log(&format!("clipboard settings not applied: {r:?}"));
+        }
+    }
+    engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
+    let remembered = engine.remembered();
+    with(|a| {
+        a.history.session = history_session(a.session.settings(), &a.clip, &a.monitors, remembered);
+        a.history.engine = Some(engine);
+    });
+}
+
+/// Both hotkeys, registered at start in this one place (REQ-05, REQ-249). Equal ones: the launcher keeps its
+/// hotkey and the history's is not registered (the code owner's ruling of 2026-12-06).
+fn register_hotkeys() {
+    let Some(launcher) = with(|a| a.hotkeys.launcher()) else { return };
+    apply(Effect::RegisterHotkey(launcher));
+    register_history_hotkey();
+}
+
+/// (Re)registers the history hotkey as the two hotkeys now allow.
+fn register_history_hotkey() {
+    let h = handles();
+    let Some((wanted, history)) = with(|a| (a.hotkeys.history_registered(), a.hotkeys.history())) else { return };
+    // SAFETY: (re)registering our own hotkey on our window.
+    unsafe {
+        let _ = UnregisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID);
+    }
+    match wanted {
+        Some(hk) => {
+            // SAFETY: as above.
+            let ok = unsafe { RegisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID, modifiers(hk), u32::from(hk.virtual_key)) }.is_ok();
+            log(&format!("history hotkey {} registered: {ok}", hotkey_text(hk)));
+            history_dispatch(clip::Event::HotkeyRegistered { ok });
+        }
+        None => {
+            log(&format!("history hotkey {} equals the launcher's; not registered", hotkey_text(history)));
+            show_notice(&format!(
+                "FinalTools：剪贴板历史的快捷键 {} 与输入窗的呼出快捷键相同，暂时无法用它呼出剪贴板历史。请在设置中把它换成另一个快捷键。",
+                hotkey_text(history)
+            ));
+        }
+    }
+}
+
+fn equal_hotkeys_text(EqualHotkeys(hk): EqualHotkeys, of_history: bool) -> String {
+    let (mine, other) = if of_history { ("剪贴板历史", "输入窗的呼出") } else { ("输入窗的呼出", "剪贴板历史") };
+    format!("FinalTools：快捷键 {} 已用作{other}快捷键，{mine}快捷键的这次更改没有生效，仍使用原来的快捷键。", hotkey_text(hk))
+}
+
+/// New clipboard history settings, from the link or `clipboard.json`, applied without a restart (REQ-297). A
+/// history hotkey equal to the launcher's is refused with a notice and the earlier one stays (REQ-249).
+fn apply_clip_settings(mut s: ClipSettings) {
+    let Some((before, refused)) = with(|a| {
+        let before = a.hotkeys.history_registered();
+        let refused = a.hotkeys.set_history(s.hotkey).err();
+        (before, refused)
+    }) else {
+        return;
+    };
+    if let Some(e) = refused {
+        s.hotkey = with(|a| a.hotkeys.history()).unwrap_or(s.hotkey);
+        show_notice(&equal_hotkeys_text(e, true));
+    }
+    with(|a| a.clip = s);
+    let engine = with(|a| a.history.engine.clone()).flatten();
+    if let Some(engine) = engine {
+        if let Err(r) = engine.set_settings(s) {
+            log(&format!("clipboard settings not applied: {r:?}"));
+        }
+    }
+    let Some(settings) = with(|a| history_settings(a.session.settings(), &s)) else { return };
+    history_dispatch(clip::Event::SettingsChanged(settings));
+    if with(|a| a.hotkeys.history_registered()).flatten() != before {
+        register_history_hotkey();
+    }
+}
+
+/// One event through the history's session, then its effects, in order; then the preview follows the highlight.
+fn history_dispatch(event: clip::Event) {
+    let effects = with(|a| guarded("history event", || a.history.session.handle(event))).flatten().unwrap_or_default();
+    for e in effects {
+        if guarded("history effect", || apply_history(e)).is_none() {
+            break;
+        }
+    }
+    follow_highlight();
+    write_test_state();
+}
+
+/// The preview pane's size in pixels at the history's layout, when it has one.
+fn preview_pane(l: &HistoryLayout) -> Option<(u32, u32)> {
+    let p = l.preview?;
+    let pad = l.dpi.px(ft_clip_core::session::layout::PREVIEW_PAD_DIP);
+    let info = l.dpi.px(crate::render::PREVIEW_INFO as u32);
+    Some(((p.width() - 2 * pad).max(1) as u32, (p.height() - info - pad).max(1) as u32))
+}
+
+/// Asks the worker for the preview of the highlighted item when it changed (REQ-250, REQ-263).
+fn follow_highlight() {
+    with(|a| {
+        if !a.history.session.visible() {
+            return;
+        }
+        let pane = a.history.session.layout().as_ref().and_then(preview_pane);
+        if let Some((id, pane)) = a.history.preview_wanted(pane) {
+            a.history.send(Job::Preview { id, pane });
+        }
+    });
+}
+
+fn apply_history(effect: clip::Effect) {
+    let h = handles();
+    match effect {
+        clip::Effect::Show { placement, .. } => {
+            surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
+            with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
+            set_text("");
+            place_history(placement);
+            // SAFETY: showing, activating and focusing our own window; no borrow is held.
+            unsafe {
+                let _ = ShowWindow(h.hwnd, SW_SHOW);
+                let front = SetForegroundWindow(h.hwnd).as_bool();
+                let focus = SetFocus(Some(h.edit)).is_ok();
+                trace(|| format!("history shown: foreground taken {front}, focus set {focus}"));
+                let _ = InvalidateRect(Some(h.hwnd), None, false);
+                let _ = UpdateWindow(h.hwnd);
+            }
+        }
+        clip::Effect::Focus => {
+            // Back to the front as it is; the origin becomes the window in front now (REQ-248, REQ-287).
+            surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
+            with(|a| a.history.hold = false);
+            // SAFETY: activating and focusing our own window; no borrow is held.
+            unsafe {
+                let front = SetForegroundWindow(h.hwnd).as_bool();
+                let focus = SetFocus(Some(h.edit)).is_ok();
+                let n = text_of(h.edit).encode_utf16().count();
+                SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+                trace(|| format!("history focused again: foreground taken {front}, focus set {focus}"));
+            }
+        }
+        clip::Effect::Hide { restore_origin } => {
+            with(|a| a.history.release());
+            surface_step(surface::Event::Hidden { mode: Mode::History, restore: restore_origin }, None);
+            // Hidden, not switched: the renderer lets go of what the history's frames used (PERF-208).
+            if with(|a| a.surface.shown().is_none()).unwrap_or(false) {
+                with(|a| {
+                    if let Some(r) = a.renderer.as_mut() {
+                        r.release_at_history_hide();
+                    }
+                });
+                // An engine that started while the history was shown is taken now.
+                attach_engine();
+            }
+        }
+        clip::Effect::Move { placement, .. } => {
+            place_history(placement);
+            // SAFETY: invalidating our own window.
+            unsafe {
+                let _ = InvalidateRect(Some(h.hwnd), None, false);
+            }
+        }
+        clip::Effect::SetText(text) => set_text(&text),
+        clip::Effect::Redraw => {
+            // SAFETY: invalidating our own window.
+            unsafe {
+                let _ = InvalidateRect(Some(h.hwnd), None, false);
+            }
+        }
+        clip::Effect::Search(r) => with(|a| a.history.send(Job::Search(r))).unwrap_or(()),
+        clip::Effect::SaveRemembered(at) => {
+            if let Some(e) = with(|a| a.history.engine.clone()).flatten() {
+                e.remember(at);
+            }
+        }
+        clip::Effect::Notify(n) => show_notice(&history_notice_text(&n)),
+        // Taking, pinning, deleting, clearing and the menus are not part of this build: no key or click that
+        // leads to them is passed to the session.
+        other => log(&format!("history: {other:?} is not part of this build; ignored")),
+    }
+}
+
+fn history_notice_text(n: &clip::Notice) -> String {
+    match n {
+        clip::Notice::HotkeyUnavailable(hk) => format!(
+            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。请在设置中更换剪贴板历史的快捷键。",
+            hotkey_text(*hk)
+        ),
+        clip::Notice::Refused(r) => format!("FinalTools：操作没有完成（{r:?}）。"),
+        clip::Notice::SkippedPaths(n) => format!("FinalTools：略过了 {n} 个已失效的路径。"),
+    }
+}
+
+/// Moves the window to the history's placement at its full size, and the search box into the input row.
+fn place_history(p: ft_launcher_core::placement::Placement) {
+    let h = handles();
+    POSITIONING.with(|c| c.set(true));
+    // SAFETY: moving our own window; no borrow is held.
+    unsafe {
+        let _ = SetWindowPos(h.hwnd, Some(HWND_TOPMOST), p.x, p.y, p.width, p.max_height, SWP_NOACTIVATE);
+    }
+    POSITIONING.with(|c| c.set(false));
+    set_edit_font(p.dpi.0);
+    layout_history_edit(&ft_clip_core::session::layout::layout(&p));
+}
+
+/// The search box inside the history's input row, left of the filter chips.
+fn layout_history_edit(l: &HistoryLayout) {
+    let h = handles();
+    let dpi = l.dpi.0;
+    let right = l.search_box.right - px(dpi, 8);
+    // SAFETY: moving our own control.
+    unsafe {
+        let _ = SetWindowPos(
+            h.edit,
+            None,
+            px(dpi, EDIT_LEFT),
+            px(dpi, EDIT_TOP),
+            (right - px(dpi, EDIT_LEFT)).max(1),
+            px(dpi, EDIT_HEIGHT),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn history_shown() -> bool {
+    with(|a| a.surface.shown() == Some(Mode::History)).unwrap_or(false)
+}
+
+/// The engine says the history changed (REQ-258, CW-10): the list follows while the window is shown.
+fn on_history_changed() {
+    let Some(items) = with(|a| a.history.session.visible().then(|| a.history.load())).flatten() else { return };
+    history_dispatch(clip::Event::HistoryChanged(items));
+}
+
+/// The worker's answers: search results and previews.
+fn drain_history_worker() {
+    let Some(answers) = with(|a| a.history.answers()) else { return };
+    let mut redraw = false;
+    for answer in answers {
+        match answer {
+            Answer::Found { generation, hits } => history_dispatch(clip::Event::Found { generation, hits }),
+            Answer::Preview { id, preview } => {
+                with(|a| a.history.preview_read(id, preview));
+                redraw = true;
+            }
+        }
+    }
+    if redraw {
+        write_test_state();
+        // SAFETY: invalidating our own window.
+        unsafe {
+            let _ = InvalidateRect(Some(handles().hwnd), None, false);
+        }
+    }
+}
+
+/// The keys the history window acts on (REQ-253, REQ-269, REQ-272, REQ-274). Taking, pinning, deleting and the
+/// menus are not part of this build: their keys are kept from the search box and do nothing.
+fn pre_translate_history(msg: &MSG) -> bool {
+    let h = handles();
+    let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let mods = clip::Mods { ctrl: key_down(VK_CONTROL.0), shift: key_down(VK_SHIFT.0), alt: false };
+    match msg.message {
+        WM_KEYDOWN => {
+            let key = match vk {
+                VK_UP => Some(clip::Key::Up),
+                VK_DOWN => Some(clip::Key::Down),
+                VK_ESCAPE => Some(clip::Key::Escape),
+                VK_TAB => Some(clip::Key::Tab),
+                VK_RETURN => None,
+                _ => {
+                    // Ctrl+P, Ctrl+D, Ctrl+M and the menu key are the next phase's.
+                    let ctrl_letter = mods.ctrl && b"PDM".iter().any(|c| vk.0 == u16::from(*c));
+                    return ctrl_letter || vk == VK_APPS;
+                }
+            };
+            let composing = composing(h.edit);
+            match key {
+                Some(key) => {
+                    history_dispatch(clip::Event::Key { key, mods, composing });
+                    !composing
+                }
+                // Enter: the take is the next phase's; the key is kept from the box unless the input method
+                // takes it (REQ-272).
+                None => !composing,
+            }
+        }
+        WM_CHAR => msg.wParam.0 == 0x09,
+        WM_KEYUP => vk == VK_APPS,
+        WM_SYSKEYDOWN | WM_SYSKEYUP => vk == VK_F10,
+        _ => false,
+    }
+}
+
+/// A click in the history window: a filter chip, or a row (REQ-269, REQ-273).
+fn history_click(lp: LPARAM) {
+    let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, client_y(lp));
+    let Some((chip, row)) = with(|a| {
+        let l = a.history.session.layout()?;
+        let v = a.history.session.view();
+        let row = l.row_at(x, y).map(|s| v.top + s as usize).filter(|r| *r < v.rows.len());
+        Some((l.chip_at(x, y), row))
+    })
+    .flatten() else {
+        return;
+    };
+    if let Some(c) = chip {
+        history_dispatch(clip::Event::FilterChosen(ft_clip_core::search::Filter::ORDER[c]));
+    } else if let Some(r) = row {
+        history_dispatch(clip::Event::RowClicked(r));
+    }
+}
+
+/// The wheel over the preview pane scrolls its text or path list (REQ-263).
+fn history_wheel(wp: WPARAM, lp: LPARAM) {
+    let h = handles();
+    let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+    let mut pt = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: client_y(lp) };
+    // SAFETY: plain conversion on our window.
+    unsafe {
+        let _ = ScreenToClient(h.hwnd, &mut pt);
+    }
+    let moved = with(|a| {
+        let l = a.history.session.layout()?;
+        let p = l.preview?;
+        if pt.x < p.left || pt.x >= p.right || pt.y < p.top || pt.y >= p.bottom {
+            return None;
+        }
+        let (w, height) = HistoryMode::preview_text_area(&l, l.dpi.0)?;
+        let r = a.renderer.take()?;
+        let moved = a.history.scroll_preview(&r, w, height, -delta / 120.0 * WHEEL_DIP);
+        a.renderer = Some(r);
+        Some(moved)
+    })
+    .flatten()
+    .unwrap_or(false);
+    if moved {
+        // SAFETY: invalidating our own window.
+        unsafe {
+            let _ = InvalidateRect(Some(h.hwnd), None, false);
+        }
+    }
+}
+
+#[cfg(feature = "desktop-tests")]
+const TEST_FRONT_CLASS: &str = "FinalTools.TestFront";
+
+#[cfg(feature = "desktop-tests")]
+unsafe extern "system" fn test_front_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: default handling of a message for our window.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Test builds only: a plain window of FinalTools taken to the front, so the history is shown without the focus
+/// while no other program's window is in front (CW-13).
+#[cfg(feature = "desktop-tests")]
+fn test_front(close: bool) {
+    let old = with(|a| std::mem::take(&mut a.test_front)).unwrap_or_default();
+    // SAFETY: creating, activating and destroying a window of our own.
+    unsafe {
+        if !old.is_invalid() {
+            let _ = DestroyWindow(old);
+        }
+        if close {
+            return;
+        }
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let instance: HINSTANCE = module.into();
+        let class = HSTRING::from(TEST_FRONT_CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_front_proc),
+            hInstance: instance,
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        let Ok(w) = CreateWindowExW(WS_EX_TOOLWINDOW, &class, w!("FinalTools test"), WS_POPUP | WS_VISIBLE, 0, 0, 120, 60, None, None, Some(instance), None)
+        else {
+            return;
+        };
+        let front = SetForegroundWindow(w).as_bool();
+        trace(|| format!("test front window: foreground taken {front}"));
+        with(|a| a.test_front = w);
     }
 }
 
@@ -1031,6 +1620,9 @@ fn pre_translate(msg: &MSG) -> bool {
     if msg.hwnd != h.edit {
         return false;
     }
+    if history_shown() {
+        return pre_translate_history(msg);
+    }
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
     match msg.message {
         WM_KEYDOWN => {
@@ -1067,7 +1659,7 @@ fn pre_translate(msg: &MSG) -> bool {
 }
 
 fn refresh_monitors() {
-    let now = monitors::enumerate();
+    let now = enumerate_monitors();
     let changed = with(|a| {
         if a.monitors != now {
             a.monitors = now.clone();
@@ -1080,17 +1672,26 @@ fn refresh_monitors() {
     if changed {
         let work: Vec<String> = now.infos.iter().map(|m| format!("{:?}", m.work)).collect();
         log(&format!("monitors: changed, work areas {}", work.join(", ")));
+        history_dispatch(clip::Event::MonitorsChanged(now.infos.clone()));
         dispatch(Event::MonitorsChanged(now.infos));
     }
 }
 
-fn on_hotkey() {
+fn on_hotkey(id: i32) {
     refresh_monitors();
-    let visible = with(|a| a.surface.shown().is_some()).unwrap_or(false);
+    let mode = if id == HISTORY_HOTKEY_ID { Mode::History } else { Mode::Launcher };
+    let shown = with(|a| a.surface.shown()).flatten();
+    let visible = shown.is_some();
     // SAFETY: plain query.
     let fg = unsafe { GetForegroundWindow() };
-    let focused = visible && ours(fg);
-    trace(|| format!("hotkey: received, window visible {visible}, foreground {}", describe(fg)));
+    let focused = match mode {
+        // The launcher as 01 built it: any window of FinalTools in front.
+        Mode::Launcher => visible && ours(fg),
+        // The history: the window itself in front. Another window of FinalTools in front leaves it without the
+        // focus, so its hotkey brings it back (CW-13).
+        Mode::History => shown == Some(Mode::History) && fg == handles().hwnd,
+    };
+    trace(|| format!("hotkey: {mode:?} received, window visible {visible}, foreground {}", describe(fg)));
     // The pointer where it was when the hotkey was pressed, not where it is now (WIN-09).
     let pointer = Monitors::pointer_of_message();
     let Some((at, allowed, known)) = with(|a| (a.monitors.place_input(pointer), a.gate.allows_summon(), !a.monitors.infos.is_empty())) else { return };
@@ -1098,7 +1699,7 @@ fn on_hotkey() {
         log("hotkey: no monitor is known; the window is not shown");
         return;
     }
-    surface_step(surface::Event::Hotkey { mode: Mode::Launcher, focused, allowed }, Some(at));
+    surface_step(surface::Event::Hotkey { mode, focused, allowed }, Some(at));
     surface_step(surface::Event::StepEnded, Some(at));
 }
 
@@ -1126,6 +1727,16 @@ fn client_y(lp: LPARAM) -> i32 {
 fn paint(hwnd: HWND) {
     // SAFETY: plain query.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    if history_shown() {
+        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return };
+        if let Some(mut r) = renderer {
+            if let Some(s) = &scene {
+                r.paint_history(hwnd, s);
+            }
+            with(|a| a.renderer = Some(r));
+        }
+        return;
+    }
     let Some((scene, renderer)) = with(|a| (scene(a, dpi), a.renderer.take())) else { return };
     if let Some(mut r) = renderer {
         r.paint(hwnd, &scene);
@@ -1231,7 +1842,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         WM_HOTKEY => {
-            on_hotkey();
+            on_hotkey(wp.0 as i32);
             Some(LRESULT(0))
         }
         WM_SECOND_INSTANCE => {
@@ -1253,14 +1864,22 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 trace(|| format!("deactivated: to {}", describe(other)));
             }
             if inactive && !modal_open() && !ours(other) {
-                dispatch(Event::Deactivated);
+                if !history_shown() {
+                    dispatch(Event::Deactivated);
+                } else if !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
+                    history_dispatch(clip::Event::Deactivated);
+                }
             }
             None
         }
         WM_COMMAND => {
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
             if code == EN_CHANGE && lp.0 == h.edit.0 as isize && !SUPPRESS.with(|s| s.get()) {
-                dispatch(Event::TextChanged(text_of(h.edit)));
+                if history_shown() {
+                    history_dispatch(clip::Event::TextChanged(text_of(h.edit)));
+                } else {
+                    dispatch(Event::TextChanged(text_of(h.edit)));
+                }
             }
             Some(LRESULT(0))
         }
@@ -1282,12 +1901,28 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let _ = ScreenToClient(hwnd, &mut pt);
                 GetDpiForWindow(hwnd).max(96)
             };
+            if history_shown() {
+                // The input row outside the search box and the chips moves the history window (REQ-257).
+                let caption = with(|a| a.history.session.layout().is_some_and(|l| pt.y < l.search_box.bottom && l.chip_at(pt.x, pt.y).is_none()))
+                    .unwrap_or(false);
+                return Some(LRESULT(if caption { HTCAPTION as isize } else { HTCLIENT as isize }));
+            }
             Some(LRESULT(if pt.y < px(dpi, INPUT_HEIGHT_DIP) { HTCAPTION as isize } else { HTCLIENT as isize }))
         }
         WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_CONTEXTMENU | WM_RBUTTONDOWN => Some(LRESULT(0)),
+        // The history's item and window menus are the next phase's.
+        WM_NCRBUTTONUP | WM_RBUTTONUP if history_shown() => Some(LRESULT(0)),
         WM_NCRBUTTONUP => {
             with(|a| a.menu_at_pointer = true);
             dispatch(Event::WindowMenu);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP if history_shown() => {
+            history_click(lp);
+            Some(LRESULT(0))
+        }
+        WM_MOUSEWHEEL if history_shown() => {
+            history_wheel(wp, lp);
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
@@ -1312,7 +1947,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             refresh_monitors();
             if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
-                dispatch(Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor });
+                let top_left = PointPx { x: rc.left, y: rc.top };
+                if history_shown() {
+                    history_dispatch(clip::Event::DragEnded { top_left, monitor });
+                } else {
+                    dispatch(Event::DragEnded { top_left, monitor });
+                }
             }
             Some(LRESULT(0))
         }
@@ -1331,7 +1971,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: plain query and invalidation on our window.
             unsafe {
                 let _ = GetWindowRect(hwnd, &mut rc);
-                layout_edit(rc.right - rc.left, dpi);
+                if history_shown() {
+                    if let Some(l) = with(|a| a.history.session.layout()).flatten() {
+                        layout_history_edit(&l);
+                    }
+                } else {
+                    layout_edit(rc.right - rc.left, dpi);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             Some(LRESULT(0))
@@ -1369,9 +2015,36 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_icons();
             Some(LRESULT(0))
         }
-        WM_LAUNCHED | WM_SETTINGS => {
+        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS => {
             drain_mailboxes();
             Some(LRESULT(0))
+        }
+        WM_HISTORY_CHANGED => {
+            on_history_changed();
+            Some(LRESULT(0))
+        }
+        WM_HISTORY_WORKER => {
+            drain_history_worker();
+            Some(LRESULT(0))
+        }
+        WM_ENGINE_STARTED => {
+            with(|a| {
+                if let Some(start) = a.engine_start.as_mut() {
+                    start.ready = true;
+                }
+            });
+            attach_engine();
+            Some(LRESULT(0))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_HOLD => {
+            with(|a| a.history.hold = true);
+            Some(LRESULT(1))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_FRONT => {
+            test_front(wp.0 == 1);
+            Some(LRESULT(1))
         }
         WM_CLOSE => {
             // SAFETY: destroying our own windows on request.
@@ -1529,6 +2202,18 @@ fn write_test_state() {
         }
         if !a.notice.is_empty() {
             out.push_str(&format!("notice\t{}\n", a.notice));
+        }
+        // The history mode, and the window the focus goes back to (02's REQ-287), so the tests can tell it from
+        // the window the system would choose.
+        let mode = match a.surface.shown() {
+            None => "hidden",
+            Some(Mode::Launcher) => "launcher",
+            Some(Mode::History) => "history",
+        };
+        out.push_str(&format!("mode\t{mode}\n"));
+        out.push_str(&format!("origin\t{}\n", a.surface.origin().map_or("-".to_string(), |w| (w.0 as isize).to_string())));
+        if a.history.session.visible() {
+            out.push_str(&a.history.test_lines());
         }
         out.push_str(&format!("catalog\t{}\t{}\n", a.session.catalog().entries.len(), u8::from(a.session.catalog().all_scanned())));
         Some((path, out))

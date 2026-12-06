@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod dialogs;
+pub mod history;
 pub mod icons;
 pub mod indexer;
 pub mod instance;

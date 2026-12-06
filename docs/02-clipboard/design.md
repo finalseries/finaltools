@@ -208,6 +208,44 @@ full-size runs. The fallback is still needed: without it 21.2 to 21.3 MB stay. *
 are scaled to the pane's size before they reach Direct2D, as 1.7 already budgets, and the target is shrunk and drawn
 once at a hide from the history mode.
 
+**Addendum, phase 6b (2026-12-06): a departure from the decision above.** The real history frame of phase 6b draws
+each row's summary, source and time as text runs of their own, and the preview's lines. With many text runs in one
+frame the software rasteriser draws on the system thread pool's workers, and the Direct2D factory keeps, for each
+worker that drew, one heap block of 932,576 bytes, plus a block of its own (about 1 MB more in 20,448-byte blocks). The
+spike's surface did not bring these in. With the 1 × 1 frame, the 01 memory steps followed by a history of twelve
+texts gave 27.27, 28.24 and 30.29 MB 10.5 s after the history hide (launcher alone 18.9 to 19.0).
+
+Measured by taking things away, probe build, history of twelve texts, against the hidden value before the view:
+- residue 10.5 s after the hide +8.9 to +12.6 MB, of which: default heap busy +5.9 to +9.5 MB; other private regions
+  +2.3 MB, which go back with the factory (below), so they are the rasteriser's; bytes allocated by this program's
+  Rust code +0.01 MB (a counting allocator in the test build), so its heads, bodies and session are dropped; every
+  new thread starts in the system's thread pool (`ntdll`), none is this program's (this history has no picture, so
+  no thumbnail or preview pixels);
+- no residue with an empty history, or with the rows not drawn; one row +2.6 MB, three rows +6.3 MB;
+- the same with ASCII text only, grayscale or aliased text, or no bold;
+- the 932,576-byte blocks: 4 in a run with +8.23 MB, 9 in a run with +12.88 MB, one per new pool worker; the spread of
+  the three runs above is the number of workers the rasteriser happened to use;
+- unchanged at 90 s; letting go of the target alone changes nothing; replacing the factory gives it all back at
+  once: −2.56 to −2.81 MB against the value before the view, 5 rounds (the launcher's own scratch goes too).
+
+**Decision (6b).** At a hide from the history mode the render target is let go and the Direct2D factory replaced by a
+new one; no 1 × 1 frame. The preview is still scaled to the pane. Release build, 01 memory steps then twelve texts:
+- 10.5 s after the history hide: 14.79 to 15.07 MB, 10 runs; the launcher alone at 6.5 s, same runs: 18.66 to 19.31;
+- 1.5 s after it: 23.54 to 23.81 MB in 9 of 10 runs, 15.05 in one; 4.5 s: 14.98 to 15.25. The 8 MB that goes
+  between 1.5 and 4.5 s is one private region outside the heaps, the window-size form of the launcher's own 4.0 MB
+  drop after a hide (probe build: "other private" 10.50 MB at 1.5 s, 1.96 MB at 4.5 s);
+- the launcher with a result list after the history, 6.5 s after its hide: 19.06 to 19.21 MB, 5 runs; against the
+  same run's launcher alone: −0.02, +0.19, +0.36, +0.33, +0.22;
+- three more history views, 6.5 s after each hide: 14.88 to 15.05 MB, no growth.
+
+The pool's workers stay, idle (the system's threads; no thread of this program is left). The next frame in either
+mode is drawn with a new factory, about 4 ms more on the window thread (4.3 to 4.7 ms against 0.5 to 0.8 ms for a
+launcher frame, measured in the test build). From outside it is lost in the noise. Quick runs, 5 runs of 3 samples,
+p95 key-down to the first final frame:
+- PERF-01 right after a history view: 44.91 ms;
+- PERF-01 otherwise: 45.77 ms, and 44.49 ms on main;
+- PERF-201: 55.35 ms.
+
 ## 5. S3: sequence numbers
 
 **Question.** The plan (1.4) registers the sequence number read before `CloseClipboard` as our own, and asks whether
@@ -480,6 +518,13 @@ takes to give its block back:
 
 Those runs drew the history size from a fresh start; the transient after the full 01 sequence with a pane-sized preview
 was not measured. Phase 7's PERF-208 run samples it.
+
+**Phase 6b.** With the departure of section 4's addendum (the factory replaced at a history hide), the residue row is
++0.36 MB, the largest of 5 runs (the launcher used after a history view of twelve texts, against the same run's
+launcher alone), and the total 24.16 MB: 3.84 MB under 28 MB, 5.84 MB under 30 MB. Right after a history view, before
+the launcher draws again, hidden bytes are 4.0 MB below the launcher alone. The first seconds after a history hide,
+after the full 01 sequence, measured: 23.54 to 23.81 MB at 1.5 s in 9 of 10 runs (15.05 in one); about 24.7 MB with
+the index rows (computed: 23.81 + 0.87); 14.98 to 15.25 MB from 4.5 s.
 
 ## 11. Not run, and the owner's steps
 

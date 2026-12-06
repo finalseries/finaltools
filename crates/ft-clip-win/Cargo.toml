@@ -9,6 +9,7 @@ description = "Windows adapters of the clipboard history: the store on real file
 
 [dependencies]
 ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
+ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 
 # Every feature gates a module of the one locked `windows` crate; none brings in a package.

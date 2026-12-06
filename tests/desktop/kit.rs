@@ -32,6 +32,8 @@ use ft_launcher_win::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const HOTKEY: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x78 };
+/// The history hotkey of the tests, Ctrl+Alt+Shift+F11: an unusual chord, not the default Alt+Shift+V.
+pub const HISTORY_HOTKEY: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x7A };
 pub const WAIT: Duration = Duration::from_secs(5);
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -1005,6 +1007,12 @@ pub struct Setup {
     pub packaged: bool,
     pub detach_input_method: bool,
     pub record: PathBuf,
+    /// The history hotkey written to `clipboard.json`: an unusual chord, never the default Alt+Shift+V.
+    pub history_hotkey: Hotkey,
+    /// The summon gate refuses while this file exists (`--gate-file`).
+    pub gate: PathBuf,
+    /// Every work area cut to this size (`--work-area`).
+    pub work_area: Option<(i32, i32)>,
 }
 
 impl Setup {
@@ -1015,7 +1023,21 @@ impl Setup {
         let desktop = root.dir("desktop");
         let record = root.0.join("probe-record.txt");
         let settings = Settings { hotkey: HOTKEY, ..Settings::default() };
-        Setup { root, data, start_menu, desktop, desktop_common: None, settings, packaged: false, detach_input_method: true, record }
+        let gate = root.0.join("gate");
+        Setup {
+            root,
+            data,
+            start_menu,
+            desktop,
+            desktop_common: None,
+            settings,
+            packaged: false,
+            detach_input_method: true,
+            record,
+            history_hotkey: HISTORY_HOTKEY,
+            gate,
+            work_area: None,
+        }
     }
 
     pub fn write_user_data(&self, u: &UserData) {
@@ -1024,6 +1046,17 @@ impl Setup {
 
     pub fn write_settings(&self) {
         std::fs::write(self.data.join(SETTINGS_FILE), encode_settings(&self.settings)).unwrap();
+        self.write_clip_settings(self.history_hotkey);
+    }
+
+    /// `clipboard.json` with this history hotkey and every other setting at its default, written as the file's
+    /// own JSON so the tests read the format from outside.
+    pub fn write_clip_settings(&self, hk: Hotkey) {
+        let text = format!(
+            r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": {}, "alt": {}, "shift": {}, "win": {}, "virtual_key": {} }} }} }}"#,
+            hk.ctrl, hk.alt, hk.shift, hk.win, hk.virtual_key
+        );
+        std::fs::write(self.data.join("clipboard.json"), text).unwrap();
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -1047,6 +1080,10 @@ impl Setup {
         }
         if self.detach_input_method {
             cmd.arg("--no-ime");
+        }
+        cmd.arg("--gate-file").arg(&self.gate);
+        if let Some((w, h)) = self.work_area {
+            cmd.arg("--work-area").arg(format!("{w}x{h}"));
         }
         cmd.env("FT_PROBE_RECORD", &self.record);
         cmd
@@ -1100,6 +1137,32 @@ pub struct State {
     pub notice: Option<String>,
     pub all_scanned: bool,
     pub entries: usize,
+    /// hidden, launcher or history.
+    pub mode: String,
+    /// The window the focus goes back to (02's REQ-287), as a handle value.
+    pub origin: Option<isize>,
+    pub htext: String,
+    pub hfilter: String,
+    pub hselected: Option<usize>,
+    pub htop: usize,
+    pub hstatus: Option<String>,
+    /// Monitor, x, y, width, height, rows, preview shown.
+    pub hplace: Vec<i32>,
+    pub hrows: Vec<HRow>,
+    /// Item id, info, and what the preview holds.
+    pub hpreview: Option<String>,
+}
+
+/// One row of the history list as the state file reports it.
+#[derive(Clone, Debug, Default)]
+pub struct HRow {
+    pub kind: String,
+    pub zone: String,
+    pub text: String,
+    pub marks: Vec<u32>,
+    pub thumb: bool,
+    /// The source application the row shows (REQ-259).
+    pub source: String,
 }
 
 impl State {
@@ -1133,6 +1196,23 @@ fn parse(text: &str) -> Option<State> {
             "header" => s.headers.push(f[1].to_string()),
             "menu" => s.menu = Some(f[1..].iter().map(|x| x.to_string()).collect()),
             "notice" => s.notice = Some(f[1..].join("\t")),
+            "mode" => s.mode = f[1].to_string(),
+            "origin" => s.origin = f[1].parse().ok(),
+            "htext" => s.htext = f.get(1).unwrap_or(&"").to_string(),
+            "hfilter" => s.hfilter = f[1].to_string(),
+            "hselected" => s.hselected = f[1].parse().ok(),
+            "htop" => s.htop = f[1].parse().unwrap_or(0),
+            "hstatus" => s.hstatus = (f[1] != "-").then(|| f[1].to_string()),
+            "hplace" => s.hplace = f[1..].iter().filter_map(|x| x.parse().ok()).collect(),
+            "hrow" => s.hrows.push(HRow {
+                kind: f[1].to_string(),
+                zone: f[2].to_string(),
+                text: f[3].to_string(),
+                marks: f[4].split(',').filter_map(|x| x.parse().ok()).collect(),
+                thumb: f.get(5) == Some(&"1"),
+                source: f.get(6).unwrap_or(&"").to_string(),
+            }),
+            "hpreview" => s.hpreview = (f[1] != "-").then(|| f[1..].join("\t")),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -1288,4 +1368,235 @@ impl Drop for Launcher {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+// ------------------------------------------------------------------------------------------------ history
+
+/// The history hotkey of the tests, paced like a person presses it.
+pub fn history_hotkey() {
+    chord_keys(VK_F11);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+/// The history hotkey with text right after the chord's release, the characters sent back to back.
+pub fn history_hotkey_then_text(s: &str) {
+    chord_keys(VK_F11);
+    for u in s.encode_utf16() {
+        send_keys(&[unicode_input(u, false), unicode_input(u, true)]);
+    }
+}
+
+/// Sends a message to a window and waits for its answer, at most a few seconds.
+pub fn send_to(h: HWND, msg: u32, wp: usize) -> isize {
+    let mut out = 0usize;
+    // SAFETY: a message to a window of a process this test started; the result is ours.
+    unsafe {
+        let _ = SendMessageTimeoutW(h, msg, WPARAM(wp), LPARAM(0), SMTO_ABORTIFHUNG, 5_000, Some(&mut out));
+    }
+    out as isize
+}
+
+/// The operator's clipboard, saved when a history test starts and put back when it ends (plan 4.1). Only text
+/// is put back: a picture or a file list the operator had copied is not, and the clipboard is left empty then.
+pub struct Clipboard {
+    saved: Option<Vec<u16>>,
+}
+
+/// Opens the clipboard for this process, trying again while another program holds it.
+fn open_clipboard() -> bool {
+    use ft_launcher_win::windows::Win32::System::DataExchange::OpenClipboard;
+    wait_until(Duration::from_secs(3), || {
+        // SAFETY: opening the clipboard with no owner window; closed by the caller.
+        unsafe { OpenClipboard(None) }.is_ok()
+    })
+}
+
+/// The clipboard's text, as UTF-16 code units; `None` when it holds no text.
+pub fn clipboard_units() -> Option<Vec<u16>> {
+    use ft_launcher_win::windows::Win32::Foundation::HGLOBAL;
+    use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable};
+    use ft_launcher_win::windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use ft_launcher_win::windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: plain query.
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_err() {
+        return None;
+    }
+    if !open_clipboard() {
+        return None;
+    }
+    // SAFETY: the clipboard is open; the handle is the system's and only read while locked.
+    let out = unsafe {
+        GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let max = GlobalSize(g) / 2;
+            let units: Vec<u16> = std::slice::from_raw_parts(p, max).iter().copied().take_while(|u| *u != 0).collect();
+            let _ = GlobalUnlock(g);
+            Some(units)
+        })
+    };
+    // SAFETY: closing the clipboard this function opened.
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    out
+}
+
+pub fn clipboard_text() -> Option<String> {
+    clipboard_units().map(|u| String::from_utf16_lossy(&u))
+}
+
+/// Puts text on the clipboard as this test process, like a copy in another program; `None` empties it.
+pub fn set_clipboard_units(units: Option<&[u16]>) {
+    use ft_launcher_win::windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use ft_launcher_win::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use ft_launcher_win::windows::Win32::System::Ole::CF_UNICODETEXT;
+    assert!(open_clipboard(), "the clipboard could be opened");
+    // SAFETY: the clipboard is open; the memory is handed to the system when SetClipboardData succeeds and freed
+    // here otherwise.
+    unsafe {
+        let _ = EmptyClipboard();
+        if let Some(units) = units {
+            if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, (units.len() + 1) * 2) {
+                let p = GlobalLock(g) as *mut u16;
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+                    *p.add(units.len()) = 0;
+                    let _ = GlobalUnlock(g);
+                    if SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(g.0))).is_err() {
+                        let _ = GlobalFree(Some(g));
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// Copies a text the way another program would, then gives the clipboard listener time to collect it.
+pub fn copy_text(s: &str) {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    set_clipboard_units(Some(&units));
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+impl Clipboard {
+    pub fn save() -> Clipboard {
+        Clipboard { saved: clipboard_units() }
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        set_clipboard_units(self.saved.as_deref());
+    }
+}
+
+/// A second editor probe (CW-12's E2), ended when dropped.
+pub struct Editor {
+    _child: ChildGuard,
+    pub hwnd: HWND,
+}
+
+impl Editor {
+    pub fn new(name: &str, x: i32, y: i32) -> Editor {
+        let title = format!("ft-probe {name} {}", std::process::id());
+        let child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["editor", &title, &x.to_string(), &y.to_string()]));
+        let mut hwnd = HWND::default();
+        assert!(
+            wait_until(WAIT, || {
+                hwnd = find("FtProbe", &title).unwrap_or_default();
+                !hwnd.is_invalid() && !edit_of(hwnd).is_invalid()
+            }),
+            "the second editor probe window"
+        );
+        Editor { _child: child, hwnd }
+    }
+
+    pub fn text(&self) -> String {
+        text_of(edit_of(self.hwnd))
+    }
+}
+
+impl Launcher {
+    /// Summons the history from the editor in front and waits until it is shown and in front.
+    pub fn history(&self) -> State {
+        front_editor_if_needed();
+        history_hotkey();
+        let s = self.wait_shown("history summoned", |s| s.mode == "history");
+        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the history in front; {}
+{}
+timeline:
+{}", person_report(), desk_report(), timeline());
+        s
+    }
+
+    /// Types a query into the shown history and waits for the view of exactly that text.
+    pub fn history_search(&self, q: &str) -> State {
+        type_text(q);
+        self.wait(&format!("history results for {q:?}"), |s| s.htext == q && s.hrows.iter().all(|r| !r.text.is_empty()))
+    }
+}
+
+/// Puts one clipboard format with these bytes on the clipboard, as this test process.
+pub fn set_clipboard_bytes(format: u32, bytes: &[u8]) {
+    use ft_launcher_win::windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use ft_launcher_win::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    assert!(open_clipboard(), "the clipboard could be opened");
+    // SAFETY: the clipboard is open; the memory goes to the system when SetClipboardData succeeds, else freed.
+    unsafe {
+        let _ = EmptyClipboard();
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) {
+            let p = GlobalLock(g) as *mut u8;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                let _ = GlobalUnlock(g);
+                if SetClipboardData(format, Some(HANDLE(g.0))).is_err() {
+                    let _ = GlobalFree(Some(g));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// Copies a file list the way the file manager does (`CF_HDROP`, wide paths).
+pub fn copy_files(paths: &[&str]) {
+    let mut bytes = Vec::new();
+    for v in [20u32, 0, 0, 0, 1] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for p in paths {
+        for u in p.encode_utf16().chain([0]) {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    set_clipboard_bytes(15, &bytes);
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+/// Copies a `width` × `height` opaque picture (`CF_DIB`, 32 bits, bottom-up) whose pixels vary with `seed`.
+pub fn copy_picture(width: u32, height: u32, seed: u8) {
+    let mut bytes = Vec::with_capacity(40 + (width * height * 4) as usize);
+    bytes.extend_from_slice(&40u32.to_le_bytes());
+    bytes.extend_from_slice(&(width as i32).to_le_bytes());
+    bytes.extend_from_slice(&(height as i32).to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&32u16.to_le_bytes());
+    for v in [0u32, width * height * 4, 2835, 2835, 0, 0] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for y in 0..height {
+        for x in 0..width {
+            bytes.extend_from_slice(&[(x as u8).wrapping_add(seed), (y as u8).wrapping_mul(3), seed, 0xFF]);
+        }
+    }
+    set_clipboard_bytes(8, &bytes);
+    std::thread::sleep(Duration::from_millis(300));
 }
