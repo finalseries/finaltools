@@ -179,3 +179,13 @@ Spec: REQ-260
 Status: resolved
 Question: Under REQ-298 and REQ-247, does history data that could not be read at startup and was left on disk count toward the disk usage reading?
 Spec: REQ-298
+
+## GAP-33
+Status: resolved
+Question: Under REQ-287 and REQ-248, which window is the original window when the history window is shown without focus and the user presses the history hotkey again to focus it?
+Spec: REQ-287
+
+## GAP-34
+Status: resolved
+Question: Under REQ-255 and WIN-204, what happens to the input window when a switch from it to the history window is blocked by the full-screen do-not-disturb setting?
+Spec: REQ-255
