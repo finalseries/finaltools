@@ -1573,6 +1573,103 @@ mod history {
         }
     }
 
+    /// The launcher's result area as shown on screen: the window below its input box, as 32-bit pixels.
+    fn result_area(l: &Launcher) -> Vec<u8> {
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+        let (win, edit) = (rect_of(l.hwnd), rect_of(l.edit()));
+        let (x, y, w, h) = (win.left, edit.bottom, win.right - win.left, win.bottom - edit.bottom);
+        assert!(w > 0 && h > 0, "a result area below the input box: {win:?} {edit:?}");
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap.
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp.into());
+            let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY);
+            GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+        buf
+    }
+
+    /// The result area once two captures 300 ms apart agree (icons arrive after the first frame).
+    fn settled_result_area(l: &Launcher) -> Vec<u8> {
+        let mut last = result_area(l);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = result_area(l);
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the launcher's result area did not settle");
+    }
+
+    /// Plan 1.6: a hide from the history mode lets the renderer's factory go, so the launcher summoned right after
+    /// it draws with a new one. It finds, selects and draws as before: the same query's result area is the same,
+    /// pixel for pixel, as before any history view, and Down, Esc and Esc work as before.
+    #[test]
+    fn the_launcher_right_after_a_history_hide_draws_and_works_as_before() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("afterhist");
+        let dir = setup.root.dir("资料");
+        let files: Vec<_> = ["factory-one.txt", "factory-two.txt"].iter().map(|n| dir.join(n)).collect();
+        for f in &files {
+            std::fs::write(f, b"after a history hide").unwrap();
+        }
+        setup.write_user_data(&user_with(&[(&files[0], false), (&files[1], false)]));
+        let l = start(&setup);
+        copy_all(&twelve_texts().iter().map(|t| t.as_str()).collect::<Vec<_>>());
+        l.summon();
+        let before = l.search("factory");
+        assert_eq!(before.rows.len(), 2, "two results: {:?}", before.names());
+        let before_pixels = settled_result_area(&l);
+        assert!(before_pixels.chunks(4).any(|p| p != &before_pixels[..4]), "the result area is drawn, not one colour");
+        l.clear();
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.history();
+        l.wait("rows", |s| s.hrows.len() == 12);
+        press(VK_ESCAPE);
+        l.wait_hidden("history hidden");
+        l.summon();
+        let after = l.search("factory");
+        assert_eq!((after.names(), after.selected), (before.names(), before.selected), "the same results and selection");
+        assert_eq!(after.mode, before.mode, "the launcher mode");
+        let after_pixels = settled_result_area(&l);
+        assert_eq!(after_pixels.len(), before_pixels.len(), "the same result area");
+        let differ = after_pixels.chunks(4).zip(before_pixels.chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "the result area drawn with the new factory differs from before in {differ} pixels");
+        press(VK_DOWN);
+        l.wait("Down moves the selection", |s| s.selected == Some(1));
+        press(VK_ESCAPE);
+        l.wait("Esc clears", |s| s.text.is_empty());
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc hides");
+    }
+
     /// The vectors that need LAYOUT-1 (three monitors, M2 at 150 %, M3 portrait at negative coordinates). On a
     /// desk with fewer monitors they are skipped, saying so; they run on a LAYOUT-1 desk.
     fn layout_1(vector: &str) -> bool {

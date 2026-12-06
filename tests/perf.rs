@@ -896,20 +896,34 @@ fn memory_steps(out: &mut Out, root: &Temp, settings: &Settings, user: &UserData
     sample("hidden again, 6.5 s after the hide", &m);
     // 02's history mode, on request (`FT_MEASURE_HISTORY`): twelve texts copied by this process, the history
     // summoned with the kit's history hotkey and hidden with Esc, then sampled while the rasteriser gives its
-    // block back. The operator's clipboard text is saved first and put back after.
-    if std::env::var_os("FT_MEASURE_HISTORY").is_some() {
+    // block back. The operator's clipboard text is saved first and put back after. With
+    // `FT_MEASURE_HISTORY=picture` a 1920 × 1080 picture is copied after the texts: the newest row, highlighted at
+    // the summon, so its thumbnail and its preview scaled to the pane are both drawn.
+    if let Some(kind) = std::env::var_os("FT_MEASURE_HISTORY") {
+        let picture = kind == "picture";
         let saved = kit::clipboard_units();
         let texts = twelve_texts();
         for t in &texts {
             kit::copy_text(t);
         }
+        if picture {
+            kit::copy_picture(1920, 1080, 11);
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         std::thread::sleep(Duration::from_millis(500));
-        sample("history: twelve texts copied", &m);
+        sample(if picture { "history: twelve texts and a 1920 × 1080 picture copied" } else { "history: twelve texts copied" }, &m);
         front_editor_if_needed();
         kit::history_hotkey();
         assert!(wait_until(WAIT, || is_shown(m.hwnd)), "the history shown");
-        std::thread::sleep(Duration::from_millis(800));
-        sample("history: shown, nine rows and the preview of the long text", &m);
+        std::thread::sleep(Duration::from_millis(if picture { 1500 } else { 800 }));
+        sample(
+            if picture {
+                "history: shown, the picture highlighted, its thumbnail and its preview scaled to the pane"
+            } else {
+                "history: shown, nine rows and the preview of the long text"
+            },
+            &m,
+        );
         press(VK_ESCAPE);
         assert!(wait_until(WAIT, || !is_shown(m.hwnd)), "the history hidden");
         let hidden = Instant::now();
