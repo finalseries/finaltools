@@ -1194,8 +1194,11 @@ fn drain_history_ops() {
     let Some(answers) = with(|a| a.ops.as_ref().map(Ops::answers).unwrap_or_default()) else { return };
     for answer in answers {
         match answer {
-            Done::Take { ticket, reply } => {
+            Done::Take { ticket, id, reply } => {
                 let current = with(|a| {
+                    if let Err(r) = reply.result {
+                        a.history.take_refused(id, r);
+                    }
                     let current = a.pending_take == Some(ticket);
                     if current {
                         a.pending_take = None;

@@ -30,7 +30,7 @@ pub enum Op {
 /// The answer to an [`Op`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Done {
-    Take { ticket: u64, reply: TakeReply },
+    Take { ticket: u64, id: ItemId, reply: TakeReply },
     /// A pin, unpin, delete or clear; the change itself reaches the window as the engine's change message.
     Changed(Result<(), Refusal>),
     Delivered { paste: bool, outcome: Delivered },
@@ -90,7 +90,7 @@ impl Drop for Ops {
 
 fn run(engine: &Engine, op: Op) -> Done {
     match op {
-        Op::Take { ticket, id, mode } => Done::Take { ticket, reply: engine.take(id, mode) },
+        Op::Take { ticket, id, mode } => Done::Take { ticket, id, reply: engine.take(id, mode) },
         Op::Pin(id) => Done::Changed(engine.pin(id)),
         Op::Unpin(id) => Done::Changed(engine.unpin(id)),
         Op::Delete(id) => Done::Changed(engine.delete(id)),

@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ft_clip_core::content::PathKind;
-use ft_clip_core::history::Readouts;
+use ft_clip_core::history::{Readouts, Refusal};
 use ft_clip_core::model::{Entry, ItemId, Kind, Measure, SourceId, Time, Zone};
 use ft_clip_core::search::{Caps, Cost, FastIndex, NameSource};
 use ft_clip_core::search::names::RowText;
@@ -294,6 +294,14 @@ impl HistoryMode {
         };
         self.preview = Some((id, doc));
         false
+    }
+
+    /// A take of `id` was refused for `refusal`. A picture found unavailable by the take's check shows the
+    /// placeholder in its row at once, as a preview that finds it does (REQ-243).
+    pub fn take_refused(&mut self, id: ItemId, refusal: Refusal) {
+        if refusal == Refusal::ImageUnavailable {
+            self.summaries.remove(&id);
+        }
     }
 
     /// Scrolls the text or path list of the preview by `delta` DIP (down when positive), never before the first
@@ -876,6 +884,14 @@ mod tests {
         // The answer for the item the preview wants clears it.
         assert!(h.preview_read(next, Preview::Damaged));
         assert!(h.preview.is_none());
+        // A picture refused by a take shows the placeholder at once: its summary is read again (REQ-243).
+        let row = || Summary::Text(RowText { text: "x".into(), marks: Vec::new(), cut_before: false, cut_after: false });
+        h.summaries.insert(damaged, row());
+        h.summaries.insert(next, row());
+        h.take_refused(damaged, Refusal::ClipboardBusy);
+        assert!(h.summaries.contains_key(&damaged), "another refusal keeps the row");
+        h.take_refused(damaged, Refusal::ImageUnavailable);
+        assert!(!h.summaries.contains_key(&damaged) && h.summaries.contains_key(&next));
         // Any other stale answer is dropped.
         h.preview = Some((next, Doc::Waiting { info: String::new() }));
         assert!(!h.preview_read(damaged, Preview::Unavailable));
