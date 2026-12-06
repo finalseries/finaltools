@@ -54,17 +54,21 @@ pub(crate) fn refused(why: &str) {
 /// How long the watcher looks after a take's write.
 const WATCH: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// After a take's write closed the clipboard: a thread that spins on `GetOpenClipboardWindow` for [`WATCH`],
-/// without sleeping, so a hold of a few microseconds is seen, and then writes one line per hold it saw (the
-/// holder's window, pid, executable and class; first and last seen, in ms after the write closed; how many
-/// polls saw it) and one line for the take. It only looks: what it records does not depend on the paste, and
-/// it costs one core for its time, in a diagnosing build only.
+/// After a take's write closed the clipboard: a thread that looks at `GetOpenClipboardWindow` for [`WATCH`] and
+/// then writes one line per hold it saw (the holder's window, pid, executable and class; first and last seen, in
+/// ms after the write closed; how many looks saw it) and one line for the take. It only looks.
+///
+/// Between looks it sleeps `FT_TRACE_CLIPBOARD_WATCH_SLEEP_US` microseconds (default 100, which this system
+/// rounds up to about 0.5 ms, the shortest sleep it gives), so it sees what a release build's sleeping poll
+/// would see; 0 spins without sleeping, which sees holds of a few microseconds but busies a core and was found
+/// to slow the clipboard path by several milliseconds.
 pub(crate) fn watch_after_write() {
     if !on() {
         return;
     }
     let closed = now();
     let start = std::time::Instant::now();
+    let pause = std::env::var("FT_TRACE_CLIPBOARD_WATCH_SLEEP_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(100);
     let _ = std::thread::Builder::new().name("clip-watch".into()).spawn(move || {
         struct Hold {
             hwnd: usize,
@@ -91,6 +95,9 @@ pub(crate) fn watch_after_write() {
                     current = h.map(|h| Hold { hwnd: h.0 as usize, who: holder(h), first: t, last: t, polls: 1 });
                 }
             }
+            if pause > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(pause));
+            }
         }
         holds.extend(current.take());
         for h in &holds {
@@ -100,7 +107,7 @@ pub(crate) fn watch_after_write() {
             ));
         }
         log(&format!(
-            "diag: watch: the take's write closed at {closed:.6}; {} holds in {} ms, {polls} polls",
+            "diag: watch: the take's write closed at {closed:.6}; {} holds in {} ms, {polls} polls, sleeping {pause} us between them",
             holds.len(),
             WATCH.as_millis()
         ));
