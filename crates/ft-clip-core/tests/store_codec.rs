@@ -14,7 +14,8 @@ use ft_clip_core::store::crc::{crc32, Crc32};
 use ft_clip_core::store::frame::{frame, Header, Liveness, LogHead, Scanned, Scanner, Sync, Unreadable, HEADER_LEN, LOG_HEAD_LEN, TRAILER_LEN};
 use ft_clip_core::store::ledger::{record_frame, Ledger, Step};
 use ft_clip_core::store::load::load;
-use ft_clip_core::store::record::{Body, Cause, Malformed, Mismatch, Record, RecordKind, INLINE_TEXT_BYTES};
+use ft_clip_core::store::record::{Body, Cause, Malformed, Mismatch, Record, RecordKind, TextSummary, INLINE_TEXT_BYTES};
+use ft_clip_core::search::names::SUMMARY_UNITS;
 use ft_common::placement::PointPx;
 
 const SYNC: [u8; 8] = [0xF7, 0x1C, 0x9A, 0x03, 0x5E, 0xD2, 0x68, 0xB4];
@@ -127,7 +128,7 @@ fn req_207_every_record_kind_round_trips() {
         let paths = FilesBody::new((0..k).map(|_| { let len = rng.below(300) as usize; FilePath { path: rng.path(len), kind: rng.kind() } }).collect());
         let records = [
             Record::Add { id, at, source: SourceId(rng.next() as u32), hash: ContentHash(rng.next()), measure: text_measure(&units), body: Body::Text(TextBody::new(units.clone())), removed: removed.clone() },
-            Record::Add { id, at, source: SourceId(0), hash: ContentHash(rng.next()), measure: Measure::Text { utf8_bytes: rng.next() }, body: Body::TextBlob { units: rng.next() as u32 }, removed: removed.clone() },
+            Record::Add { id, at, source: SourceId(0), hash: ContentHash(rng.next()), measure: Measure::Text { utf8_bytes: rng.next() }, body: Body::TextBlob { units: rng.next() as u32, summary: None }, removed: removed.clone() },
             Record::Add { id, at, source: SourceId(u32::MAX), hash: ContentHash(0), measure: Measure::Image { width: rng.next() as u32, height: rng.next() as u32 }, body: Body::ImageBlob, removed: removed.clone() },
             Record::Add { id, at, source: SourceId(1), hash: ContentHash(u64::MAX), measure: files_measure(&paths), body: Body::Paths(paths.clone()), removed: removed.clone() },
             Record::Refresh { id, at, source: None, paths: None, removed: removed.clone() },
@@ -192,7 +193,7 @@ fn req_239_text_at_the_largest_limit_round_trips() {
         assert!(back.to_change() == Some(change.clone()));
         match (&back, inline_expected) {
             (Record::Add { body: Body::Text(t), .. }, true) => assert_eq!(t.units(), units),
-            (Record::Add { body: Body::TextBlob { units: n }, hash, .. }, false) => {
+            (Record::Add { body: Body::TextBlob { units: n, .. }, hash, .. }, false) => {
                 assert_eq!(*n as usize, units.len());
                 let Content::Text(t) = &content else { unreachable!() };
                 assert_eq!(text_from_blob(&text_blob(t), *n, *hash).unwrap().units(), units);
@@ -312,7 +313,7 @@ fn sample_log() -> (Vec<u8>, Vec<(usize, usize, Liveness)>) {
         Record::Add { id: ItemId(3), at: Time(30), source: SourceId(0), hash: ContentHash(13), measure: Measure::Image { width: 3, height: 2 }, body: Body::ImageBlob, removed: vec![] },
         Record::Refresh { id: ItemId(2), at: Time(40), source: Some(SourceId(1)), paths: Some(paths), removed: vec![] },
         Record::Pin { id: ItemId(1), removed: vec![] },
-        Record::Add { id: ItemId(4), at: Time(50), source: SourceId(1), hash: ContentHash(14), measure: Measure::Text { utf8_bytes: 9000 }, body: Body::TextBlob { units: 9000 }, removed: vec![ItemId(3)] },
+        Record::Add { id: ItemId(4), at: Time(50), source: SourceId(1), hash: ContentHash(14), measure: Measure::Text { utf8_bytes: 9000 }, body: Body::TextBlob { units: 9000, summary: None }, removed: vec![ItemId(3)] },
         Record::Unpin { id: ItemId(1), at: Time(60), removed: vec![] },
         Record::Refresh { id: ItemId(4), at: Time(70), source: None, paths: None, removed: vec![] },
         Record::Remove { cause: Cause::Delete, ids: vec![ItemId(4)] },
@@ -721,4 +722,40 @@ fn req_247_recovery_writes_nothing_past_the_cut() {
         assert!(after.kills.is_empty() && after.recovery_steps(cut).is_empty(), "{name}: recovery is finished");
         assert_eq!(after.ledger.ids().collect::<Vec<_>>(), [ItemId(2)], "{name}");
     }
+}
+
+// REQ-243, REQ-260: a long text's addition keeps its row summary, so a damaged blob still has the summary it had;
+// an addition written before summaries were kept still decodes, without one; a summary longer than a row's or a
+// bad flag is malformed.
+#[test]
+fn req_243_a_long_text_keeps_its_summary_in_its_addition() {
+    let units: Vec<u16> = format!("  Long {}", "长文本".repeat(3_000)).encode_utf16().collect();
+    let content = Content::Text(TextBody::new(units.clone()));
+    let measure = content.measure();
+    let change = Change { op: Op::Add { id: ItemId(7), at: Time(1), source: SourceId(2), hash: content.hash(), measure }, removed: vec![] };
+    let r = Record::from_change(&change, Some(&content), Cause::Delete).unwrap();
+    let want = TextSummary::of(&units);
+    assert!(want.text.starts_with("Long 长文本") && want.cut_after);
+    assert!(want.text.encode_utf16().count() <= SUMMARY_UNITS);
+    let Record::Add { body: Body::TextBlob { summary: Some(kept), .. }, .. } = round_trip(&r) else { panic!("a blob with its summary") };
+    assert!(kept == want);
+    let add = |body: Body| Record::Add { id: ItemId(8), at: Time(1), source: SourceId(2), hash: content.hash(), measure, body, removed: vec![] };
+    // Before summaries were kept.
+    let Record::Add { body: Body::TextBlob { summary: None, units: n }, .. } = round_trip(&add(Body::TextBlob { units: units.len() as u32, summary: None }))
+    else {
+        panic!("an old blob record")
+    };
+    assert_eq!(n as usize, units.len());
+    // Malformed: a summary longer than a row's, and a flag other than 0 or 1.
+    let summary = |text: String, cut_after: bool| Body::TextBlob { units: 9_000, summary: Some(TextSummary { text, cut_after }) };
+    let long = add(summary("x".repeat(SUMMARY_UNITS + 1), true)).payload().unwrap();
+    assert!(Record::decode(RecordKind::Add, 8, &long).is_err());
+    let cut = add(summary("x".into(), true)).payload().unwrap();
+    let whole = add(summary("x".into(), false)).payload().unwrap();
+    assert!(Record::decode(RecordKind::Add, 8, &cut).is_ok() && Record::decode(RecordKind::Add, 8, &whole).is_ok());
+    let differ: Vec<usize> = (0..cut.len()).filter(|&i| cut[i] != whole[i]).collect();
+    assert_eq!(differ.len(), 1, "only the flag differs");
+    let mut bad = cut;
+    bad[differ[0]] = 2;
+    assert!(Record::decode(RecordKind::Add, 8, &bad).is_err());
 }

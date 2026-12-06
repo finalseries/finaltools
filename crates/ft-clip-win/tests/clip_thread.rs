@@ -797,6 +797,35 @@ isolated! {
         assert_eq!(k.take("c").result, Ok(Written { skipped_paths: 0 }));
     }
 
+    /// CI-09 and CI-10 across a restart: a long text whose own file was damaged while the program was not
+    /// running is listed after the start with the summary it had, kept in its addition record; a preview, or a
+    /// take, then finds it and removes it (REQ-243).
+    fn ci_09_ci_10_a_long_text_damaged_while_stopped_keeps_its_summary() {
+        let piece = "长文本 damaged while the program was stopped ";
+        let long = piece.repeat(400);
+        let units: Vec<u16> = long.encode_utf16().collect();
+        for by_take in [false, true] {
+            let mut k = Kit::new();
+            assert!(matches!(k.copy("L", vec![Fmt::Text(long.clone())]), UpdateOutcome::Decided(Decision::Added(_))));
+            k.tick();
+            assert!(matches!(k.copy_text("c"), UpdateOutcome::Decided(Decision::Added(_))));
+            k.stop();
+            damage_text_file(&k, piece);
+            k.restart();
+            let rows = k.engine().summaries(vec![k.id("L")]);
+            assert!(matches!(&rows[..], [RowSummary::Text(t)] if *t == text_row(&units, &[])), "the summary it had");
+            assert_eq!(k.normal(), strings(&["c", "L"]));
+            assert_eq!(k.readouts().total, 2);
+            if by_take {
+                assert_eq!(k.take("L").result, Err(Refusal::TextDamaged));
+            } else {
+                assert!(matches!(k.engine().preview(k.id("L"), (400, 300)), Preview::Damaged));
+            }
+            assert_eq!(k.normal(), strings(&["c"]));
+            assert_eq!(k.readouts().total, 1);
+        }
+    }
+
     // ---- alpha by REQ-221 (定稿 3) ---------------------------------------------------------------------------
 
     /// CD-15's automated part (plan 4.1: M, with the H part two items and G3's alpha of 128 kept): `CF_DIBV5`

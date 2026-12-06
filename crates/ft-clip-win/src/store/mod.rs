@@ -39,7 +39,7 @@ use ft_clip_core::store::compact::compact;
 use ft_clip_core::store::frame::{LogHead, Sync};
 use ft_clip_core::store::ledger::{change_steps, record_frame, Kill, Ledger, Span, Step, Where};
 use ft_clip_core::store::load::{compaction_due, load, record_at, Damage, Loaded};
-use ft_clip_core::store::record::{Body, Cause, Record};
+use ft_clip_core::store::record::{Body, Cause, Record, TextSummary};
 use ft_common::placement::PointPx;
 use ft_win_common::files::set_aside;
 
@@ -410,6 +410,19 @@ impl FileStore {
     /// Whether a text item's content is kept in a blob file of its own rather than in the log (1.3).
     pub fn text_in_blob(&self, id: ItemId) -> bool {
         self.ledger.get(id).is_some_and(|l| matches!(l.body, Where::TextBlob { .. }))
+    }
+
+    /// The row summary kept in a long text's addition (REQ-243): there whatever became of its blob. `None` for a
+    /// text kept inline and for an addition written before summaries were kept.
+    pub fn kept_summary(&self, id: ItemId) -> Option<TextSummary> {
+        let l = self.ledger.get(id)?;
+        if !matches!(l.body, Where::TextBlob { .. }) {
+            return None;
+        }
+        match self.record_of(&l.add)? {
+            Record::Add { body: Body::TextBlob { summary, .. }, .. } => summary,
+            _ => None,
+        }
     }
 
     /// An item's content, checked.

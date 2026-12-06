@@ -364,9 +364,10 @@ struct Core {
     changed: bool,
     /// Windows told of every change by a posted message: (window, message).
     windows: Vec<(isize, u32)>,
-    /// The row summaries of texts kept in blob files, made from the content while it was in hand: at the copy,
-    /// or at the first read. A blob found damaged later still shows its summary until a preview or a take finds
-    /// it (REQ-243, CI-09). An entry leaves with its item.
+    /// The row summaries of texts kept in blob files, read once: from the addition record, which keeps it, or,
+    /// for an addition written before summaries were kept, from the blob at its first read. A blob found damaged
+    /// later still shows its summary until a preview or a take finds it (REQ-243, CI-09). An entry leaves with
+    /// its item.
     summaries: HashMap<ItemId, RowText>,
 }
 
@@ -478,6 +479,12 @@ impl Core {
             Kind::Text => {
                 if let Some(row) = self.summaries.get(&id) {
                     return RowSummary::Text(row.clone());
+                }
+                // A long text's summary is in its addition, so a damaged blob still shows it (REQ-243).
+                if let Some(kept) = self.store.kept_summary(id) {
+                    let row = RowText { text: kept.text, marks: Vec::new(), cut_before: false, cut_after: kept.cut_after };
+                    self.summaries.insert(id, row.clone());
+                    return RowSummary::Text(row);
                 }
                 match self.store.text(id) {
                     Ok(t) => {
@@ -600,13 +607,7 @@ impl Core {
             Origin::FinalTools => self.intern(FINALTOOLS),
         };
         let admitted = Admitted { content: &content, source };
-        let decision = self.with_store(|h, s, now| h.collect(&admitted, now, s));
-        if let (Decision::Added(id), Content::Text(t)) = (decision, &content) {
-            if self.store.text_in_blob(id) {
-                self.summaries.insert(id, text_row(t.units(), &[]));
-            }
-        }
-        decision
+        self.with_store(|h, s, now| h.collect(&admitted, now, s))
     }
 
     fn snapshot(&mut self) -> Snapshot {
