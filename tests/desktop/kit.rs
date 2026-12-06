@@ -159,6 +159,8 @@ pub fn probe_copy(path: &Path) {
 // ------------------------------------------------------------------------------------------ input guard
 
 static ALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Single windows of another process this test drives: a file manager window it opened on its own folder.
+static ALLOWED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// Set when a check failed: no more input is injected in this test.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The editor probe of the current desk, which a test may click to the front.
@@ -229,6 +231,9 @@ pub fn driven(h: HWND) -> bool {
     let root = if root.is_invalid() { h } else { root };
     let pid = pid_of(root);
     if ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).contains(&pid) {
+        return true;
+    }
+    if ALLOWED_WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).contains(&(root.0 as isize)) {
         return true;
     }
     let temp = std::env::temp_dir().to_string_lossy().to_lowercase();
@@ -1013,6 +1018,8 @@ pub struct Setup {
     pub gate: PathBuf,
     /// Every work area cut to this size (`--work-area`).
     pub work_area: Option<(i32, i32)>,
+    /// 默认取用动作 is 仅复制 (02's REQ-278, CP-06).
+    pub copy_only: bool,
 }
 
 impl Setup {
@@ -1037,6 +1044,7 @@ impl Setup {
             history_hotkey: HISTORY_HOTKEY,
             gate,
             work_area: None,
+            copy_only: false,
         }
     }
 
@@ -1052,8 +1060,9 @@ impl Setup {
     /// `clipboard.json` with this history hotkey and every other setting at its default, written as the file's
     /// own JSON so the tests read the format from outside.
     pub fn write_clip_settings(&self, hk: Hotkey) {
+        let take = if self.copy_only { r#", "default_take": "CopyOnly""# } else { "" };
         let text = format!(
-            r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": {}, "alt": {}, "shift": {}, "win": {}, "virtual_key": {} }} }} }}"#,
+            r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": {}, "alt": {}, "shift": {}, "win": {}, "virtual_key": {} }}{take} }} }}"#,
             hk.ctrl, hk.alt, hk.shift, hk.win, hk.virtual_key
         );
         std::fs::write(self.data.join("clipboard.json"), text).unwrap();
@@ -1151,6 +1160,12 @@ pub struct State {
     pub hrows: Vec<HRow>,
     /// Item id, info, and what the preview holds.
     pub hpreview: Option<String>,
+    /// REQ-298's counts: total, text, image, files, pinned.
+    pub hreadouts: Vec<u32>,
+    /// The preview's first piece shown, its number of pieces, and the last piece's length.
+    pub hscroll: Vec<usize>,
+    /// The clear dialog while it is open, by the command that opened it.
+    pub dialog: Option<String>,
 }
 
 /// One row of the history list as the state file reports it.
@@ -1213,6 +1228,9 @@ fn parse(text: &str) -> Option<State> {
                 source: f.get(6).unwrap_or(&"").to_string(),
             }),
             "hpreview" => s.hpreview = (f[1] != "-").then(|| f[1..].join("\t")),
+            "hscroll" => s.hscroll = f[1..].iter().filter_map(|x| x.parse().ok()).collect(),
+            "hreadouts" => s.hreadouts = f[1..].iter().filter_map(|x| x.parse().ok()).collect(),
+            "dialog" => s.dialog = f.get(2).map(|x| x.to_string()),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -1599,4 +1617,314 @@ pub fn copy_picture(width: u32, height: u32, seed: u8) {
     }
     set_clipboard_bytes(8, &bytes);
     std::thread::sleep(Duration::from_millis(300));
+}
+
+// ------------------------------------------------------------------------------------- history actions
+
+/// Lets the test drive one window of another process: a file manager window it opened on its own folder.
+pub fn allow_window(h: HWND) {
+    ALLOWED_WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(h.0 as isize);
+}
+
+/// Two left clicks at a client point, inside the double-click time.
+pub fn double_click_client(hwnd: HWND, x: i32, y: i32) {
+    let mut p = POINT { x, y };
+    // SAFETY: plain conversion.
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut p);
+    }
+    quiet_desk();
+    note(&format!("kit: double click at ({}, {}) over {}", p.x, p.y, describe_window(window_at(p.x, p.y))));
+    check_point(p.x, p.y);
+    // SAFETY: moving the pointer.
+    unsafe {
+        let _ = SetCursorPos(p.x, p.y);
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    check_point(p.x, p.y);
+    let click = [mouse_at(p.x, p.y, MOUSEEVENTF_LEFTDOWN), mouse_at(p.x, p.y, MOUSEEVENTF_LEFTUP)];
+    send_raw(&click);
+    std::thread::sleep(Duration::from_millis(40));
+    send_raw(&click);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// The clipboard's sequence number.
+pub fn clipboard_seq() -> u32 {
+    use ft_launcher_win::windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    // SAFETY: plain query.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub fn register_format(name: &str) -> u32 {
+    use ft_launcher_win::windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    // SAFETY: the string outlives the call.
+    unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) }
+}
+
+pub fn clipboard_has(format: u32) -> bool {
+    use ft_launcher_win::windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // SAFETY: plain query.
+    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+/// Puts several formats on the clipboard in one go, as this test process.
+pub fn set_clipboard_formats(formats: &[(u32, Vec<u8>)]) {
+    use ft_launcher_win::windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use ft_launcher_win::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    assert!(open_clipboard(), "the clipboard could be opened");
+    // SAFETY: the clipboard is open; each block goes to the system when SetClipboardData succeeds, else freed.
+    unsafe {
+        let _ = EmptyClipboard();
+        for (format, bytes) in formats {
+            if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) {
+                let p = GlobalLock(g) as *mut u8;
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                    let _ = GlobalUnlock(g);
+                    if SetClipboardData(*format, Some(HANDLE(g.0))).is_err() {
+                        let _ = GlobalFree(Some(g));
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// The private-format-only content of REQ-215 that no copy collects: the clipboard holds just a format of this
+/// kit's own. Returns the sequence number after it was put there.
+pub fn set_private_clipboard() -> u32 {
+    let f = register_format("FinalTools.Test.Private");
+    set_clipboard_bytes(f, b"private");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(clipboard_has(f) && clipboard_units().is_none(), "the private content is on the clipboard");
+    clipboard_seq()
+}
+
+/// Whether the clipboard still holds the private content put there by `set_private_clipboard`, unchanged.
+pub fn private_clipboard_kept(seq: u32) -> bool {
+    clipboard_seq() == seq && clipboard_has(register_format("FinalTools.Test.Private"))
+}
+
+/// The size of the picture on the clipboard, from the device-independent bitmap the system offers.
+pub fn clipboard_picture_size() -> Option<(i32, i32)> {
+    use ft_launcher_win::windows::Win32::Foundation::HGLOBAL;
+    use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
+    use ft_launcher_win::windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    if !clipboard_has(8) || !open_clipboard() {
+        return None;
+    }
+    // SAFETY: the clipboard is open; the block is the system's and only read while locked.
+    let out = unsafe {
+        GetClipboardData(8).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const i32;
+            if p.is_null() {
+                return None;
+            }
+            let size = (*p.add(1), (*p.add(2)).abs());
+            let _ = GlobalUnlock(g);
+            Some(size)
+        })
+    };
+    // SAFETY: closing the clipboard opened above.
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    out
+}
+
+/// Holds the clipboard open from a thread of this process, as another program busy with it would, for `hold`.
+/// Returns once the clipboard is held.
+pub fn hold_clipboard(hold: Duration) -> std::thread::JoinHandle<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        use ft_launcher_win::windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+        // Held by a window of this thread: a hold without a window lets another program's window open the
+        // clipboard after a moment.
+        // SAFETY: a message-only static window of this thread, destroyed below.
+        let owner = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("ft-kit clipboard holder"), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+        }
+        .ok();
+        // SAFETY: opening on this thread's own window; closed below.
+        let opened = owner.is_some_and(|h| wait_until(Duration::from_secs(3), || unsafe { OpenClipboard(Some(h)) }.is_ok()));
+        let _ = tx.send(opened);
+        if opened {
+            std::thread::sleep(hold);
+            // SAFETY: closing the clipboard this thread opened.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+        if let Some(h) = owner {
+            // SAFETY: the window this thread made.
+            let _ = unsafe { DestroyWindow(h) };
+        }
+    });
+    assert_eq!(rx.recv(), Ok(true), "the clipboard could be held");
+    t
+}
+
+/// A window's whole text, however long.
+pub fn text_units_of(h: HWND) -> Vec<u16> {
+    // SAFETY: the buffer is sized from the window's own length and outlives the call.
+    unsafe {
+        let n = SendMessageW(h, WM_GETTEXTLENGTH, None, None).0.max(0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        let got = SendMessageW(h, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0.max(0) as usize;
+        buf.truncate(got.min(n));
+        buf
+    }
+}
+
+/// An editor probe of another kind than the desk's (`ft-probe raw` or `ft-probe richedit`), ended when dropped.
+pub struct ProbeEditor {
+    _child: ChildGuard,
+    pub hwnd: HWND,
+    pub text_box: HWND,
+}
+
+impl ProbeEditor {
+    pub fn new(mode: &str, name: &str, x: i32, y: i32) -> ProbeEditor {
+        let title = format!("ft-probe {mode} {name} {}", std::process::id());
+        let child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args([mode, &title, &x.to_string(), &y.to_string()]));
+        let mut hwnd = HWND::default();
+        let mut text_box = HWND::default();
+        assert!(
+            wait_until(WAIT, || {
+                hwnd = find("FtProbe", &title).unwrap_or_default();
+                // SAFETY: plain query.
+                text_box = unsafe { FindWindowExW(Some(hwnd), None, PCWSTR::null(), PCWSTR::null()) }.unwrap_or_default();
+                !hwnd.is_invalid() && !text_box.is_invalid()
+            }),
+            "the {mode} probe window"
+        );
+        ProbeEditor { _child: child, hwnd, text_box }
+    }
+
+    /// Clicks its text box to the front.
+    pub fn focus(&self) {
+        click_client(self.text_box, 20, 10, false);
+        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the {} probe in front; {}", title_of(self.hwnd), desk_report());
+    }
+
+    pub fn units(&self) -> Vec<u16> {
+        text_units_of(self.text_box)
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf16_lossy(&self.units())
+    }
+
+    /// How many times the raw probe's menu bar was asked to open.
+    pub fn menu_asks(&self) -> isize {
+        send_to(self.hwnd, WM_APP + 3, 0)
+    }
+
+    /// The rich edit probe's report: bit 1 bold, bit 2 link.
+    pub fn rich_report(&self) -> isize {
+        send_to(self.hwnd, WM_APP + 2, 0)
+    }
+}
+
+/// A file manager window this test opened on one of its own folders, allowed for input and closed when dropped.
+pub struct Explorer {
+    before: Vec<HWND>,
+    folder: PathBuf,
+    pub hwnd: HWND,
+}
+
+impl Explorer {
+    pub fn open(folder: &Path) -> Explorer {
+        let before: Vec<HWND> = folder_windows().into_iter().map(|w| w.hwnd).collect();
+        let _ = Command::new("explorer.exe").arg(folder).spawn().map(|mut c| c.wait());
+        let mut hwnd = HWND::default();
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                hwnd = new_folder_windows(&before, folder).first().map(|w| w.hwnd).unwrap_or_default();
+                !hwnd.is_invalid()
+            }),
+            "a file manager window on {}",
+            folder.display()
+        );
+        allow_window(hwnd);
+        // The window settles before it takes input.
+        std::thread::sleep(Duration::from_millis(800));
+        Explorer { before, folder: folder.to_path_buf(), hwnd }
+    }
+
+    /// Clicks the middle of its item view, empty for an empty folder, so the view has the focus.
+    pub fn focus(&self) {
+        // Raised to a known place first: another program's window may lie over it.
+        // SAFETY: moving a window this test opened; plain calls on a valid handle.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 120, 120, 900, 560, SWP_SHOWWINDOW);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let rc = rect_of(self.hwnd);
+        click_at((rc.left + rc.right) / 2, rc.top + (rc.bottom - rc.top) * 2 / 3, false);
+        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the file manager window in front; {}", desk_report());
+    }
+}
+
+impl Drop for Explorer {
+    fn drop(&mut self) {
+        close_new_folder_windows(&self.before, &self.folder);
+    }
+}
+
+impl Launcher {
+    /// Opens the history's item menu from the keyboard and chooses the entry whose label starts with `name`;
+    /// returns the menu's labels as the state file gives them (a label's key after two spaces).
+    pub fn choose_history(&self, name: &str) -> Vec<String> {
+        press(VK_APPS);
+        let s = self.wait("history item menu shown", |s| s.menu.is_some());
+        let items = s.menu.unwrap();
+        let i = items
+            .iter()
+            .position(|x| x.split("  ").next() == Some(name))
+            .unwrap_or_else(|| panic!("menu item {name:?} not in {items:?}"));
+        for _ in 0..=i {
+            press(VK_DOWN);
+        }
+        press(VK_RETURN);
+        items
+    }
+
+    /// Opens the window menu with Ctrl+M and chooses the clear command `name`; returns once the clear dialog is
+    /// open.
+    pub fn choose_clear(&self, name: &str) {
+        chord(VK_CONTROL, VIRTUAL_KEY(u16::from(b'M')));
+        let s = self.wait("window menu shown", |s| s.menu.is_some());
+        let items = s.menu.unwrap();
+        let i = items.iter().position(|x| x == name).unwrap_or_else(|| panic!("menu item {name:?} not in {items:?}"));
+        for _ in 0..=i {
+            press(VK_DOWN);
+        }
+        press(VK_RETURN);
+        self.wait("the clear dialog open", |s| s.dialog.as_deref() == Some(name));
+        assert!(wait_until(WAIT, || class_of(foreground()) == ft_launcher_win::dialogs::PROMPT_CLASS), "the clear dialog in front; {}", desk_report());
+    }
+
+    /// Waits for a notice containing `part`.
+    pub fn wait_notice(&self, what: &str, part: &str) -> State {
+        self.wait(what, |s| s.notice.as_deref().is_some_and(|n| n.contains(part)))
+    }
+}
+
+/// Turns the mouse wheel at a screen point by `notches` (negative: towards the user, scrolling down), in one event;
+/// the message carries the delta in 16 bits, so `notches` stays within 273 either way.
+pub fn wheel_at(x: i32, y: i32, notches: i32) {
+    assert!(notches.abs() <= 273, "a wheel delta of {notches} notches does not fit the message");
+    quiet_desk();
+    check_point(x, y);
+    let mut i = mouse_at(x, y, MOUSEEVENTF_WHEEL);
+    i.Anonymous.mi.mouseData = (notches * 120) as u32;
+    send_raw(&[i]);
+    std::thread::sleep(Duration::from_millis(50));
 }

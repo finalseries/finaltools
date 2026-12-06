@@ -1858,3 +1858,1030 @@ mod history {
         assert_eq!((again.left, again.top), (dropped.left, dropped.top), "CM-03 at the drop on M3");
     }
 }
+
+/// 02-clipboard phase 6c: the history mode's actions. Take and paste (REQ-278 to REQ-287), pin, delete and clear
+/// (REQ-288 to REQ-295), the menus, notices and damaged items (REQ-243, REQ-245), each through the real window.
+/// Like 6b's tests, each saves the operator's clipboard text first and puts it back last (plan 4.1).
+mod history_actions {
+    use super::*;
+    use ft_launcher_win::app::{WM_TEST_FRONT, WM_TEST_HOLD, WM_TEST_WRITE_FAULT};
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP};
+    use std::path::{Path, PathBuf};
+
+    /// The text item X of 4.9.
+    const X: &str = "hello 世界";
+
+    fn start(setup: &Setup) -> Launcher {
+        let l = setup.start();
+        std::thread::sleep(Duration::from_millis(400));
+        l
+    }
+
+    fn copy_all(texts: &[&str]) {
+        for t in texts {
+            copy_text(t);
+        }
+    }
+
+    fn row_texts(s: &State) -> Vec<&str> {
+        s.hrows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    fn units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn ctrl(letter: u8) {
+        chord(VK_CONTROL, VIRTUAL_KEY(u16::from(letter)));
+    }
+
+    /// Text on the clipboard that no copy collects (it carries the exclusion format of REQ-210): 4.9's "the
+    /// clipboard holds `other`" with the history left as the vector sets it.
+    fn put_uncollected_text(s: &str) {
+        let bytes: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let exclude = register_format("ExcludeClipboardContentFromMonitorProcessing");
+        set_clipboard_formats(&[(13, bytes), (exclude, vec![0])]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(clipboard_text().as_deref(), Some(s));
+    }
+
+    /// The store's blob files with this extension (`txt`, `px`, `th`): where the tests damage kept content.
+    fn blob_files(setup: &Setup, ext: &str) -> Vec<PathBuf> {
+        let dir = setup.data.join("clipboard").join("blobs");
+        std::fs::read_dir(dir)
+            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == ext)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Flips one byte of a file in place: the file stays, with its length, but no longer matches what was kept.
+    fn damage(file: &Path, at: usize) {
+        let mut b = std::fs::read(file).unwrap();
+        b[at] ^= 0x20;
+        std::fs::write(file, &b).unwrap();
+    }
+
+    /// Moves the highlight from where it is to row `row`.
+    fn highlight(l: &Launcher, row: usize) -> State {
+        let s = l.wait("a highlighted row", |s| s.hselected.is_some());
+        let at = s.hselected.unwrap();
+        for _ in at..row {
+            press(VK_DOWN);
+        }
+        for _ in row..at {
+            press(VK_UP);
+        }
+        l.wait(&format!("row {row} highlighted"), |s| s.hselected == Some(row))
+    }
+
+    /// The pinned zone, then the normal zone, by name: a text by its text, the picture as `I1`, the file item as
+    /// `F1` (4.10).
+    fn zones(s: &State) -> (Vec<String>, Vec<String>) {
+        let name = |r: &HRow| match r.kind.as_str() {
+            "图片" => "I1".to_string(),
+            "文件" => "F1".to_string(),
+            _ => r.text.clone(),
+        };
+        let pinned = s.hrows.iter().filter(|r| r.zone == "Pinned").map(name).collect();
+        let normal = s.hrows.iter().filter(|r| r.zone == "Normal").map(name).collect();
+        (pinned, normal)
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Holds `modifier` down, presses Enter, keeps the modifier down until the window is hidden and a moment
+    /// more, then lets it go (CP-07: the modifier still down when the take acts).
+    fn enter_holding(l: &Launcher, modifier: VIRTUAL_KEY) {
+        send_keys(&[key_input(modifier, false), key_input(VK_RETURN, false), key_input(VK_RETURN, true)]);
+        l.wait_hidden("hidden by the take");
+        std::thread::sleep(Duration::from_millis(300));
+        send_keys(&[key_input(modifier, true)]);
+    }
+
+    fn second_editor() -> Editor {
+        Editor::new("e2", 20, 330)
+    }
+
+    /// E1 of 4.9 when the test closes it: an editor probe of its own, in front.
+    fn closable_e1() -> Editor {
+        let e1 = Editor::new("e1", 200, 150);
+        click_client(e1.hwnd, 200, 100, false);
+        assert!(wait_until(WAIT, || foreground() == e1.hwnd), "E1 in front; {}", desk_report());
+        e1
+    }
+
+    /// The history summoned again and its view settled at its placement: the rows of this showing.
+    fn rows_now(l: &Launcher, what: &str, n: usize) -> State {
+        let s = l.history();
+        l.wait(what, |t| t.hrows.len() == n && t.hplace == s.hplace && t.hselected.is_some())
+    }
+
+    // ------------------------------------------------------------------------------------------ 4.9 take
+
+    /// CP-01 (REQ-280): Enter pastes X once into E1, which has the focus again; the clipboard keeps X.
+    #[test]
+    fn cp_01_enter_pastes_once_into_the_origin() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp01");
+        let l = start(&setup);
+        copy_text(X);
+        desk.focus_editor();
+        rows_now(&l, "one row", 1);
+        press(VK_RETURN);
+        l.wait_hidden("CP-01 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == X), "CP-01: X in E1; it has {:?}", desk.editor_text());
+        assert_eq!(foreground(), desk.editor, "CP-01: E1 has the focus again");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(desk.editor_text(), X, "CP-01: exactly once");
+        assert_eq!(clipboard_text().as_deref(), Some(X));
+    }
+
+    /// CP-02 (REQ-279): copy only (its key, Shift+Enter): E1 unchanged and in front; the clipboard holds X.
+    #[test]
+    fn cp_02_copy_only_puts_x_on_the_clipboard_and_pastes_nothing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp02");
+        let l = start(&setup);
+        copy_text(X);
+        put_uncollected_text("other");
+        rows_now(&l, "one row", 1);
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CP-02 hidden");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(X)), "CP-02: X on the clipboard");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "CP-02: E1 has the focus again");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(desk.editor_text(), "", "CP-02: no paste");
+    }
+
+    /// CP-03 (REQ-280): the clipboard is not put back to `other`: a paste by hand afterwards gives X again.
+    #[test]
+    fn cp_03_the_clipboard_keeps_x_after_the_paste() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp03");
+        let l = start(&setup);
+        copy_text(X);
+        put_uncollected_text("other");
+        rows_now(&l, "one row", 1);
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CP-03 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == X), "CP-03: the paste");
+        ctrl(b'V');
+        let both = format!("{X}{X}");
+        assert!(wait_until(WAIT, || desk.editor_text() == both), "CP-03: {:?}", desk.editor_text());
+    }
+
+    /// CP-04 (REQ-282): E1 closed while the history is shown: no paste anywhere, X on the clipboard, a notice.
+    #[test]
+    fn cp_04_the_origin_closed_meanwhile_gets_no_paste_and_a_notice_says_so() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let e2 = second_editor();
+        let e1 = closable_e1();
+        let setup = Setup::new("cp04");
+        let l = start(&setup);
+        copy_text(X);
+        click_client(e1.hwnd, 200, 100, false);
+        let s = rows_now(&l, "one row", 1);
+        assert_eq!(s.origin, Some(e1.hwnd.0 as isize));
+        close(e1.hwnd);
+        assert!(wait_until(WAIT, || !is_shown(e1.hwnd)), "E1 closed");
+        assert!(l.shown() && foreground() == l.hwnd, "CP-04: the history keeps the focus");
+        press(VK_RETURN);
+        l.wait_hidden("CP-04 hidden");
+        let s = l.wait_notice("CP-04 notice", "手动粘贴");
+        assert!(s.notice.unwrap().contains("已复制"));
+        assert_eq!(clipboard_text().as_deref(), Some(X));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(e2.text(), "", "CP-04: E2 is unchanged");
+    }
+
+    /// CP-05's substitute (plan 4.1): an origin that takes no paste in, here a read-only rich edit box. The take
+    /// still ends, X is on the clipboard and the program goes on working; no notice is required.
+    #[test]
+    fn cp_05_substitute_an_origin_that_takes_no_paste_leaves_x_on_the_clipboard() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp05");
+        let l = start(&setup);
+        copy_text(X);
+        let deaf = ProbeEditor::new("richedit", "deaf", 140, 160);
+        // EM_SETREADONLY on the probe's own box.
+        send_to(deaf.text_box, 0x00CF, 1);
+        deaf.focus();
+        rows_now(&l, "one row", 1);
+        press(VK_RETURN);
+        l.wait_hidden("CP-05 hidden");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(deaf.text(), "", "the origin took nothing in");
+        assert_eq!(clipboard_text().as_deref(), Some(X), "CP-05: X on the clipboard");
+        // The probe covers the desk editor.
+        drop(deaf);
+        desk.focus_editor();
+        rows_now(&l, "one row again", 1);
+        press(VK_RETURN);
+        assert!(wait_until(WAIT, || desk.editor_text() == X), "CP-05: the program goes on working");
+    }
+
+    /// CP-06 (REQ-278): 默认取用动作 仅复制: Enter copies only; the menu's 粘贴 pastes.
+    #[test]
+    fn cp_06_copy_only_as_the_default_and_paste_from_the_menu() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let mut setup = Setup::new("cp06");
+        setup.copy_only = true;
+        let l = start(&setup);
+        copy_text(X);
+        put_uncollected_text("other");
+        rows_now(&l, "one row", 1);
+        press(VK_RETURN);
+        l.wait_hidden("CP-06 hidden");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(X)), "CP-06: as CP-02");
+        assert!(wait_until(WAIT, || foreground() == desk.editor));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(desk.editor_text(), "", "CP-06: as CP-02, no paste");
+        rows_now(&l, "one row again", 1);
+        let items = l.choose_history("粘贴");
+        assert_eq!(items, strs(&["粘贴  Ctrl+Enter", "仅复制  Shift+Enter", "置顶  Ctrl+P", "删除  Ctrl+D"]), "REQ-276, REQ-277");
+        l.wait_hidden("CP-06 hidden again");
+        assert!(wait_until(WAIT, || desk.editor_text() == X), "CP-06: as CP-01");
+    }
+
+    /// CP-07 (REQ-277, REQ-284): the menu's keys, each with its modifier still down when the take acts:
+    /// Shift+Enter copies only, Ctrl+Enter pastes once; no stray character and no menu bar in E1.
+    #[test]
+    fn cp_07_the_menu_keys_with_their_modifiers_held() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let e1 = ProbeEditor::new("raw", "e1", 140, 160);
+        let setup = Setup::new("cp07");
+        let l = start(&setup);
+        copy_text(X);
+        put_uncollected_text("other");
+        e1.focus();
+        rows_now(&l, "one row", 1);
+        enter_holding(&l, VK_SHIFT);
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(X)), "CP-07: copied");
+        assert!(wait_until(WAIT, || foreground() == e1.hwnd), "CP-07: E1 in front");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(e1.text(), "", "CP-07: as CP-02");
+        rows_now(&l, "one row again", 1);
+        enter_holding(&l, VK_CONTROL);
+        assert!(wait_until(WAIT, || e1.text() == X), "CP-07: as CP-01; E1 has {:?}", e1.text());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(e1.units(), units(X), "CP-07: nothing more in E1");
+        assert_eq!(e1.menu_asks(), 0, "CP-07: no shortcut of E1 triggered");
+    }
+
+    /// CP-10 and CP-11 (REQ-281): a file item pasted into a folder window copies, whether it was collected from
+    /// a copy (a file and a folder) or from a cut; the originals stay.
+    #[test]
+    fn cp_10_cp_11_files_paste_as_copies() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cp10");
+        let t = setup.root.dir("t");
+        let out = setup.root.dir("out");
+        let out11 = setup.root.dir("out11");
+        std::fs::write(t.join("a.txt"), b"a").unwrap();
+        std::fs::create_dir_all(t.join("dir")).unwrap();
+        std::fs::write(t.join("dir").join("in.txt"), b"in").unwrap();
+        let l = start(&setup);
+        let (a, dir) = (t.join("a.txt").display().to_string(), t.join("dir").display().to_string());
+        copy_files(&[&a, &dir]);
+        let explorer = Explorer::open(&out);
+        explorer.focus();
+        let s = rows_now(&l, "one row", 1);
+        assert_eq!(s.origin, Some(explorer.hwnd.0 as isize));
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CP-10 hidden");
+        assert!(
+            wait_until(Duration::from_secs(10), || out.join("a.txt").exists() && out.join("dir").join("in.txt").exists()),
+            "CP-10: the copies in out"
+        );
+        assert!(t.join("a.txt").exists() && t.join("dir").join("in.txt").exists(), "CP-10: the originals stay");
+        drop(explorer);
+        // CP-11: the same file collected from a cut (preferred drop effect: move).
+        let mut drop_list = Vec::new();
+        for v in [20u32, 0, 0, 0, 1] {
+            drop_list.extend_from_slice(&v.to_le_bytes());
+        }
+        drop_list.extend(a.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+        set_clipboard_formats(&[(15, drop_list), (register_format("Preferred DropEffect"), 2u32.to_le_bytes().to_vec())]);
+        std::thread::sleep(Duration::from_millis(300));
+        let explorer = Explorer::open(&out11);
+        explorer.focus();
+        let s = rows_now(&l, "two rows", 2);
+        assert_eq!(s.hrows[0].kind, "文件");
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CP-11 hidden");
+        assert!(wait_until(Duration::from_secs(10), || out11.join("a.txt").exists()), "CP-11: a copy in out11");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(t.join("a.txt").exists(), "CP-11: the original stays");
+    }
+
+    /// CP-12 (REQ-229, REQ-285): a paste of the last item puts it first; nothing is added.
+    #[test]
+    fn cp_12_a_taken_item_goes_first_and_nothing_is_added() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp12");
+        let l = start(&setup);
+        copy_all(&[X, "b", "c"]);
+        rows_now(&l, "three rows", 3);
+        let s = highlight(&l, 2);
+        assert_eq!(row_texts(&s), vec!["c", "b", X]);
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CP-12 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == X));
+        let s = rows_now(&l, "three rows again", 3);
+        assert_eq!(row_texts(&s), vec![X, "c", "b"], "CP-12: X first");
+        assert_eq!(s.hreadouts[0], 3, "CP-12: nothing added");
+    }
+
+    /// CP-13 (REQ-220, REQ-281): line breaks, a tab, trailing spaces, a joined emoji and a character outside the
+    /// basic plane reach an editor that changes nothing, unit for unit.
+    #[test]
+    fn cp_13_every_character_reaches_the_editor_as_it_was() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let e1 = ProbeEditor::new("raw", "e1", 140, 160);
+        let setup = Setup::new("cp13");
+        let l = start(&setup);
+        let y1 = "a\r\nb\n\tc  ";
+        let y2 = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} émoji \u{20000}";
+        copy_all(&[y1, y2]);
+        e1.focus();
+        rows_now(&l, "two rows", 2);
+        highlight(&l, 1);
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CP-13 Y1");
+        assert!(wait_until(WAIT, || e1.units() == units(y1)), "CP-13: Y1 as it was; E1 has {:?}", e1.units());
+        send_to(e1.text_box, 0x000C, 0);
+        assert!(e1.units().is_empty());
+        rows_now(&l, "two rows again", 2);
+        // Y1 went first with its take (REQ-285).
+        let s = highlight(&l, 1);
+        assert!(s.hrows[1].text.contains("émoji"), "{:?}", s.hrows[1]);
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CP-13 Y2");
+        assert!(wait_until(WAIT, || e1.units() == units(y2)), "CP-13: Y2 as it was; E1 has {:?}", e1.units());
+    }
+
+    /// CP-14 (REQ-286): the clipboard busy past the write deadline: no paste, the window stays, a notice, X
+    /// where it was.
+    #[test]
+    fn cp_14_a_busy_clipboard_refuses_the_take() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp14");
+        let l = start(&setup);
+        copy_all(&[X, "c"]);
+        rows_now(&l, "two rows", 2);
+        let s = highlight(&l, 1);
+        assert_eq!(row_texts(&s), vec!["c", X]);
+        let holder = hold_clipboard(Duration::from_millis(1_500));
+        press(VK_RETURN);
+        let s = l.wait_notice("CP-14 notice", "占用");
+        holder.join().unwrap();
+        assert!(l.shown(), "CP-14: the window stays");
+        assert_eq!(row_texts(&s), vec!["c", X], "CP-14: X still after c");
+        assert_eq!(desk.editor_text(), "", "CP-14: E1 unchanged");
+        press(VK_RETURN);
+        l.wait_hidden("CP-14 a take afterwards");
+        assert!(wait_until(WAIT, || desk.editor_text() == X), "CP-14: the program goes on working");
+    }
+
+    /// CP-15 (REQ-287): history, input window, history again: E1 stays the origin and gets the paste.
+    #[test]
+    fn cp_15_after_switching_back_and_forth_the_paste_goes_to_e1() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp15");
+        let l = start(&setup);
+        copy_text(X);
+        rows_now(&l, "one row", 1);
+        hotkey();
+        l.wait_shown("the input window", |s| s.mode == "launcher");
+        history_hotkey();
+        let s = l.wait_shown("the history again", |s| s.mode == "history" && s.hrows.len() == 1);
+        assert_eq!(s.origin, Some(desk.editor.0 as isize));
+        assert!(wait_until(WAIT, || foreground() == l.hwnd));
+        press(VK_RETURN);
+        l.wait_hidden("CP-15 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == X), "CP-15: as CP-01");
+    }
+
+    /// CP-16 (REQ-287): copy only with E1 closed meanwhile: hidden, X on the clipboard, E2 unchanged, no error.
+    #[test]
+    fn cp_16_copy_only_with_the_origin_closed() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let e2 = second_editor();
+        let e1 = closable_e1();
+        let setup = Setup::new("cp16");
+        let l = start(&setup);
+        copy_text(X);
+        put_uncollected_text("other");
+        click_client(e1.hwnd, 200, 100, false);
+        rows_now(&l, "one row", 1);
+        close(e1.hwnd);
+        assert!(wait_until(WAIT, || !is_shown(e1.hwnd)), "E1 closed");
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CP-16 hidden");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(X)), "CP-16: X on the clipboard");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(e2.text(), "", "CP-16: E2 unchanged");
+        assert_eq!(l.state().notice, None, "CP-16: no error");
+    }
+
+    /// CP-17 (REQ-286): the clipboard emptied, then the write fails (the test build's write fault): no paste, a
+    /// notice that the write failed, the window stays, X where it was, nothing added or removed.
+    #[test]
+    fn cp_17_a_write_that_fails_after_emptying_is_reported() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cp17");
+        let l = start(&setup);
+        copy_all(&[X, "c"]);
+        put_uncollected_text("other");
+        rows_now(&l, "two rows", 2);
+        let s = highlight(&l, 1);
+        assert_eq!(s.hreadouts[0], 2);
+        assert_eq!(send_to(l.hwnd, WM_TEST_WRITE_FAULT, 0), 1);
+        press(VK_RETURN);
+        let s = l.wait_notice("CP-17 notice", "写入剪贴板失败");
+        assert!(l.shown(), "CP-17: the window stays");
+        assert_eq!(row_texts(&s), vec!["c", X], "CP-17: X still after c");
+        std::thread::sleep(Duration::from_millis(400));
+        let s = l.state();
+        assert_eq!(s.hreadouts[0], 2, "CP-17: nothing added or removed");
+        assert_eq!(desk.editor_text(), "", "CP-17: E1 unchanged");
+        assert_eq!(clipboard_text(), None, "CP-17: the clipboard was left empty");
+    }
+
+    // --------------------------------------------------------------------- 4.8, 4.12 and 4.11 with a take
+
+    /// CW-06 with its take: from the input window to the history, Enter pastes `hello` into the editor.
+    #[test]
+    fn cw_06_the_take_after_the_switch_reaches_the_editor() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw06t");
+        let l = start(&setup);
+        copy_text("hello");
+        l.summon();
+        history_hotkey();
+        l.wait_shown("CW-06 the history", |s| s.mode == "history" && s.hrows.len() == 1);
+        assert!(wait_until(WAIT, || foreground() == l.hwnd));
+        press(VK_RETURN);
+        l.wait_hidden("CW-06 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == "hello"), "CW-06: hello in the editor");
+    }
+
+    /// CW-12 with its take: the paste goes to E2, the origin taken at the second hotkey; E1 is unchanged.
+    #[test]
+    fn cw_12_the_take_goes_to_e2() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let e2 = second_editor();
+        let setup = Setup::new("cw12t");
+        let l = start(&setup);
+        copy_text("hello");
+        desk.focus_editor();
+        l.history();
+        type_text("he");
+        l.wait("typed", |s| s.htext == "he" && s.hrows.len() == 1);
+        assert_eq!(send_to(l.hwnd, WM_TEST_HOLD, 0), 1);
+        click_client(e2.hwnd, 200, 100, false);
+        assert!(wait_until(WAIT, || foreground() == e2.hwnd));
+        history_hotkey_then_text("l");
+        l.wait_shown("back", |s| s.htext == "hel" && s.hrows.len() == 1);
+        assert!(wait_until(WAIT, || foreground() == l.hwnd));
+        press(VK_RETURN);
+        l.wait_hidden("CW-12 hidden");
+        assert!(wait_until(WAIT, || e2.text() == "hello"), "CW-12: hello in E2; it has {:?}", e2.text());
+        assert_eq!(desk.editor_text(), "", "CW-12: E1 unchanged");
+    }
+
+    /// CW-13 with its take: no origin, so no paste anywhere; `hello` on the clipboard and a notice (REQ-282).
+    #[test]
+    fn cw_13_without_an_origin_the_take_pastes_nothing_and_says_so() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cw13t");
+        let l = start(&setup);
+        copy_text("hello");
+        desk.focus_editor();
+        l.history();
+        assert_eq!(send_to(l.hwnd, WM_TEST_FRONT, 0), 1);
+        assert!(wait_until(WAIT, || class_of(foreground()) == "FinalTools.TestFront"));
+        history_hotkey();
+        assert!(wait_until(WAIT, || foreground() == l.hwnd));
+        l.wait_shown("no origin", |s| s.origin.is_none() && s.hrows.len() == 1);
+        press(VK_RETURN);
+        l.wait_hidden("CW-13 hidden");
+        l.wait_notice("CW-13 notice", "手动粘贴");
+        send_to(l.hwnd, WM_TEST_FRONT, 1);
+        assert_eq!(clipboard_text().as_deref(), Some("hello"), "CW-13: hello on the clipboard");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(desk.editor_text(), "", "CW-13: E1 unchanged");
+    }
+
+    /// CM-05 with its take: in the shrunken window the list still takes.
+    #[test]
+    fn cm_05_the_shrunken_history_still_takes() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let mut setup = Setup::new("cm05t");
+        setup.work_area = Some((500, 300));
+        let l = start(&setup);
+        copy_all(&["test", "other one"]);
+        rows_now(&l, "two rows", 2);
+        let s = l.history_search("test");
+        assert_eq!(row_texts(&s), vec!["test"]);
+        press(VK_RETURN);
+        l.wait_hidden("CM-05 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == "test"), "CM-05: taken");
+    }
+
+    /// CN-07 (REQ-276): a double click on the fourth row is the fourth row highlighted, then Enter.
+    #[test]
+    fn cn_07_a_double_click_takes_the_row() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("cn07");
+        let l = start(&setup);
+        copy_all(&["e five", "d four", "c three", "b two", "a one"]);
+        let s = rows_now(&l, "five rows", 5);
+        let dpi = ft_launcher_win::monitors::enumerate().infos[s.hplace[0] as usize].dpi;
+        double_click_client(l.hwnd, dpi.px(120), dpi.px(56 + 3 * 44 + 22));
+        l.wait_hidden("CN-07 hidden");
+        assert!(wait_until(WAIT, || desk.editor_text() == "d four"), "CN-07: the fourth row taken; E1 has {:?}", desk.editor_text());
+    }
+
+    /// CN-08 (REQ-275): Enter while the input method composes commits the text and takes nothing. Needs the
+    /// Chinese input method in Chinese mode, as 01's S-11 does.
+    #[test]
+    fn cn_08_enter_while_composing_takes_nothing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let mut setup = Setup::new("cn08");
+        setup.detach_input_method = false;
+        let l = start(&setup);
+        copy_all(&["e five", "d four"]);
+        put_uncollected_text("other");
+        rows_now(&l, "two rows", 2);
+        let seq = clipboard_seq();
+        type_keys("ni");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(l.state().htext, "", "CN-08 needs the Chinese input method in Chinese mode for new windows: the letters were not composed");
+        press(VK_RETURN);
+        l.wait("CN-08 committed", |s| !s.htext.is_empty());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(l.shown(), "CN-08: the window stays");
+        assert_eq!(clipboard_seq(), seq, "CN-08: nothing taken");
+        assert_eq!(desk.editor_text(), "");
+        press(VK_ESCAPE);
+        press(VK_ESCAPE);
+    }
+
+    /// CR-01 (REQ-202, REQ-247): a text, a picture and a file list, the text pinned; after a restart all three
+    /// are there as before, and the picture previews and takes.
+    #[test]
+    fn cr_01_everything_survives_a_restart() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cr01");
+        let f = setup.root.dir("t").join("kept.txt");
+        std::fs::write(&f, b"kept").unwrap();
+        let l = start(&setup);
+        copy_text("cr text");
+        copy_picture(64, 48, 5);
+        copy_files(&[&f.display().to_string()]);
+        rows_now(&l, "three rows", 3);
+        highlight(&l, 2);
+        ctrl(b'P');
+        let before = l.wait("pinned", |s| s.hrows.first().is_some_and(|r| r.zone == "Pinned" && r.text == "cr text"));
+        let info = |s: &State| s.hpreview.as_deref().map(|p| p.split('\t').nth(1).unwrap_or("").to_string());
+        let before_info = info(&before);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.quit();
+        let l = start(&setup);
+        let after = rows_now(&l, "CR-01 three", 3);
+        let after = l.wait("CR-01 the text's preview", |s| s.hpreview.as_deref().is_some_and(|p| p.contains("\tlines\t")) && s.hplace == after.hplace);
+        let view = |s: &State| s.hrows.iter().map(|r| (r.kind.clone(), r.zone.clone(), r.text.clone(), r.source.clone())).collect::<Vec<_>>();
+        assert_eq!(view(&after), view(&before), "CR-01: content, order, pin and source");
+        assert_eq!(info(&after), before_info, "CR-01: the source and time of last use as before");
+        let s = highlight(&l, 2);
+        assert_eq!(s.hrows[2].kind, "图片");
+        l.wait("CR-01 the picture previews", |s| s.hpreview.as_deref().is_some_and(|p| p.contains("\tpicture\t")));
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CR-01 taken");
+        assert!(wait_until(WAIT, || clipboard_picture_size() == Some((64, 48))), "CR-01: the picture taken");
+    }
+
+    // ---------------------------------------------------------------------------------------- 4.6 damage
+
+    /// CI-01 to CI-05 (REQ-230, REQ-243): a picture whose kept pixels went missing, then one damaged in place.
+    /// The way the test does it: the picture's pixel file in `clipboard\blobs` removed, or one byte of it flipped.
+    #[test]
+    fn ci_01_to_ci_05_a_picture_whose_kept_pixels_are_missing_or_damaged() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("ci01");
+        let mut l = start(&setup);
+        copy_picture(64, 48, 9);
+        let px = blob_files(&setup, "px");
+        assert_eq!(px.len(), 1, "the picture's pixel file");
+        std::fs::remove_file(&px[0]).unwrap();
+        // CI-01.
+        let s = rows_now(&l, "CI-01 one row", 1);
+        let s = l.wait("CI-01 row", |t| t.hrows.len() == 1 && t.hrows[0].text == "图片不可用" && t.hplace == s.hplace);
+        assert!(!s.hrows[0].thumb, "CI-01: no thumbnail");
+        l.wait("CI-01 preview", |t| t.hpreview.as_deref().is_some_and(|p| p.ends_with("\tunavailable\t图片不可用")));
+        // CI-02.
+        let seq = set_private_clipboard();
+        press(VK_RETURN);
+        l.wait_notice("CI-02 notice", "图片不可用");
+        assert!(l.shown(), "CI-02: the window stays");
+        assert!(private_clipboard_kept(seq), "CI-02: the clipboard is unchanged");
+        // CI-03.
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        copy_picture(64, 48, 9);
+        let s = rows_now(&l, "CI-03 two rows", 2);
+        assert!(s.hrows[0].thumb && s.hrows[0].text == "64 × 48", "CI-03: a valid item first: {:?}", s.hrows[0]);
+        assert_eq!(s.hrows[1].text, "图片不可用", "CI-03: the invalid one after it");
+        l.wait("CI-03 preview", |t| t.hpreview.as_deref().is_some_and(|p| p.contains("\tpicture\t")));
+        // CI-04, before CI-03's take hides the window.
+        highlight(&l, 1);
+        ctrl(b'D');
+        let s = l.wait("CI-04 deleted", |t| t.hrows.len() == 1);
+        assert!(s.hrows[0].thumb, "CI-04: the new item is unaffected");
+        // CI-03's take.
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CI-03 taken");
+        assert!(wait_until(WAIT, || clipboard_picture_size() == Some((64, 48))), "CI-03: the new item takes");
+        // CI-05.
+        let px = blob_files(&setup, "px");
+        assert_eq!(px.len(), 1);
+        let len = std::fs::metadata(&px[0]).unwrap().len() as usize;
+        damage(&px[0], len - 100);
+        let s = rows_now(&l, "CI-05 one row", 1);
+        l.wait("CI-05 row", |t| t.hrows.len() == 1 && t.hrows[0].text == "图片不可用" && !t.hrows[0].thumb && t.hplace == s.hplace);
+        l.wait("CI-05 preview", |t| t.hpreview.as_deref().is_some_and(|p| p.ends_with("\tunavailable\t图片不可用")));
+        assert!(l.alive(), "CI-05: the program keeps running");
+    }
+
+    /// CI-06 to CI-08 (REQ-245): a file item with a gone path previews it as gone, pastes the rest into a folder
+    /// window with a notice of one skipped, and is refused once every path is gone.
+    #[test]
+    fn ci_06_to_ci_08_gone_paths() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("ci06");
+        let t = setup.root.dir("t");
+        let out = setup.root.dir("out");
+        std::fs::write(t.join("a.txt"), b"a").unwrap();
+        std::fs::write(t.join("b.txt"), b"b").unwrap();
+        let l = start(&setup);
+        copy_files(&[&t.join("a.txt").display().to_string(), &t.join("b.txt").display().to_string()]);
+        std::fs::remove_file(t.join("b.txt")).unwrap();
+        let explorer = Explorer::open(&out);
+        explorer.focus();
+        // CI-06.
+        let s = rows_now(&l, "one row", 1);
+        assert_eq!(s.origin, Some(explorer.hwnd.0 as isize));
+        let s = l.wait("CI-06 preview", |t| t.hpreview.as_deref().is_some_and(|p| p.contains("\tlines\t2\t")));
+        let p = s.hpreview.unwrap();
+        assert!(p.contains("b.txt（文件）（已失效）") && p.contains("a.txt（文件） |"), "CI-06: {p}");
+        // CI-07.
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CI-07 hidden");
+        l.wait_notice("CI-07 notice", "略过了 1 项");
+        assert!(wait_until(Duration::from_secs(10), || out.join("a.txt").exists()), "CI-07: a copy of a.txt in out");
+        assert!(t.join("a.txt").exists(), "CI-07: a.txt stays");
+        // CI-08.
+        std::fs::remove_file(t.join("a.txt")).unwrap();
+        let seq = set_private_clipboard();
+        let s = rows_now(&l, "one row again", 1);
+        let before: Vec<String> = row_texts(&s).iter().map(|x| x.to_string()).collect();
+        press(VK_RETURN);
+        let s = l.wait_notice("CI-08 notice", "都已不存在");
+        assert!(l.shown(), "CI-08: the window stays");
+        assert!(private_clipboard_kept(seq), "CI-08: the clipboard is unchanged");
+        assert_eq!(row_texts(&s), before, "CI-08: the item where it was");
+        press(VK_ESCAPE);
+    }
+
+    /// CI-09 and CI-10 (REQ-243): a long text whose kept file was damaged is listed with its summary until the
+    /// preview finds it; then a notice says so, the item goes, and the rest works. The way the test damages it:
+    /// one byte flipped in the text's own file in `clipboard\blobs` (a text over 8 KiB is kept there).
+    #[test]
+    fn ci_09_ci_10_a_damaged_long_text() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("ci09");
+        let mut l = start(&setup);
+        let long = format!("CI09 {}", "长文本".repeat(2_000));
+        copy_all(&[&long, "c"]);
+        desk.focus_editor();
+        let s = rows_now(&l, "two rows", 2);
+        let summary = s.hrows[1].text.clone();
+        assert!(summary.starts_with("CI09 长文本"), "{summary}");
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        let txt = blob_files(&setup, "txt");
+        assert_eq!(txt.len(), 1, "L's own file");
+        damage(&txt[0], 100);
+        let seq = set_private_clipboard();
+        // CI-09.
+        let s = rows_now(&l, "CI-09 rows", 2);
+        assert_eq!(s.hselected, Some(0), "CI-09: the highlight on c");
+        assert_eq!(s.hrows[1].text, summary, "CI-09: the summary it had");
+        assert_eq!(s.hreadouts[0], 2);
+        assert_eq!(s.notice, None, "CI-09: no notice");
+        // CI-10: the preview finds it, so no Enter is pressed.
+        press(VK_DOWN);
+        l.wait_notice("CI-10 notice", "已损坏");
+        let s = l.wait("CI-10 L gone", |t| row_texts(t) == vec!["c"] && t.hreadouts.first() == Some(&1));
+        assert_eq!(s.hreadouts[0], 1, "CI-10: the total one less");
+        assert!(l.shown(), "CI-10: the window stays");
+        assert!(private_clipboard_kept(seq), "CI-10: the clipboard is unchanged");
+        assert_eq!(desk.editor_text(), "", "CI-10: E1 unchanged");
+        l.wait("CI-10 c previews", |t| t.hpreview.as_deref().is_some_and(|p| p.ends_with("\tlines\t1\tc")));
+        press(VK_RETURN);
+        l.wait_hidden("CI-10 c taken");
+        assert!(wait_until(WAIT, || desk.editor_text() == "c"), "CI-10: c takes");
+        assert!(l.alive());
+    }
+
+    // ---------------------------------------------------------------------------------------- 4.10 zones
+
+    /// CT-01 to CT-10 (REQ-288 to REQ-295), in order: pin, a restart, unpin, delete, copy only then delete, and
+    /// the clear dialog cancelled, confirmed, and confirmed with 同时移除置顶项.
+    #[test]
+    fn ct_01_to_ct_10_pin_delete_and_clear() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("ct");
+        let f1 = setup.root.dir("t").join("f1.txt");
+        std::fs::write(&f1, b"f1").unwrap();
+        let l = start(&setup);
+        copy_all(&["A", "B", "C"]);
+        copy_picture(32, 24, 3);
+        copy_files(&[&f1.display().to_string()]);
+        let pick = |l: &Launcher, name: &str| {
+            let s = l.wait("rows", |s| !s.hrows.is_empty() && s.hselected.is_some());
+            let (p, n) = zones(&s);
+            let at = p.iter().chain(&n).position(|x| x == name).unwrap_or_else(|| panic!("{name} in {p:?} {n:?}"));
+            highlight(l, at);
+        };
+        let expect = |l: &Launcher, what: &str, pinned: &[&str], normal: &[&str]| l.wait(what, |s| zones(s) == (strs(pinned), strs(normal)));
+        rows_now(&l, "five rows", 5);
+        expect(&l, "start", &[], &["F1", "I1", "C", "B", "A"]);
+        pick(&l, "A");
+        ctrl(b'P');
+        expect(&l, "CT-01", &["A"], &["F1", "I1", "C", "B"]);
+        pick(&l, "C");
+        ctrl(b'P');
+        expect(&l, "CT-02", &["A", "C"], &["F1", "I1", "B"]);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        l.quit();
+        let l = start(&setup);
+        rows_now(&l, "five rows after the restart", 5);
+        expect(&l, "CT-03", &["A", "C"], &["F1", "I1", "B"]);
+        pick(&l, "A");
+        ctrl(b'P');
+        expect(&l, "CT-04", &["C"], &["A", "F1", "I1", "B"]);
+        assert_eq!(blob_files(&setup, "px").len(), 1);
+        pick(&l, "I1");
+        ctrl(b'D');
+        expect(&l, "CT-05", &["C"], &["A", "F1", "B"]);
+        assert!(
+            wait_until(Duration::from_secs(2), || blob_files(&setup, "px").is_empty() && blob_files(&setup, "th").is_empty()),
+            "CT-05: I1's files gone within the declared 2 s"
+        );
+        pick(&l, "B");
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CT-06 copied");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("B")));
+        rows_now(&l, "four rows", 4);
+        pick(&l, "B");
+        ctrl(b'D');
+        expect(&l, "CT-06", &["C"], &["A", "F1"]);
+        assert_eq!(clipboard_text().as_deref(), Some("B"), "CT-06: the clipboard still holds B");
+        std::thread::sleep(Duration::from_millis(1_000));
+        expect(&l, "CT-06 B stays gone", &["C"], &["A", "F1"]);
+        // CT-07: 取消, reached with Tab from the check box past 清空.
+        l.choose_clear("清空文件");
+        press(VK_TAB);
+        press(VK_TAB);
+        press(VK_RETURN);
+        l.wait("CT-07 dialog closed", |s| s.dialog.is_none());
+        assert!(l.shown(), "CT-07: the history stays");
+        expect(&l, "CT-07", &["C"], &["A", "F1"]);
+        l.choose_clear("清空文件");
+        press(VK_RETURN);
+        expect(&l, "CT-08", &["C"], &["A"]);
+        l.choose_clear("清空全部");
+        press(VK_RETURN);
+        expect(&l, "CT-09", &["C"], &[]);
+        l.choose_clear("清空全部");
+        press(VK_SPACE);
+        press(VK_RETURN);
+        expect(&l, "CT-10", &[], &[]);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        let s = l.history();
+        let s = l.wait("CT-10 empty state", |t| t.hstatus.is_some() && t.hplace == s.hplace);
+        assert_eq!(s.hstatus.as_deref(), Some("剪贴板历史为空"));
+        assert_eq!(clipboard_text().as_deref(), Some("B"), "REQ-295: the clipboard is not changed by a clear");
+        press(VK_ESCAPE);
+    }
+
+    // ------------------------------------------------------------------------- 4.1, 4.5 and 4.7 with a take
+
+    /// CK-02 (REQ-215, REQ-281): plain text with rich and web formats beside it is taken as plain text: a rich
+    /// edit box that applies no style gets `标题` with no bold and no link.
+    #[test]
+    fn ck_02_rich_text_is_taken_as_plain_text() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let e1 = ProbeEditor::new("richedit", "e1", 140, 160);
+        let setup = Setup::new("ck02");
+        let l = start(&setup);
+        let text: Vec<u8> = "标题".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        // Bold and a link; the two characters as RTF's decimal escapes of U+6807 and U+9898.
+        let rtf = format!(
+            r#"{{\rtf1\ansi{{\field{{\*\fldinst HYPERLINK "https://example.invalid/"}}{{\fldrslt{{\b \u{}?\u{}?}}}}}}}}"#,
+            0x6807, 0x9898
+        )
+        .into_bytes();
+        let fragment = r#"<a href="https://example.invalid/"><b>标题</b></a>"#;
+        let head = |a: usize, b: usize, c: usize, d: usize| format!("Version:0.9\r\nStartHTML:{a:010}\r\nEndHTML:{b:010}\r\nStartFragment:{c:010}\r\nEndFragment:{d:010}\r\n");
+        let head_len = head(0, 0, 0, 0).len();
+        let start_frag = head_len + "<html><body><!--StartFragment-->".len();
+        let end_frag = start_frag + fragment.len();
+        let end = end_frag + "<!--EndFragment--></body></html>".len();
+        let html = format!("{}<html><body><!--StartFragment-->{fragment}<!--EndFragment--></body></html>", head(head_len, end, start_frag, end_frag));
+        set_clipboard_formats(&[(13, text), (register_format("Rich Text Format"), rtf), (register_format("HTML Format"), html.into_bytes())]);
+        std::thread::sleep(Duration::from_millis(300));
+        e1.focus();
+        let s = rows_now(&l, "CK-02 one row", 1);
+        assert_eq!((s.hrows[0].kind.as_str(), s.hrows[0].text.as_str()), ("文本", "标题"), "CK-02: a text item");
+        press(VK_RETURN);
+        l.wait_hidden("CK-02 hidden");
+        assert!(wait_until(WAIT, || e1.text().trim_end() == "标题"), "CK-02: 标题 pasted; it has {:?}", e1.text());
+        assert_eq!(e1.rich_report(), 0, "CK-02: no bold and no link");
+    }
+
+    /// CG-01 and CG-02 (REQ-240): 1,048,576 letters are kept, previewed to the end and pasted whole; one more is
+    /// not kept, and a paste by hand still gets them all.
+    #[test]
+    fn cg_01_cg_02_the_largest_text() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let e1 = ProbeEditor::new("raw", "e1", 140, 160);
+        let setup = Setup::new("cg01");
+        let l = start(&setup);
+        const MAX: usize = 1_048_576;
+        set_clipboard_units(Some(&vec![u16::from(b'a'); MAX]));
+        std::thread::sleep(Duration::from_millis(1_000));
+        e1.focus();
+        let s = rows_now(&l, "CG-01 kept", 1);
+        assert_eq!(s.hreadouts[0], 1);
+        let s = l.wait_for(Duration::from_secs(10), "CG-01 preview", |t| t.hscroll.len() == 3);
+        let pieces = s.hscroll[1];
+        assert_eq!(s.hscroll[2], MAX - (pieces - 1) * 4_096, "the last piece's length");
+        let rc = rect_of(l.hwnd);
+        // The wheel's delta is 16 bits wide: at most 273 notches in one event.
+        for _ in 0..400 {
+            if l.state().hscroll.first() == Some(&(pieces - 1)) {
+                break;
+            }
+            wheel_at(rc.right - 120, (rc.top + rc.bottom) / 2, -270);
+        }
+        l.wait_for(Duration::from_secs(1), "CG-01: the preview scrolls to its last line", |t| t.hscroll.first() == Some(&(pieces - 1)));
+        chord(VK_CONTROL, VK_RETURN);
+        l.wait_hidden("CG-01 hidden");
+        assert!(wait_until(Duration::from_secs(10), || e1.units().len() == MAX), "CG-01: the whole text pasted; {} units", e1.units().len());
+        assert!(e1.units().iter().all(|u| *u == u16::from(b'a')));
+        // CG-02.
+        send_to(e1.text_box, 0x000C, 0);
+        set_clipboard_units(Some(&vec![u16::from(b'a'); MAX + 1]));
+        std::thread::sleep(Duration::from_millis(1_500));
+        ctrl(b'V');
+        assert!(wait_until(Duration::from_secs(10), || e1.units().len() == MAX + 1), "CG-02: the clipboard still gives every character");
+        let s = rows_now(&l, "CG-02 not kept", 1);
+        assert_eq!(s.hreadouts[0], 1, "CG-02: nothing added, no placeholder");
+        press(VK_ESCAPE);
+    }
+
+    /// CQ-33 (REQ-220): an unpaired surrogate shows as U+FFFD, is found by it, and is taken as it was.
+    #[test]
+    fn cq_33_an_unpaired_surrogate_is_taken_as_it_was() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cq33");
+        let l = start(&setup);
+        let item = [0x61u16, 0xD800, 0x62];
+        set_clipboard_units(Some(&item));
+        std::thread::sleep(Duration::from_millis(300));
+        put_uncollected_text("other");
+        let s = rows_now(&l, "CQ-33 one row", 1);
+        assert_eq!(s.hrows[0].text, "a\u{FFFD}b", "CQ-33: the row");
+        l.wait("CQ-33 preview", |t| t.hpreview.as_deref().is_some_and(|p| p.ends_with("\tlines\t1\ta\u{FFFD}b")));
+        let s = l.history_search("a\u{FFFD}b");
+        assert_eq!(s.hrows.len(), 1, "CQ-33: found");
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CQ-33 copied");
+        assert!(wait_until(WAIT, || clipboard_units().as_deref() == Some(&item[..])), "CQ-33: {:?}", clipboard_units());
+    }
+
+    /// CQ-34 (REQ-260, REQ-220): the six other line breaks show as spaces in the row and are taken unchanged.
+    #[test]
+    fn cq_34_other_line_breaks_are_taken_unchanged() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("cq34");
+        let l = start(&setup);
+        let item = units("a\u{B}b\u{C}c\u{85}d\u{2028}e\u{2029}f\ng");
+        set_clipboard_units(Some(&item));
+        std::thread::sleep(Duration::from_millis(300));
+        put_uncollected_text("other");
+        let s = rows_now(&l, "CQ-34 one row", 1);
+        assert_eq!(s.hrows[0].text, "a b c d e f g", "CQ-34: the row");
+        let s = l.history_search("g");
+        assert_eq!(s.hrows.len(), 1, "CQ-34: found");
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("CQ-34 copied");
+        assert!(wait_until(WAIT, || clipboard_units().as_deref() == Some(&item[..])), "CQ-34: {:?}", clipboard_units());
+    }
+
+    // ------------------------------------------------------------------------------------ menus and keys
+
+    /// REQ-276, REQ-277: a right-click on a row highlights it and opens its item menu with each entry's key; Esc
+    /// closes it with the history still in front; the menu's 置顶, 取消置顶 and 删除 act.
+    #[test]
+    fn req_276_the_item_menu_by_right_click_and_from_the_keyboard() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let _desk = Desk::new();
+        let setup = Setup::new("r276");
+        let l = start(&setup);
+        copy_all(&["two", "one"]);
+        let s = rows_now(&l, "two rows", 2);
+        let dpi = ft_launcher_win::monitors::enumerate().infos[s.hplace[0] as usize].dpi;
+        click_client(l.hwnd, dpi.px(120), dpi.px(56 + 44 + 22), true);
+        let s = l.wait("the item menu", |t| t.menu.is_some());
+        assert_eq!(s.hselected, Some(1), "the right-clicked row is highlighted");
+        assert_eq!(s.menu.unwrap(), strs(&["粘贴  Ctrl+Enter", "仅复制  Shift+Enter", "置顶  Ctrl+P", "删除  Ctrl+D"]));
+        press(VK_ESCAPE);
+        l.wait("menu closed", |t| t.menu.is_none());
+        assert!(l.shown() && wait_until(WAIT, || foreground() == l.hwnd), "the history stays in front");
+        l.choose_history("置顶");
+        l.wait("pinned from the menu", |t| zones(t) == (strs(&["two"]), strs(&["one"])));
+        let items = l.choose_history("取消置顶");
+        assert!(items.contains(&"取消置顶  Ctrl+P".to_string()), "{items:?}");
+        l.wait("unpinned", |t| zones(t) == (strs(&[]), strs(&["two", "one"])));
+        l.choose_history("删除");
+        l.wait("deleted", |t| row_texts(t) == vec!["one"]);
+        press(VK_ESCAPE);
+    }
+}
