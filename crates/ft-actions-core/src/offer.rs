@@ -55,6 +55,7 @@ pub struct WebSearch {
     /// The template's [`crate::search::Template::lookup_name`].
     lookup: String,
     url: String,
+    query: String,
 }
 
 impl WebSearch {
@@ -66,6 +67,11 @@ impl WebSearch {
     /// The address to open.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The text searched, trimmed: the typed text, or the attached text when there is one (REQ-309).
+    pub fn query(&self) -> &str {
+        &self.query
     }
 }
 
@@ -185,6 +191,7 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
                         engine: e.name().to_owned(),
                         lookup: e.template.lookup_name().to_owned(),
                         url: e.template.url_for(text)?,
+                        query: text.to_owned(),
                     }))
                 }));
             }

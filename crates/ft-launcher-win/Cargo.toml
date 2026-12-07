@@ -8,6 +8,8 @@ publish = false
 description = "Windows adapters for the launcher: window, input, rendering, sources, launching."
 
 [dependencies]
+ft-actions-core = { path = "../ft-actions-core", version = "0.0.0" }
+ft-actions-win = { path = "../ft-actions-win", version = "0.0.0" }
 ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
@@ -17,8 +19,9 @@ ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 [features]
 # Test-only switches: no input method on the input boxes, a state file for the desktop tests, and the memory
 # probe. The OLE bindings let the desktop tests read the file manager's selection; the memory and tool-help
-# bindings serve the probe; `ft-clip-win/diag` is the paste's diagnostic trace. Release builds compile none of them.
-desktop-tests = ["windows/Win32_System_Ole", "windows/Win32_System_Memory", "windows/Win32_System_Diagnostics_ToolHelp", "ft-clip-win/diag"]
+# bindings serve the probe; `ft-clip-win/diag` is the paste's diagnostic trace; `ft-actions-win/desktop-tests` records
+# addresses and network paths instead of handing them to a browser or Explorer. Release builds compile none of them.
+desktop-tests = ["windows/Win32_System_Ole", "windows/Win32_System_Memory", "windows/Win32_System_Diagnostics_ToolHelp", "ft-clip-win/diag", "ft-actions-win/desktop-tests"]
 
 [dependencies.windows]
 version = "0.101"

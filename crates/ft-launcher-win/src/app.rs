@@ -11,6 +11,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ft_actions_core::offer::ContentAction;
+use ft_actions_win::System;
 use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
 use ft_clip_core::history::{Clear, Refusal};
 use ft_clip_core::model::Kind;
@@ -23,8 +25,8 @@ use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
-    AllowAll, Command, Effect, Event, Key, LaunchOutcome, Line, MenuItem, Notice, Section, Session, Status,
-    SummonGate, WindowItem,
+    Action, ActionOutcome, ActionSettings, AllowAll, Command, Effect, Event, Failure, Key, LaunchOutcome, Line, MenuItem,
+    Notice, Section, Session, Status, SummonGate, WindowItem,
 };
 use ft_launcher_core::settings::Hotkey;
 use ft_launcher_core::user::UserItem;
@@ -51,7 +53,10 @@ use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
-use crate::live::{ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink, WM_CLIP_SETTINGS, WM_SETTINGS};
+use crate::live::{
+    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink, WM_ACTION_SETTINGS,
+    WM_CLIP_SETTINGS, WM_SETTINGS,
+};
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::render::{Marked, Renderer, Scene, SceneLine, FONT, ICON_DIP};
@@ -71,6 +76,8 @@ const WM_HISTORY_WORKER: u32 = WM_APP + 7;
 const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 /// The history's command thread answered.
 const WM_HISTORY_OPS: u32 = WM_APP + 10;
+/// An action thread finished (03).
+const WM_ACTED: u32 = WM_APP + 12;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
@@ -103,6 +110,9 @@ pub struct Options {
     /// The in-process entry point for the clipboard history's settings (02's REQ-297); `clipboard.json` in the data
     /// folder is watched and goes through it too.
     pub clip_settings: ClipSettingsLink,
+    /// The in-process entry point for 03's settings (spec 2.8); `actions.json` in the data folder is watched and goes
+    /// through it too.
+    pub actions: ActionSettingsLink,
     /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
     #[cfg(feature = "desktop-tests")]
     pub detach_input_method: bool,
@@ -123,6 +133,7 @@ impl Options {
             gate: Box::new(AllowAll),
             settings: SettingsLink::new(),
             clip_settings: ClipSettingsLink::new(),
+            actions: ActionSettingsLink::new(),
             #[cfg(feature = "desktop-tests")]
             detach_input_method: false,
             #[cfg(feature = "desktop-tests")]
@@ -158,6 +169,20 @@ struct App {
     settings_link: SettingsLink,
     _settings_watch: Option<SettingsFileWatch>,
     launched: LaunchMailbox,
+    actions_link: ActionSettingsLink,
+    _actions_watch: Option<SettingsFileWatch>,
+    /// What actions run against: the real system, or in test builds the recorder.
+    system: Arc<dyn System>,
+    acted: ActionMailbox,
+    /// The window the focus went back to before the launcher's last hide, as the surface had it then.
+    hidden_origin: Option<HWND>,
+    /// For each action that runs, the window in front at its summon: a failure gives it the focus back (REQ-306).
+    running: HashMap<u64, Summoner>,
+    /// How many times the surface has been shown, in either mode.
+    showings: u64,
+    /// Test builds only: what the actions handed on instead of opening it.
+    #[cfg(feature = "desktop-tests")]
+    recorder: ft_actions_win::Recorder,
     indexer: Indexer,
     from_indexer: Receiver<FromIndexer>,
     icon_tx: Sender<IconRequest>,
@@ -196,6 +221,12 @@ struct App {
     /// Test builds only: the clear dialog while it is open, by what it clears.
     #[cfg(feature = "desktop-tests")]
     dialog_open: Option<String>,
+}
+
+/// The window in front when the launcher was summoned for an action, and the showing it was summoned at.
+struct Summoner {
+    window: HWND,
+    showings: u64,
 }
 
 thread_local! {
@@ -304,12 +335,14 @@ pub fn run(opts: Options) -> i32 {
     let settings = store.load_settings();
     let user = store.load_user_data();
     let clip_settings = store.load_clip_settings();
+    let actions_read = Baseline::of(&opts.data_dir.join(ft_actions_core::settings::FILE));
+    let action_settings = store.load_action_settings();
     #[cfg(feature = "desktop-tests")]
     if let Some(cut) = opts.work_area {
         let _ = WORK_AREA.set(cut);
     }
     let monitors = enumerate_monitors();
-    let session = Session::new(settings.clone(), user, monitors.infos.clone());
+    let session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
     let hotkeys = Hotkeys::new(settings.hotkey, clip_settings.hotkey);
     let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
 
@@ -332,6 +365,14 @@ pub fn run(opts: Options) -> i32 {
         log("the settings file cannot be watched; settings changes reach this launcher through its link only");
     }
     let clip_watch = SettingsFileWatch::start_clip(&opts.data_dir, opts.clip_settings.clone());
+    let actions_watch = SettingsFileWatch::start_actions(&opts.data_dir, opts.actions.clone(), actions_read);
+    // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
+    #[cfg(feature = "desktop-tests")]
+    let recorder = ft_actions_win::Recorder::default();
+    #[cfg(feature = "desktop-tests")]
+    let system: Arc<dyn System> = Arc::new(recorder.clone());
+    #[cfg(not(feature = "desktop-tests"))]
+    let system: Arc<dyn System> = Arc::new(ft_actions_win::Shell);
     let app = App {
         session,
         history,
@@ -346,6 +387,15 @@ pub fn run(opts: Options) -> i32 {
         settings_link: opts.settings.clone(),
         _settings_watch: settings_watch,
         launched: LaunchMailbox::default(),
+        actions_link: opts.actions.clone(),
+        _actions_watch: actions_watch,
+        system,
+        acted: ActionMailbox::default(),
+        hidden_origin: None,
+        running: HashMap::new(),
+        showings: 0,
+        #[cfg(feature = "desktop-tests")]
+        recorder,
         indexer,
         from_indexer,
         icon_tx,
@@ -391,6 +441,7 @@ pub fn run(opts: Options) -> i32 {
     }
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
     opts.clip_settings.attach(h.hwnd, WM_CLIP_SETTINGS);
+    opts.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -449,12 +500,19 @@ impl Drop for App {
     }
 }
 
-/// Launch outcomes and settings that wait in their mailboxes.
+/// Launch and action outcomes and settings that wait in their mailboxes.
 fn drain_mailboxes() {
-    let Some((outcomes, settings, clip)) = with(|a| (a.launched.drain(), a.settings_link.take(), a.clip_link.take())) else { return };
+    let Some((outcomes, acted, settings, clip, actions)) =
+        with(|a| (a.launched.drain(), a.acted.drain(), a.settings_link.take(), a.clip_link.take(), a.actions_link.take()))
+    else {
+        return;
+    };
     for (ticket, outcome) in outcomes {
         log(&format!("launch {ticket}: {outcome:?}"));
         dispatch(Event::LaunchFinished { ticket, outcome });
+    }
+    for (ticket, outcome) in acted {
+        action_finished(ticket, outcome);
     }
     if let Some(s) = settings {
         apply_settings(s);
@@ -462,7 +520,48 @@ fn drain_mailboxes() {
     if let Some(s) = clip {
         apply_clip_settings(s);
     }
+    if let Some(s) = actions {
+        apply_action_settings(s);
+    }
     drain_history_ops();
+}
+
+/// An action's outcome. A failed one opened nothing, so the window in front at its summon gets the focus back
+/// (REQ-306) when [`gives_focus_back`] says so. The log has the ticket and the outcome only: an address, a search
+/// text or a path is the user's.
+fn action_finished(ticket: u64, outcome: ActionOutcome) {
+    log(&format!("action {ticket}: {outcome:?}"));
+    let found = with(|a| a.running.remove(&ticket).map(|s| (s, a.showings, a.surface.shown().is_none()))).flatten();
+    if let (ActionOutcome::Failed(_), Some((s, showings, hidden))) = (outcome, found) {
+        // SAFETY: a plain query on a window handle.
+        let exists = unsafe { IsWindow(Some(s.window)).as_bool() };
+        if gives_focus_back(s.showings, showings, hidden, exists) {
+            // SAFETY: handing the foreground to a window that exists.
+            let back = unsafe { SetForegroundWindow(s.window).as_bool() };
+            trace(|| format!("action {ticket} failed: {} given the foreground {back}", describe(s.window)));
+        }
+    }
+    dispatch(Event::ActionFinished { ticket, outcome });
+}
+
+/// Whether a failed action gives the focus back to the window in front at its summon (amendment 4): only when the
+/// surface has not been shown since the action started (`started` against `now`, counted by [`is_showing`]), it is
+/// hidden, and the window still exists. Any showing since, of the launcher or the history, means the user has moved
+/// on.
+fn gives_focus_back(started: u64, now: u64, hidden: bool, window_exists: bool) -> bool {
+    started == now && hidden && window_exists
+}
+
+/// Whether a surface event is a showing; each one cancels the focus restore of the actions started before it.
+fn is_showing(event: &surface::Event<HWND>) -> bool {
+    matches!(event, surface::Event::Shown { .. })
+}
+
+/// 03's settings, from the link or `actions.json`, applied without a restart (spec 2.8).
+fn apply_action_settings(s: ActionSettings) {
+    if with(|a| *a.session.action_settings() != s).unwrap_or(false) {
+        dispatch(Event::ActionSettingsChanged(s));
+    }
 }
 
 /// New settings, from the link or the settings file, applied without a restart (REQ-60). A hotkey equal to the
@@ -632,7 +731,13 @@ fn dispatch(event: Event) {
 /// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
 /// places the window; only `Hotkey` and `Summon` hand one on.
 fn surface_step(event: surface::Event<HWND>, at: Option<PlaceInput>) {
-    let effects = with(|a| a.surface.handle(event)).unwrap_or_default();
+    let effects = with(|a| {
+        if is_showing(&event) {
+            a.showings += 1;
+        }
+        a.surface.handle(event)
+    })
+    .unwrap_or_default();
     for e in effects {
         apply_surface(e, at);
     }
@@ -750,7 +855,11 @@ fn apply(effect: Effect) {
             }
         }
         Effect::Hide { restore_previous } => {
-            with(|a| a.indexer.send(ToIndexer::Shown(false)));
+            with(|a| {
+                a.indexer.send(ToIndexer::Shown(false));
+                // The hide forgets the origin; an action run right after keeps it (REQ-306).
+                a.hidden_origin = a.surface.origin();
+            });
             surface_step(surface::Event::Hidden { mode: Mode::Launcher, restore: restore_previous }, None);
         }
         Effect::SetText(text) => set_text(&text),
@@ -787,6 +896,28 @@ fn apply(effect: Effect) {
                 dispatch(Event::LaunchFinished { ticket, outcome: LaunchOutcome::Failed });
             }
         }
+        Effect::Run { ticket, action } => {
+            let hwnd = h.hwnd.0 as isize;
+            let Some((mailbox, system)) = with(|a| {
+                if let Some(window) = a.hidden_origin.take() {
+                    a.running.insert(ticket, Summoner { window, showings: a.showings });
+                }
+                (a.acted.clone(), a.system.clone())
+            }) else {
+                return;
+            };
+            let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
+                let _apartment = Apartment::enter();
+                let outcome = guarded("action", || ft_actions_win::run(&action, &*system)).unwrap_or(ActionOutcome::Failed(Failure::Refused));
+                // Queued first, then announced; a lost announcement is made up by the next message.
+                if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
+                    log("action outcome queued; its message could not be posted");
+                }
+            });
+            if spawned.is_err() {
+                action_finished(ticket, ActionOutcome::Failed(Failure::Refused));
+            }
+        }
         Effect::ShowMenu { key, items } => {
             let labels: Vec<String> = items.iter().map(item_label).collect();
             let at = menu_point();
@@ -816,6 +947,11 @@ fn apply(effect: Effect) {
                 dispatch(Event::Command(Command::AddUserItem { path, is_dir: folder }));
             }
             after_modal();
+        }
+        // An action's notice names its target, which the log never holds.
+        Effect::Notify(n @ Notice::ActionFailed { .. }) => {
+            log("notice: an action failed");
+            place_notice(&notice_text(&n));
         }
         Effect::Notify(n) => show_notice(&notice_text(&n)),
         Effect::RegisterHotkey(hk) => {
@@ -1616,6 +1752,42 @@ fn notice_text(n: &Notice) -> String {
             hotkey_text(*hk)
         ),
         Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
+        Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
+    }
+}
+
+/// 03's REQ-307: what failed, by the kind of action and why. A browser is named only where one was asked for.
+fn action_failed_text(action: &Action, failure: Failure) -> String {
+    let Action::Content(c) = action;
+    const NO_BROWSER: &str = "系统没有可用的默认浏览器，或拒绝了打开。";
+    match (c, failure) {
+        (ContentAction::GoToPath(p), Failure::Missing) => format!("无法前往「{}」：路径不存在，或没有访问权限。", clipped(p.text())),
+        (ContentAction::GoToPath(p), Failure::Refused) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
+        (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
+        (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
+        (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => format!("无法执行「{}」。", c.display()),
+    }
+}
+
+/// A user's text in a notice: its first 60 characters, and an ellipsis when it is longer.
+fn clipped(text: &str) -> String {
+    const MAX: usize = 60;
+    match text.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// What an action row shows under its name, and its glyph from Segoe MDL2 Assets (the operator's decision 7.1):
+/// the address, the path as typed, or the searched text.
+fn action_face(action: &Action) -> (String, char) {
+    let Action::Content(c) = action;
+    match c {
+        ContentAction::OpenUrl(u) => (u.address().to_owned(), '\u{E774}'),
+        ContentAction::GoToPath(p) => (p.text().to_owned(), '\u{E838}'),
+        ContentAction::WebSearch(s) => (s.query().to_owned(), '\u{E721}'),
+        ContentAction::CopyPath(p) => (p.text().unwrap_or_default().to_owned(), '\u{E8C8}'),
+        ContentAction::OpenInTerminal(t) => (t.folder().unwrap_or_default().to_owned(), '\u{E756}'),
     }
 }
 
@@ -1654,7 +1826,7 @@ fn menu_point() -> POINT {
     let h = handles();
     let (at_pointer, slot, placement) = with(|a| {
         let v = a.session.view();
-        let slot = v.selected.and_then(|r| v.lines.iter().position(|l| *l == Line::Row(r))).map(|l| l.saturating_sub(v.top));
+        let slot = v.selected.and_then(|n| v.line_of_pick(n)).map(|l| l.saturating_sub(v.top));
         (a.menu_at_pointer, slot, a.session.placement().copied())
     })
     .unwrap_or((true, None, None));
@@ -1806,12 +1978,28 @@ fn scene(a: &App, dpi: u32) -> Scene {
     let icon_px = px(dpi, ICON_DIP) as u32;
     let n = shown_lines(a);
     let mut lines = Vec::with_capacity(n);
+    // The pick each visible row or action line is: picks above the first visible line come first.
+    let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for line in v.lines.iter().skip(v.top).take(n) {
+        let selected = matches!(line, Line::Row(_) | Line::Action(_)) && v.selected == Some(pick);
+        if matches!(line, Line::Row(_) | Line::Action(_)) {
+            pick += 1;
+        }
         lines.push(match line {
             Line::Header(Section::Pinned) => SceneLine::Header("固定".into()),
             Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
-            Line::Header(Section::Results) => SceneLine::Header(String::new()),
+            Line::Header(Section::Results | Section::Recognized | Section::WebSearch) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
+            Line::Action(j) => {
+                let row = &v.actions[*j];
+                let (target, glyph) = action_face(&row.action);
+                SceneLine::Action {
+                    selected,
+                    name: Marked { text: row.action.display().into_owned(), marks: row.highlights.clone() },
+                    second: Some(Marked { text: target, marks: Vec::new() }),
+                    glyph,
+                }
+            }
             Line::Row(r) => {
                 let row = &v.rows[*r];
                 let e = &row.entry;
@@ -1833,7 +2021,7 @@ fn scene(a: &App, dpi: u32) -> Scene {
                     ),
                 };
                 SceneLine::Row {
-                    selected: v.selected == Some(*r),
+                    selected,
                     name,
                     second,
                     flag: e.broken.then(|| "（已失效）".to_string()),
@@ -1984,10 +2172,7 @@ fn row_at(y: i32) -> Option<usize> {
         if slot >= shown_lines(a) {
             return None;
         }
-        match v.lines.get(v.top + slot)? {
-            Line::Row(r) => Some(*r),
-            _ => None,
-        }
+        v.pick_at_line(v.top + slot)
     })
     .flatten()
 }
@@ -2306,7 +2491,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_icons();
             Some(LRESULT(0))
         }
-        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS => {
+        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS => {
             drain_mailboxes();
             Some(LRESULT(0))
         }
@@ -2368,8 +2553,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 /// A notice (REQ-05, REQ-74): a small window that does not take the focus, near the bottom of the monitor
 /// under the pointer, gone after a few seconds or on a click.
 fn show_notice(text: &str) {
-    let h = handles();
     log(&format!("notice: {text}"));
+    place_notice(text);
+}
+
+/// Shows a notice without logging it.
+fn place_notice(text: &str) {
+    let h = handles();
     let (mons, font) = match with(|a| {
         a.notice = text.to_string();
         (a.monitors.clone(), a.font)
@@ -2495,7 +2685,26 @@ fn write_test_state() {
                         row.entry.key.as_str()
                     ));
                 }
+                // 03: one line per action, the second line it shows as its target.
+                Line::Action(j) => {
+                    let row = &v.actions[*j];
+                    let Action::Content(c) = &row.action;
+                    let (target, _) = action_face(&row.action);
+                    out.push_str(&format!("action\t{:?}\t{}\t{}\t{target}\n", row.section, row.action.display(), c.kind().row().id));
+                }
             }
+        }
+        // The selected pick: which list, and its index there.
+        out.push_str(&match v.selected.and_then(|n| v.line_of_pick(n)).map(|l| v.lines[l]) {
+            Some(Line::Row(r)) => format!("pick\trow\t{r}\n"),
+            Some(Line::Action(j)) => format!("pick\taction\t{j}\n"),
+            _ => "pick\t-\n".to_string(),
+        });
+        for handed in a.recorder.handed() {
+            out.push_str(&match handed {
+                ft_actions_win::Handed::Address(x) => format!("opened\t{x}\n"),
+                ft_actions_win::Handed::Explorer(x) => format!("explorer\t{x}\n"),
+            });
         }
         if let Some(m) = &a.menu_open {
             out.push_str(&format!("menu\t{}\n", m.join("\t")));
@@ -2532,3 +2741,48 @@ fn write_test_state() {
 
 #[cfg(not(feature = "desktop-tests"))]
 fn write_test_state() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Amendment 4's guards, one at a time: each alone keeps the focus where it is.
+    #[test]
+    fn a_failed_action_gives_the_focus_back_only_when_every_guard_holds() {
+        assert!(gives_focus_back(3, 3, true, true), "nothing shown since, hidden, the window exists");
+        assert!(!gives_focus_back(3, 4, true, true), "the surface was shown since");
+        assert!(!gives_focus_back(3, 3, false, true), "the surface shows now");
+        assert!(!gives_focus_back(3, 3, true, false), "the window is gone");
+    }
+
+    /// Finding 3: a showing of the history counts as one of the launcher does, so an action that started before
+    /// either gives no focus back once it has hidden again. Hiding and the hotkey count for nothing.
+    #[test]
+    fn every_showing_of_the_surface_counts_in_either_mode() {
+        for mode in [Mode::Launcher, Mode::History] {
+            assert!(is_showing(&surface::Event::Shown { mode, foreground: Foreground::None }), "{mode:?} shown");
+            assert!(!is_showing(&surface::Event::Hidden { mode, restore: true }), "{mode:?} hidden");
+            assert!(!is_showing(&surface::Event::Hotkey { mode, focused: false, allowed: true }), "{mode:?} hotkey");
+            assert!(!is_showing(&surface::Event::Summon { mode }), "{mode:?} summon");
+        }
+        assert!(!is_showing(&surface::Event::StepEnded));
+    }
+
+    /// A configured engine's name is the user's text too: the failure notice clips it as it clips an address.
+    #[test]
+    fn a_web_search_failure_clips_the_engine_name() {
+        use ft_actions_core::content::Context;
+        use ft_actions_core::offer::{offer, Offer};
+        let search = |name: &str| {
+            let json = format!(r#"{{ "v": 1, "data": {{ "engines": [ {{ "name": "{name}", "template": "https://example.com/?q={{q}}", "enabled": true }} ] }} }}"#);
+            let settings = ft_actions_core::settings::decode(&json).expect("valid settings");
+            let Offer::Query { after, .. } = offer(&Context { attached: None, typed: "abc", window: None }, &settings) else { panic!("a query") };
+            Action::Content(after.into_iter().next().expect("one web search"))
+        };
+        assert_eq!(action_failed_text(&search("必应"), Failure::Refused), "无法打开「用必应搜索」：系统没有可用的默认浏览器，或拒绝了打开。");
+        let text = action_failed_text(&search(&"长".repeat(100)), Failure::Refused);
+        let quoted = text.split(['「', '」']).nth(1).expect("a quoted name");
+        assert_eq!(quoted.chars().count(), 61, "60 characters and the ellipsis: {text}");
+        assert!(quoted.starts_with("用长长") && quoted.ends_with("长…"), "{text}");
+    }
+}

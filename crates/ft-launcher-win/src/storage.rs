@@ -1,4 +1,4 @@
-//! The data folder: settings and user data files, and the clipboard history's settings, which this crate only reads. A file that does not parse is set aside under another
+//! The data folder: settings and user data files, and the clipboard history's and the actions' settings, which this crate only reads. A file that does not parse is set aside under another
 //! name, never deleted, and the program starts from defaults; a file that exists but cannot be read is never
 //! replaced either. Writes go through a temporary file and an atomic replace, on a writer thread that holds at
 //! most the newest snapshot of each file and tries a failed write again.
@@ -13,6 +13,7 @@ use std::time::Duration;
 use ft_launcher_core::persist::{
     decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError, SETTINGS_FILE, USER_DATA_FILE,
 };
+use ft_actions_core::settings::{self as actions, ActionSettings};
 use ft_clip_core::settings::{self as clip, ClipSettings};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
@@ -104,6 +105,21 @@ impl Store {
                 match e {
                     clip::LoadError::Version(v) => LoadError::Version(v),
                     clip::LoadError::Unreadable | clip::LoadError::OutOfRange(_) => LoadError::Unreadable,
+                }
+            })
+        })
+        .0
+    }
+
+    /// 03's settings, `actions.json` (spec 2.8). The launcher never writes this file; one that cannot be used is
+    /// set aside like the others.
+    pub fn load_action_settings(&self) -> ActionSettings {
+        load(&self.dir.join(actions::FILE), |t| {
+            actions::decode(t).map_err(|e| {
+                log(&format!("action settings: {e:?}"));
+                match e {
+                    actions::LoadError::Version(v) => LoadError::Version(v),
+                    _ => LoadError::Unreadable,
                 }
             })
         })

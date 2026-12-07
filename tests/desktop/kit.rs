@@ -1068,6 +1068,11 @@ impl Setup {
         std::fs::write(self.data.join("clipboard.json"), text).unwrap();
     }
 
+    /// `actions.json`, 03's settings, with this text as it is: the tests write the format from outside.
+    pub fn write_actions_json(&self, text: &str) {
+        std::fs::write(self.data.join("actions.json"), text).unwrap();
+    }
+
     pub fn state_file(&self) -> PathBuf {
         self.data.join("test-state.txt")
     }
@@ -1168,6 +1173,26 @@ pub struct State {
     pub hscroll: Vec<usize>,
     /// The clear dialog while it is open, by the command that opened it.
     pub dialog: Option<String>,
+    /// 03: the action lines, in line order.
+    pub actions: Vec<ActionLine>,
+    /// 03: the selected pick, by its list (`row` or `action`) and its index there.
+    pub pick: Option<(String, usize)>,
+    /// 03: every address the test build was handed instead of a browser, oldest first.
+    pub opened: Vec<String>,
+    /// 03: every network path the test build was handed instead of Explorer, oldest first.
+    pub explorer: Vec<String>,
+}
+
+/// One action line as the state file reports it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActionLine {
+    /// Recognized or WebSearch.
+    pub section: String,
+    pub name: String,
+    /// The action's id, such as `open-url`.
+    pub kind: String,
+    /// What the line shows under the name: the address, the path, or the searched text.
+    pub target: String,
 }
 
 /// One row of the history list as the state file reports it.
@@ -1234,6 +1259,15 @@ fn parse(text: &str) -> Option<State> {
             "hscroll" => s.hscroll = f[1..].iter().filter_map(|x| x.parse().ok()).collect(),
             "hreadouts" => s.hreadouts = f[1..].iter().filter_map(|x| x.parse().ok()).collect(),
             "dialog" => s.dialog = f.get(2).map(|x| x.to_string()),
+            "action" => s.actions.push(ActionLine {
+                section: f[1].to_string(),
+                name: f[2].to_string(),
+                kind: f[3].to_string(),
+                target: f[4..].join("	"),
+            }),
+            "pick" => s.pick = f.get(2).and_then(|i| Some((f[1].to_string(), i.parse().ok()?))),
+            "opened" => s.opened.push(f[1..].join("	")),
+            "explorer" => s.explorer.push(f[1..].join("	")),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -1882,6 +1916,26 @@ impl Explorer {
 }
 
 impl Drop for Explorer {
+    fn drop(&mut self) {
+        close_new_folder_windows(&self.before, &self.folder);
+    }
+}
+
+/// The file manager windows the program opens on one of the test's folders. When this is dropped, even by a panic,
+/// every one opened there since it was made is closed, as [`Explorer`] does for the window it opens itself. Made
+/// after the test's `Setup`, so it drops first and the windows are gone before the folder is removed.
+pub struct OpenedOn {
+    pub before: Vec<HWND>,
+    folder: PathBuf,
+}
+
+impl OpenedOn {
+    pub fn new(folder: &Path) -> OpenedOn {
+        OpenedOn { before: folder_windows().into_iter().map(|w| w.hwnd).collect(), folder: folder.to_path_buf() }
+    }
+}
+
+impl Drop for OpenedOn {
     fn drop(&mut self) {
         close_new_folder_windows(&self.before, &self.folder);
     }

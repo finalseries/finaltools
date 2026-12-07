@@ -5,7 +5,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome};
+pub use ft_actions_core::settings::ActionSettings;
 pub use ft_common::summon::SummonGate;
+
+use ft_actions_core::content::Context;
+use ft_actions_core::offer::{offer, Offer};
+use ft_actions_core::registry::{Builtin, ContentKind, CONTENT, NAMED};
 
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
@@ -36,6 +42,10 @@ pub enum Section {
     Results,
     Pinned,
     Recent,
+    /// Open URL and go to path for the typed text (03's REQ-301 section 2).
+    Recognized,
+    /// One web search per enabled engine (03's REQ-301 section 3).
+    WebSearch,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +56,23 @@ pub struct Row {
     pub alias: Option<Box<str>>,
     /// Character indices to mark in the alias when `alias` is set, else in the display name (REQ-51).
     pub highlights: Vec<u32>,
+}
+
+/// An action shown in the result area (03's REQ-304). Never pinned, recent or learned (03's REQ-305): nothing
+/// turns it into an [`EntryKey`].
+#[derive(Clone, Debug)]
+pub struct ActionRow {
+    pub action: Action,
+    pub section: Section,
+    /// Character indices to mark in the name.
+    pub highlights: Vec<u32>,
+}
+
+/// What a selectable line shows: an entry or an action.
+#[derive(Clone, Copy, Debug)]
+pub enum Pick<'a> {
+    Entry(&'a Row),
+    Action(&'a ActionRow),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,30 +87,57 @@ pub enum Status {
 pub enum Line {
     Header(Section),
     Row(usize),
+    /// An index into [`View::actions`].
+    Action(usize),
     Status(Status),
 }
 
-/// What the result area shows: one column of lines, with exactly one selected row whenever there is a row
-/// (REQ-67).
+/// What the result area shows: one column of lines, with exactly one selected pick whenever there is one (REQ-67).
+/// A pick is a selectable line, a row or an action; picks are counted in display order.
 #[derive(Clone, Debug, Default)]
 pub struct View {
     pub rows: Vec<Row>,
+    pub actions: Vec<ActionRow>,
     pub lines: Vec<Line>,
+    /// The selected pick. With no action line, picks are the rows, so this is an index into `rows`.
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
     pub top: usize,
 }
 
 impl View {
-    fn line_of(&self, row: usize) -> usize {
-        self.lines.iter().position(|l| *l == Line::Row(row)).unwrap_or(0)
+    /// Every pick in display order, with its line.
+    pub fn picks(&self) -> impl Iterator<Item = (usize, Pick<'_>)> + '_ {
+        self.lines.iter().enumerate().filter_map(|(i, l)| match *l {
+            Line::Row(r) => Some((i, Pick::Entry(&self.rows[r]))),
+            Line::Action(a) => Some((i, Pick::Action(&self.actions[a]))),
+            Line::Header(_) | Line::Status(_) => None,
+        })
     }
 
-    /// Scrolls so the selected row, and the header right above it, are inside `visible` lines.
+    pub fn pick(&self, n: usize) -> Option<Pick<'_>> {
+        self.picks().nth(n).map(|(_, p)| p)
+    }
+
+    pub fn pick_count(&self) -> usize {
+        self.rows.len() + self.actions.len()
+    }
+
+    /// The line that shows pick `n`.
+    pub fn line_of_pick(&self, n: usize) -> Option<usize> {
+        self.picks().nth(n).map(|(l, _)| l)
+    }
+
+    /// The pick that line `line` shows; `None` for a header or a status line.
+    pub fn pick_at_line(&self, line: usize) -> Option<usize> {
+        self.picks().position(|(l, _)| l == line)
+    }
+
+    /// Scrolls so the selected pick, and the header right above it, are inside `visible` lines.
     fn reveal(&mut self, visible: usize) {
         let Some(s) = self.selected else { return };
         let visible = visible.max(1);
-        let l = self.line_of(s);
+        let l = self.line_of_pick(s).unwrap_or(0);
         let first = if l > 0 && matches!(self.lines[l - 1], Line::Header(_)) { l - 1 } else { l };
         if first < self.top {
             self.top = first;
@@ -138,6 +192,8 @@ pub enum LaunchOutcome {
 pub enum Notice {
     HotkeyUnavailable(Hotkey),
     LaunchFailed { name: String },
+    /// 03's REQ-307.
+    ActionFailed { action: Action, failure: Failure },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,7 +220,9 @@ pub enum Event {
     TextChanged(String),
     /// `composing` is set while an input method holds uncommitted text (REQ-54).
     Key { key: Key, composing: bool },
+    /// A click on pick `n`.
     RowClicked(usize),
+    /// The item menu of pick `n`; an action has none.
     RowMenu(usize),
     /// A choice from the item menu shown for this entry; it does nothing once the entry is gone.
     MenuChosen { key: EntryKey, item: MenuItem },
@@ -177,7 +235,11 @@ pub enum Event {
     /// Whether each user item's path exists (REQ-32).
     UserItemsChecked(Vec<(EntryKey, bool)>),
     LaunchFinished { ticket: u64, outcome: LaunchOutcome },
+    /// How the action of this ticket ended.
+    ActionFinished { ticket: u64, outcome: ActionOutcome },
     SettingsChanged(Settings),
+    /// 03's settings (spec 2.8): applied at once, never saved by the launcher.
+    ActionSettingsChanged(ActionSettings),
     MonitorsChanged(Vec<MonitorInfo>),
     Command(Command),
 }
@@ -192,6 +254,9 @@ pub enum Effect {
     Redraw,
     Move(Placement),
     Launch { ticket: u64, request: LaunchRequest },
+    /// Run an action; its outcome comes back as `ActionFinished` with this ticket. Tickets are shared with
+    /// launches.
+    Run { ticket: u64, action: Action },
     /// Show the item menu of this entry, at the selected row.
     ShowMenu { key: EntryKey, items: Vec<MenuItem> },
     ShowWindowMenu(Vec<WindowItem>),
@@ -234,13 +299,21 @@ pub struct Session {
     placement: Option<Placement>,
     view: View,
     pending: BTreeMap<u64, Pending>,
+    /// Actions run and not finished, by ticket.
+    running: BTreeMap<u64, Action>,
     next_ticket: u64,
     menu: Option<OpenMenu>,
+    actions: ActionSettings,
 }
 
 impl Session {
-    /// `monitors` must not be empty.
+    /// `monitors` must not be empty. Every action is off: the session shows what 01 alone shows.
     pub fn new(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>) -> Session {
+        Session::with_actions(settings, user, monitors, actions_off())
+    }
+
+    /// `monitors` must not be empty.
+    pub fn with_actions(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>, actions: ActionSettings) -> Session {
         let catalog = Arc::new(CatalogSnapshot::default());
         let missing = HashSet::new();
         let set = SearchSet::new(&catalog, &user, &missing);
@@ -258,8 +331,10 @@ impl Session {
             placement: None,
             view: View::default(),
             pending: BTreeMap::new(),
+            running: BTreeMap::new(),
             next_ticket: 1,
             menu: None,
+            actions,
         }
     }
 
@@ -283,6 +358,9 @@ impl Session {
     }
     pub fn catalog(&self) -> &Arc<CatalogSnapshot> {
         &self.catalog
+    }
+    pub fn action_settings(&self) -> &ActionSettings {
+        &self.actions
     }
 
     /// `now_ms` is a monotonic clock in milliseconds.
@@ -311,18 +389,19 @@ impl Session {
                     self.key(now_ms, key, &mut out);
                 }
             }
-            Event::RowClicked(row) => {
-                if self.visible && row < self.view.rows.len() {
-                    self.view.selected = Some(row);
-                    self.open(now_ms, row, Action::Open, &mut out);
+            Event::RowClicked(n) => {
+                if self.visible && n < self.view.pick_count() {
+                    self.view.selected = Some(n);
+                    self.open(now_ms, n, &mut out);
                 }
             }
-            Event::RowMenu(row) => {
-                if self.visible && row < self.view.rows.len() {
+            Event::RowMenu(n) => {
+                // An action has no item menu (the operator's decision 7.2 for 03).
+                if let (true, Some(Pick::Entry(row))) = (self.visible, self.view.pick(n)) {
                     let items = self.menu_items(row);
-                    let key = self.view.rows[row].entry.key.clone();
-                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query: self.row_query(row) });
-                    self.view.selected = Some(row);
+                    let key = row.entry.key.clone();
+                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query: self.row_query(row.section) });
+                    self.view.selected = Some(n);
                     out.push(Effect::Redraw);
                     out.push(Effect::ShowMenu { key, items });
                 }
@@ -393,6 +472,16 @@ impl Session {
                         }
                     }
                 }
+            }
+            Event::ActionFinished { ticket, outcome } => {
+                // Nothing is recorded either way (03's REQ-305, REQ-307).
+                if let (Some(action), ActionOutcome::Failed(failure)) = (self.running.remove(&ticket), outcome) {
+                    out.push(Effect::Notify(Notice::ActionFailed { action, failure }));
+                }
+            }
+            Event::ActionSettingsChanged(actions) => {
+                self.actions = actions;
+                self.refresh(&mut out);
             }
             Event::SettingsChanged(settings) => {
                 if settings.hotkey != self.settings.hotkey {
@@ -479,7 +568,7 @@ impl Session {
     fn key(&mut self, now: u64, key: Key, out: &mut Vec<Effect>) {
         match key {
             Key::Down | Key::Up => {
-                let n = self.view.rows.len();
+                let n = self.view.pick_count();
                 if let Some(s) = self.view.selected {
                     // Single column: wrap at both ends (REQ-68).
                     self.view.selected = Some(if key == Key::Down { (s + 1) % n } else { (s + n - 1) % n });
@@ -489,7 +578,7 @@ impl Session {
             }
             Key::Enter => {
                 if let Some(s) = self.view.selected {
-                    self.open(now, s, Action::Open, out);
+                    self.open(now, s, out);
                 }
             }
             Key::Escape => {
@@ -505,26 +594,40 @@ impl Session {
         }
     }
 
-    /// The query an open from this row is learned for: none from the pinned and recent areas.
-    fn row_query(&self, row: usize) -> Option<Box<str>> {
-        match self.view.rows[row].section {
+    /// The query an open from a row of this section is learned for: none from the pinned and recent areas.
+    fn row_query(&self, section: Section) -> Option<Box<str>> {
+        match section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
-            Section::Pinned | Section::Recent => None,
+            Section::Pinned | Section::Recent | Section::Recognized | Section::WebSearch => None,
         }
     }
 
-    fn open(&mut self, now: u64, row: usize, action: Action, out: &mut Vec<Effect>) {
-        let entry = self.view.rows[row].entry.clone();
-        let query = self.row_query(row);
-        self.launch(now, entry, query, action, out);
+    /// Opens pick `n`: an entry launches, an action runs.
+    fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
+        match self.view.pick(n) {
+            Some(Pick::Entry(row)) => {
+                let (entry, query) = (row.entry.clone(), self.row_query(row.section));
+                self.launch(now, entry, query, OpenHow::Open, out);
+            }
+            Some(Pick::Action(a)) => {
+                let action = a.action.clone();
+                let ticket = self.next_ticket;
+                self.next_ticket += 1;
+                self.running.insert(ticket, action.clone());
+                // Hidden first, as for a launch, so a window the action opens keeps the foreground (03's REQ-306).
+                self.hide(now, !action.opens_window(), out);
+                out.push(Effect::Run { ticket, action });
+            }
+            None => {}
+        }
     }
 
     /// Builds the launch request before anything changes.
-    fn launch(&mut self, now: u64, entry: Arc<Entry>, query: Option<Box<str>>, action: Action, out: &mut Vec<Effect>) {
-        let built = match action {
-            Action::Open => Some((LaunchRequest::Open(entry.launch_target().clone()), true)),
-            Action::RunAsAdmin => Some((LaunchRequest::RunAsAdmin(entry.launch_target().clone()), true)),
-            Action::OpenLocation => entry.location.as_ref().map(|path| (LaunchRequest::OpenLocation { path: path.clone() }, false)),
+    fn launch(&mut self, now: u64, entry: Arc<Entry>, query: Option<Box<str>>, how: OpenHow, out: &mut Vec<Effect>) {
+        let built = match how {
+            OpenHow::Open => Some((LaunchRequest::Open(entry.launch_target().clone()), true)),
+            OpenHow::RunAsAdmin => Some((LaunchRequest::RunAsAdmin(entry.launch_target().clone()), true)),
+            OpenHow::OpenLocation => entry.location.as_ref().map(|path| (LaunchRequest::OpenLocation { path: path.clone() }, false)),
         };
         let Some((request, learns)) = built else { return };
         let ticket = self.next_ticket;
@@ -535,8 +638,7 @@ impl Session {
         out.push(Effect::Launch { ticket, request });
     }
 
-    fn menu_items(&self, row: usize) -> Vec<MenuItem> {
-        let r = &self.view.rows[row];
+    fn menu_items(&self, r: &Row) -> Vec<MenuItem> {
         let e = &r.entry;
         let mut items = Vec::new();
         // An entry whose target is a protocol address has no location, so its menu has no "open location"
@@ -571,8 +673,8 @@ impl Session {
             return;
         };
         match item {
-            MenuItem::OpenLocation => self.launch(now, entry, None, Action::OpenLocation, out),
-            MenuItem::RunAsAdmin => self.launch(now, entry, menu.query, Action::RunAsAdmin, out),
+            MenuItem::OpenLocation => self.launch(now, entry, None, OpenHow::OpenLocation, out),
+            MenuItem::RunAsAdmin => self.launch(now, entry, menu.query, OpenHow::RunAsAdmin, out),
             MenuItem::Pin => self.command(Command::Pin(key), out),
             MenuItem::Unpin => self.command(Command::Unpin(key), out),
             MenuItem::RemoveFromRecents => self.command(Command::RemoveRecent(key), out),
@@ -651,7 +753,7 @@ impl Session {
     /// selected (REQ-67).
     fn rebuild_view(&mut self) {
         let mut view = self.build_view();
-        view.selected = if view.rows.is_empty() { None } else { Some(0) };
+        view.selected = if view.pick_count() == 0 { None } else { Some(0) };
         self.view = view;
     }
 
@@ -665,7 +767,17 @@ impl Session {
                     view.lines.push(Line::Row(view.rows.len()));
                     view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
                 }
-                if view.rows.is_empty() {
+                // 03's REQ-301: the recognized actions, then the web searches. With nothing attached and no front
+                // window, nothing joins the name search.
+                if let Offer::Query { searched, after } = offer(&Context { attached: None, typed: &self.text, window: None }, &self.actions) {
+                    debug_assert!(searched.is_empty());
+                    for c in after {
+                        let section = if c.kind() == ContentKind::WebSearch { Section::WebSearch } else { Section::Recognized };
+                        view.lines.push(Line::Action(view.actions.len()));
+                        view.actions.push(ActionRow { action: Action::Content(c), section, highlights: Vec::new() });
+                    }
+                }
+                if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::NoMatch { loading }));
                 }
             }
@@ -712,8 +824,16 @@ pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings) -> (Ve
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+enum OpenHow {
     Open,
     RunAsAdmin,
     OpenLocation,
+}
+
+/// The settings of a session from [`Session::new`]: every action off and no engine, so it shows what 01 alone
+/// shows.
+fn actions_off() -> ActionSettings {
+    let named = NAMED.iter().map(|r| Builtin::from(r.action));
+    let content = CONTENT.iter().map(|r| Builtin::from(r.kind));
+    ActionSettings { engines: Vec::new(), disabled: named.chain(content).collect(), ..ActionSettings::default() }
 }

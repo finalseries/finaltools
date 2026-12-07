@@ -446,3 +446,110 @@ fn n03_executable_entries_from_real_shortcuts() {
     let game = snap.entries.iter().find(|e| &*e.name.display == "某游戏").expect("N-03f: the protocol entry");
     assert_eq!((game.target_class, game.location.as_deref()), (Other, None), "N-03f");
 }
+
+/// 03's settings file at start (the operator's decision 7.3): missing gives the defaults; one that does not parse,
+/// or holds a refused engine, is set aside, never deleted, and the defaults apply.
+#[test]
+fn an_unreadable_actions_file_is_set_aside_and_defaults_apply() {
+    use ft_actions_core::settings::{ActionSettings, FILE};
+    let t = Temp::new("actions-store");
+    let store = Store::open(&t.0).unwrap();
+    assert_eq!(store.load_action_settings(), ActionSettings::default(), "no file");
+    for bad in ["{ not json", r#"{ "v": 1, "data": { "engines": [ { "name": "x", "template": "ftp://x/{q}", "enabled": true } ] } }"#] {
+        std::fs::write(t.0.join(FILE), bad).unwrap();
+        assert_eq!(store.load_action_settings(), ActionSettings::default(), "{bad}");
+        assert!(!t.0.join(FILE).exists(), "{bad}: set aside");
+    }
+    let aside = std::fs::read_dir(&t.0).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("actions.json.unreadable-")).count();
+    assert_eq!(aside, 2, "both kept");
+    std::fs::write(t.0.join(FILE), r#"{ "v": 1, "data": { "disabled": ["web-search"] } }"#).unwrap();
+    assert!(!store.load_action_settings().enabled(ft_actions_core::registry::ContentKind::WebSearch), "a good file is read");
+}
+
+/// Spec 2.8: a change to `actions.json` while running reaches the link; a change that does not parse is left alone,
+/// so the last good settings stay (the operator's decision 7.3).
+#[test]
+fn actions_json_changes_reach_the_link_and_a_bad_one_is_left_alone() {
+    use ft_actions_core::settings::{ActionSettings, FILE};
+    use ft_launcher_win::live::{ActionSettingsLink, SettingsFileWatch};
+    let t = Temp::new("actions-watch");
+    let link = ActionSettingsLink::new();
+    let read = ft_launcher_win::live::Baseline::of(&t.0.join(FILE));
+    let _watch = SettingsFileWatch::start_actions(&t.0, link.clone(), read).expect("the data folder is watched");
+    let arrived = |within: Duration| {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(s) = link.take() {
+                return Some(s);
+            }
+            if Instant::now() > end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    std::fs::write(t.0.join(FILE), r#"{ "v": 1, "data": { "disabled": ["open-url"] } }"#).unwrap();
+    let s: ActionSettings = arrived(Duration::from_secs(5)).expect("the change arrives");
+    assert!(!s.enabled(ft_actions_core::registry::ContentKind::OpenUrl));
+    std::fs::write(t.0.join(FILE), "{ broken").unwrap();
+    assert!(arrived(Duration::from_millis(1500)).is_none(), "a file that does not parse changes nothing");
+    assert!(t.0.join(FILE).exists(), "and is left where it is");
+}
+
+/// Spec 2.8 at start: `actions.json` is read, then watched. An edit saved in between, to the file or as a new
+/// file, is applied once the watch starts; with no edit in between, nothing arrives.
+#[test]
+fn an_actions_json_edit_saved_between_the_read_and_the_watch_is_applied() {
+    use ft_actions_core::registry::ContentKind::{OpenUrl, WebSearch};
+    use ft_actions_core::settings::{ActionSettings, FILE};
+    use ft_launcher_win::live::{ActionSettingsLink, Baseline, SettingsFileWatch};
+    fn arrived(link: &ActionSettingsLink, within: Duration) -> Option<ActionSettings> {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(s) = link.take() {
+                return Some(s);
+            }
+            if Instant::now() > end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    const NO_SEARCH: &str = r#"{ "v": 1, "data": { "disabled": ["web-search"] } }"#;
+    const NO_SEARCH_NO_URL: &str = r#"{ "v": 1, "data": { "disabled": ["web-search", "open-url"] } }"#;
+    for (at_start, between) in [(Some(NO_SEARCH), Some(NO_SEARCH_NO_URL)), (None, Some(NO_SEARCH_NO_URL)), (Some(NO_SEARCH), None)] {
+        let what = format!("{at_start:?} then {between:?}");
+        let t = Temp::new("actions-gap");
+        if let Some(text) = at_start {
+            std::fs::write(t.0.join(FILE), text).unwrap();
+        }
+        let store = Store::open(&t.0).unwrap();
+        let read = Baseline::of(&t.0.join(FILE));
+        assert_eq!(store.load_action_settings().enabled(WebSearch), at_start.is_none(), "{what}: read at start");
+        if let Some(text) = between {
+            // Another size than the file read, so the stamp differs whatever the clock's resolution.
+            std::fs::write(t.0.join(FILE), text).unwrap();
+        }
+        let link = ActionSettingsLink::new();
+        let _watch = SettingsFileWatch::start_actions(&t.0, link.clone(), read).expect("the data folder is watched");
+        match between {
+            Some(_) => {
+                let s = arrived(&link, Duration::from_secs(5)).unwrap_or_else(|| panic!("{what}: the edit arrives"));
+                assert!(!s.enabled(OpenUrl) && !s.enabled(WebSearch), "{what}");
+            }
+            None => assert!(arrived(&link, Duration::from_millis(1500)).is_none(), "{what}: nothing changed, nothing arrives"),
+        }
+    }
+}
+
+/// An action outcome whose message cannot be posted still reaches the window thread.
+#[test]
+fn an_action_outcome_is_kept_when_its_message_cannot_be_posted() {
+    use ft_actions_core::action::{Failure, Outcome};
+    use ft_launcher_win::live::ActionMailbox;
+    let mailbox = ActionMailbox::default();
+    let other = mailbox.clone();
+    assert!(!other.deliver(0x7fff_fff0, 0x800c, 3, Outcome::Failed(Failure::Missing)), "the post fails");
+    assert_eq!(mailbox.drain(), vec![(3, Outcome::Failed(Failure::Missing))]);
+    assert!(mailbox.drain().is_empty());
+}
