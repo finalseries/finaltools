@@ -1,0 +1,124 @@
+//! Web search templates and addresses (REQ-321, REQ-322, REQ-324, K-11, SAFE-302).
+
+use ft_actions_core::search::{default_engines, Engine, EngineError, Template, TemplateError};
+
+#[test]
+fn req_321_templates_that_are_accepted() {
+    for text in [
+        "https://www.bing.com/search?q={q}",
+        "http://localhost:8080/?q={q}",
+        "HTTPS://example.com/s?q={q}&lang=zh",
+        "https://en.wikipedia.org/wiki/Special:Search/{q}",
+    ] {
+        assert_eq!(Template::parse(text).map(|t| t.as_str().to_owned()), Ok(text.to_owned()), "{text:?}");
+    }
+}
+
+#[test]
+fn req_321_templates_that_are_refused_and_why() {
+    let cases = [
+        ("", TemplateError::Scheme),
+        ("www.bing.com/search?q={q}", TemplateError::Scheme),
+        ("ftp://example.com/{q}", TemplateError::Scheme),
+        ("https:/example.com/{q}", TemplateError::Scheme),
+        (" https://example.com/{q}", TemplateError::Scheme),
+        ("https://example.com/search", TemplateError::NoPlaceholder),
+        ("https://example.com/search?q={Q}", TemplateError::NoPlaceholder),
+        ("https://example.com/search?q={ q }", TemplateError::NoPlaceholder),
+        ("https://example.com/{q}?q={q}", TemplateError::ManyPlaceholders),
+        ("https://example.com/?q={q}{q}", TemplateError::ManyPlaceholders),
+    ];
+    for (text, error) in cases {
+        assert_eq!(Template::parse(text), Err(error), "{text:?}");
+    }
+}
+
+#[test]
+fn req_321_an_engine_needs_a_name_and_a_valid_template() {
+    assert_eq!(Engine::new("  ", "https://x.com/?q={q}", true), Err(EngineError::EmptyName));
+    assert_eq!(Engine::new("X", "x.com/?q={q}", true), Err(EngineError::Template(TemplateError::Scheme)));
+    let engine = Engine::new("X", "https://x.com/?q={q}", false).unwrap();
+    assert_eq!((engine.name.as_str(), engine.template.as_str(), engine.enabled), ("X", "https://x.com/?q={q}", false));
+}
+
+#[test]
+fn req_322_the_default_list() {
+    let engines: Vec<(String, String, bool)> = default_engines()
+        .into_iter()
+        .map(|e| (e.name, e.template.as_str().to_owned(), e.enabled))
+        .collect();
+    let expected = [
+        ("必应", "https://www.bing.com/search?q={q}"),
+        ("Google", "https://www.google.com/search?q={q}"),
+        ("百度", "https://www.baidu.com/s?wd={q}"),
+    ]
+    .map(|(n, t)| (n.to_owned(), t.to_owned(), true));
+    assert_eq!(engines, expected);
+}
+
+/// Every value of `key` in the address's query, percent-decoded.
+fn query_value(url: &str, key: &str) -> Vec<String> {
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    let query = query.split('#').next().unwrap_or_default();
+    query.split('&').filter_map(|pair| pair.split_once('=')).filter(|(k, _)| *k == key).map(|(_, v)| decode(v)).collect()
+}
+
+fn decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(&value[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn k11_the_query_value_is_exactly_the_text() {
+    let bing = Template::parse("https://www.bing.com/search?q={q}").unwrap();
+    let url = bing.url_for("a&b #1 中文");
+    assert_eq!(url, "https://www.bing.com/search?q=a%26b%20%231%20%E4%B8%AD%E6%96%87");
+    assert_eq!(query_value(&url, "q"), ["a&b #1 中文"]);
+    assert_eq!(url.matches('&').count() + url.matches('#').count(), 0, "no other parameter or fragment");
+}
+
+#[test]
+fn req_324_every_special_character_is_only_searched_for() {
+    let baidu = Template::parse("https://www.baidu.com/s?wd={q}").unwrap();
+    let cases = [
+        ("&", "%26"),
+        ("#", "%23"),
+        ("?", "%3F"),
+        ("%", "%25"),
+        (" ", "%20"),
+        ("\n", "%0A"),
+        ("\r\n", "%0D%0A"),
+        ("+", "%2B"),
+        ("=", "%3D"),
+        ("/", "%2F"),
+        ("é", "%C3%A9"),
+        ("中", "%E4%B8%AD"),
+        ("😀", "%F0%9F%98%80"),
+        ("aZ09-._~", "aZ09-._~"),
+        ("q={q}", "q%3D%7Bq%7D"),
+    ];
+    for (text, encoded) in cases {
+        let url = baidu.url_for(text);
+        assert_eq!(url, format!("https://www.baidu.com/s?wd={encoded}"), "{text:?}");
+        assert_eq!(query_value(&url, "wd"), [text], "{text:?}");
+    }
+}
+
+#[test]
+fn req_324_the_text_fills_the_placeholder_wherever_it_sits() {
+    let wiki = Template::parse("https://en.wikipedia.org/wiki/Special:Search/{q}").unwrap();
+    assert_eq!(wiki.url_for("a/b?c"), "https://en.wikipedia.org/wiki/Special:Search/a%2Fb%3Fc");
+    let tail = Template::parse("https://example.com/s?q={q}&lang=zh").unwrap();
+    assert_eq!(tail.url_for("x&lang=en"), "https://example.com/s?q=x%26lang%3Den&lang=zh");
+}
