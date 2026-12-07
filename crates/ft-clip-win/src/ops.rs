@@ -5,6 +5,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use ft_clip_core::history::{Clear, Refusal};
 use ft_clip_core::model::ItemId;
@@ -51,8 +52,10 @@ impl Ops {
         let thread = std::thread::Builder::new()
             .name("clip-ops".into())
             .spawn(move || {
+                // When the last take's write to the clipboard completed: the paste's floor counts from it.
+                let mut written: Option<Instant> = None;
                 for op in ops {
-                    let answer = run(&engine, op);
+                    let answer = run(&engine, op, &mut written);
                     if done.send(answer).is_err() {
                         break;
                     }
@@ -88,13 +91,17 @@ impl Drop for Ops {
     }
 }
 
-fn run(engine: &Engine, op: Op) -> Done {
+fn run(engine: &Engine, op: Op, written: &mut Option<Instant>) -> Done {
     match op {
-        Op::Take { ticket, id, mode } => Done::Take { ticket, id, reply: engine.take(id, mode) },
+        Op::Take { ticket, id, mode } => {
+            let reply = engine.take(id, mode);
+            *written = reply.result.is_ok().then(Instant::now);
+            Done::Take { ticket, id, reply }
+        }
         Op::Pin(id) => Done::Changed(engine.pin(id)),
         Op::Unpin(id) => Done::Changed(engine.unpin(id)),
         Op::Delete(id) => Done::Changed(engine.delete(id)),
         Op::Clear(c) => Done::Changed(engine.clear(c).map(|_| ())),
-        Op::Deliver { origin, paste } => Done::Delivered { paste, outcome: deliver(origin, paste) },
+        Op::Deliver { origin, paste } => Done::Delivered { paste, outcome: deliver(origin, paste, written.take()) },
     }
 }

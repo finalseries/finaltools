@@ -433,6 +433,41 @@ both targets. **Decision.** The plan's line is kept. The neutral key is pinned a
 or Alt. It is required for Win; for Alt these targets did not need it, and it is kept for both. The fallback
 (waiting for the foreground change event) is not needed.
 
+### 7.1 The paste's moment (phase 6c, 2026-12-07)
+
+**Finding.** In PERF-204 loops with the real history window, about 1 paste in 120 to 200 reported Sent did not
+arrive. The editor was in front with the keyboard focus, and every key event was inserted. The cause was explorer.exe
+reading the change our take had just written:
+- explorer opens the clipboard right after each write;
+- a standard edit box's paste that opens it during one of those holds fails and inserts nothing.
+
+The cause was confirmed three ways:
+- with a rival listener holding the clipboard for 0, 1, 5, 20 and 50 ms, the losses were 0, 0, 2, 18 and 20 of 20 takes;
+- every loss had the rival holding at the paste;
+- a 400-take loop with a watcher of every holder caught 7 real losses, each during an explorer hold.
+
+**Measurement** (two 400-take loops with the watcher, which looks every 0.5 ms or spins without sleeping):
+- explorer's burst is about 4 to 6 holds per write, mostly under 0.3 ms long;
+- it begins 13 to 45 ms after the write and ends by about 60 ms (p90), the latest about 85 ms;
+- a sleeping poll, which looks at most every 0.513 ms on this system, sees about 1 hold in 14.
+
+A replay of the recorded takes compared these rules:
+- a quiet time counted from the write: it cannot wait for a burst that has not begun, and makes things worse;
+- racing ahead of explorer: its reads were under way at the paste in about a third of the takes;
+- a floor: no collision at 80 ms in either loop.
+
+**Rule** (decided by the owner on 2026-12-07), in `ft-clip-win/src/paste.rs`:
+- the keys go no earlier than `PASTE_FLOOR`, 80 ms after the take's write completed;
+- from then on they go at the first look that finds the origin in front with the keyboard focus and no holder of
+  the clipboard, all read-only, with no quiet time;
+- after `PASTE_CAP`, 200 ms counted from the floor, they go anyway, to the origin in front only;
+- the looks are `PASTE_POLL` apart: asked 250 µs, about 0.5 ms;
+- the trace of the holds and the watcher are compiled into test builds only (feature `diag`).
+
+The floor is tuned to this machine's explorer. Another program that reads the clipboard may hold it later. Our paste's
+result cannot be known (REQ-283), so the race is narrowed, not closed: on a loss, the content is still on the
+clipboard and pasting by hand gives it.
+
 ## 8. S6: a 1 MB text preview
 
 **Question.** Whether a 1 MB text, one line of 1,048,576 characters included, can be shown in the preview pane in
