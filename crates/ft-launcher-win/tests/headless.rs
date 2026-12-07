@@ -560,7 +560,7 @@ fn an_action_outcome_is_kept_when_its_message_cannot_be_posted() {
 fn flush_returns_once_pending_saves_are_written() {
     let t = Temp::new("flush");
     let store = Store::open(&t.0).unwrap();
-    assert!(store.flush(Duration::ZERO), "nothing waits");
+    assert!(store.flush(Duration::from_secs(2)), "nothing waits");
     let mut user = UserData::default();
     user.pinned.push(ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::Lock));
     store.save_user_data(&user);
@@ -587,6 +587,47 @@ fn flush_wakes_a_writer_in_back_off() {
     assert!(store.flush(Duration::from_secs(1)), "the writer was woken");
     assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(Store::open(&t.0).unwrap().load_user_data(), user);
+}
+
+/// Review 5: a writer that stops with a save it could not write, after its last try, leaves every later flush
+/// failing at once; one that wrote everything leaves them succeeding. The temporary file is blocked, so the data file
+/// itself could be forced to disk: only the lost save fails the flush.
+#[test]
+fn a_flush_after_a_stop_that_lost_a_save_fails() {
+    for blocked in [true, false] {
+        let t = Temp::new("flush-lost");
+        let store = Store::open(&t.0).unwrap();
+        if blocked {
+            t.dir(&format!("{USER_DATA_FILE}.tmp"));
+        }
+        store.save_user_data(&UserData::default());
+        let flusher = store.flusher();
+        drop(store);
+        let start = Instant::now();
+        assert_eq!(flusher.flush(Duration::from_secs(2)), !blocked, "blocked {blocked}");
+        assert!(start.elapsed() < Duration::from_secs(1), "blocked {blocked}: at once, {:?}", start.elapsed());
+    }
+}
+
+/// Review 4: a flush forces the data files to disk once nothing waits, so a file it cannot force fails it; an
+/// ordinary save does no such thing.
+#[test]
+fn a_flush_forces_the_data_files_to_disk() {
+    let t = Temp::new("flush-sync");
+    let store = Store::open(&t.0).unwrap();
+    store.save_settings(&Settings::default());
+    store.save_user_data(&UserData::default());
+    assert!(store.flush(Duration::from_secs(2)));
+    let file = t.0.join(USER_DATA_FILE);
+    let set_read_only = |on: bool| {
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(on);
+        std::fs::set_permissions(&file, perms).unwrap();
+    };
+    set_read_only(true);
+    assert!(!store.flush(Duration::from_secs(2)), "a file that cannot be opened to force it fails the flush");
+    set_read_only(false);
+    assert!(store.flush(Duration::from_secs(2)));
 }
 
 /// A write that keeps failing makes the flush give up when its time is out, not before, not long after.
