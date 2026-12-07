@@ -801,19 +801,27 @@ impl Session {
         }
     }
 
-    /// An event the confirm step acts on (03's REQ-311). Only input made once the step was on the screen chooses: a
-    /// fresh Enter on the proceed choice, or a plain press and release on it whose press was made at least the
-    /// double-click time after the step showed. Times compare on the message clock, wrapping.
+    /// An event the confirm step acts on (03's REQ-311). Only input made strictly after the step was on the screen
+    /// moves the choice or chooses: a fresh Enter on the proceed choice, or a plain press and release on it whose
+    /// press was made at least the double-click time after the step showed. Times compare on the message clock,
+    /// wrapping; a time equal to the shown moment cannot be ordered against it, and a zero time is unknown, so
+    /// neither counts. Escape cancels whatever its time: cancelling needs no proof.
     fn in_step(&mut self, now: u64, event: Event, out: &mut Vec<Effect>) {
         let Some(ask) = self.asking.as_mut() else { return };
-        let since_shown = |made: u32| ask.shown_at.map(|at| made.wrapping_sub(at) as i32);
+        // How long after the shown moment `made` was, when it surely was after it.
+        let after_shown = |made: u32| ask.shown_at.filter(|_| made != 0).map(|at| made.wrapping_sub(at) as i32).filter(|d| *d > 0);
         match event {
+            // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
+            Event::Key { key: Key::Escape, composing: false } | Event::KeyMade { key: Key::Escape, composing: false, .. } => {
+                self.close_step(out);
+                self.key(now, Key::Escape, out);
+            }
             Event::StepShown { step, at } => {
                 if step == ask.step && ask.shown_at.is_none() {
                     ask.shown_at = Some(at);
                 }
             }
-            Event::KeyMade { key, composing: false, held: false, made } if since_shown(made).is_some_and(|d| d >= 0) => {
+            Event::KeyMade { key, composing: false, held: false, made } if after_shown(made).is_some() => {
                 match (key, ask.shown.choice) {
                     (Key::Up | Key::Down, c) => {
                         ask.shown.choice = if c == Choice::Cancel { Choice::Proceed } else { Choice::Cancel };
@@ -821,16 +829,12 @@ impl Session {
                     }
                     (Key::Enter, Choice::Cancel) => self.close_step(out),
                     (Key::Enter, Choice::Proceed) => self.proceed(now, out),
-                    // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
-                    (Key::Escape, _) => {
-                        self.close_step(out);
-                        self.key(now, Key::Escape, out);
-                    }
+                    (Key::Escape, _) => {}
                 }
             }
             Event::Pressed { spot, double, double_click_ms, made } => {
                 ask.held = true;
-                let early = since_shown(made).is_none_or(|d| d < 0 || (d as u32) < double_click_ms);
+                let early = after_shown(made).is_none_or(|d| (d as u32) < double_click_ms);
                 match spot {
                     Spot::Choice(c) if !double && !early => {
                         ask.armed = Some(c);
@@ -850,28 +854,30 @@ impl Session {
                     Some(_) => self.close_step(out),
                 }
             }
-            // A key made before the step showed, a key of unknown time, a composing key or a held key: nothing.
+            // A key not made after the step showed, a key of unknown time, a composing key or a held key: nothing.
             _ => {}
         }
     }
 
     /// Closes the step on the screen.
     fn close_step(&mut self, out: &mut Vec<Effect>) {
-        if self.asking.is_some() {
-            self.end_step();
+        if self.end_step().is_some() {
             out.push(Effect::Redraw);
         }
     }
 
-    /// Ends the step. A button that went down during it and is still down takes its release with it.
-    fn end_step(&mut self) {
-        if self.asking.take().is_some_and(|a| a.held) {
+    /// Ends the step, the one way every path ends it: cancelled, hidden, summoned again, out of room, or chosen. A
+    /// button that went down during it and is still down takes its release with it.
+    fn end_step(&mut self) -> Option<Asking> {
+        let ask = self.asking.take()?;
+        if ask.held {
             self.swallow_release = true;
         }
+        Some(ask)
     }
 
     fn proceed(&mut self, now: u64, out: &mut Vec<Effect>) {
-        if let Some(ask) = self.asking.take() {
+        if let Some(ask) = self.end_step() {
             self.run_named(now, ask.shown.action, ask.query, out);
         }
     }

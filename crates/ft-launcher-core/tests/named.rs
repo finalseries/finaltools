@@ -300,13 +300,14 @@ fn k02_k03_the_step_asks_with_cancel_selected_and_a_held_enter_never_confirms() 
     assert_eq!(fx, [Effect::Redraw]);
     assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
     assert!(h.s.visible());
-    for k in [Key::Enter, Key::Down, Key::Up, Key::Enter, Key::Escape] {
+    for k in [Key::Enter, Key::Down, Key::Up, Key::Enter] {
         for _ in 0..60 {
             assert!(h.at(33, Event::KeyMade { key: k, composing: false, held: true, made: 0 }).is_empty(), "{k:?} held");
         }
     }
     assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel), "K-03: still asking");
-    let fx = h.key(Key::Escape);
+    // Escape cancels even held (review B7): cancelling needs no proof.
+    let fx = h.at(33, Event::KeyMade { key: Key::Escape, composing: false, held: true, made: 0 });
     assert_eq!(fx, [Effect::Redraw, Effect::SetText(String::new()), Effect::Redraw]);
     assert_eq!(h.s.confirm(), None);
     assert!(h.s.visible() && h.s.text().is_empty(), "01's REQ-04: the text is cleared");
@@ -828,7 +829,7 @@ fn keys_made_before_the_step_showed_never_choose() {
     let step = open_unshown(&mut h);
     let shown = h.msg.wrapping_add(200);
     h.raw(3_000, Event::StepShown { step, at: shown });
-    h.raw(1, key_made(Key::Down, shown));
+    h.raw(1, key_made(Key::Down, shown.wrapping_add(1)));
     let fx = h.raw(1, key_made(Key::Enter, shown.wrapping_add(5)));
     assert_eq!(ran(&fx).map(|(_, n)| n), Some(Named::ShutDown));
 }
@@ -872,6 +873,105 @@ fn the_message_clock_wraps() {
     let step = open_unshown(&mut h);
     h.raw(1, Event::StepShown { step, at: 300 });
     assert_eq!(h.raw(1, press_made(PROCEED, false, 500, u32::MAX - 50)), [Effect::Redraw], "made before the wrap: before");
+}
+
+/// Review B1: input made in the same tick as the shown moment cannot be ordered against it, so it is not after it:
+/// Down then Enter, Enter alone, or a press, made at the shown moment, choose nothing. One tick later they do.
+#[test]
+fn a_tie_with_the_shown_moment_is_not_after_it() {
+    for late in [0u32, 1] {
+        // Down, then Enter.
+        let mut h = two_pins();
+        let step = open_unshown(&mut h);
+        let shown = h.msg.wrapping_add(40);
+        h.raw(1, Event::StepShown { step, at: shown });
+        h.raw(1, key_made(Key::Down, shown.wrapping_add(late)));
+        let fx = h.raw(1, key_made(Key::Enter, shown.wrapping_add(late)));
+        assert_eq!(ran(&fx).map(|(_, n)| n), (late == 1).then_some(Named::ShutDown), "Down, Enter, {late} ms after");
+        // Enter alone on Cancel: at the tie it does nothing, after it closes the step.
+        let mut h = two_pins();
+        let step = open_unshown(&mut h);
+        let shown = h.msg.wrapping_add(40);
+        h.raw(1, Event::StepShown { step, at: shown });
+        let fx = h.raw(1, key_made(Key::Enter, shown.wrapping_add(late)));
+        assert_eq!(fx.is_empty(), late == 0, "Enter, {late} ms after: {fx:?}");
+        // A press with no double-click time to wait out: only the tie stops it.
+        let mut h = two_pins();
+        let step = open_unshown(&mut h);
+        let shown = h.msg.wrapping_add(40);
+        h.raw(1, Event::StepShown { step, at: shown });
+        let fx = h.raw(1, press_made(PROCEED, false, 0, shown.wrapping_add(late)));
+        let fx = [fx, h.raw(1, Event::Released { spot: PROCEED })].concat();
+        assert_eq!(ran(&fx).map(|(_, n)| n), (late == 1).then_some(Named::ShutDown), "press, {late} ms after: {fx:?}");
+    }
+}
+
+/// An unknown time, zero, never counts as after the shown moment, wherever the shown moment is.
+#[test]
+fn a_zero_time_is_never_fresh() {
+    for shown in [1u32, 0x4000_0000, 0xC000_0000, u32::MAX] {
+        let mut h = two_pins();
+        let step = open_unshown(&mut h);
+        h.raw(1, Event::StepShown { step, at: shown });
+        assert!(h.raw(1, key_made(Key::Down, 0)).is_empty(), "{shown:#x}");
+        assert!(h.raw(1, key_made(Key::Enter, 0)).is_empty(), "{shown:#x}");
+        assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+        assert_eq!(h.raw(1, press_made(PROCEED, false, 0, 0)), [Effect::Redraw], "{shown:#x}: a press of unknown time cancels");
+    }
+}
+
+/// Review B7: Escape cancels the step whatever its time: before the shown report, at a tie with it, when the report
+/// never comes, and of unknown time.
+#[test]
+fn escape_always_cancels() {
+    // (what, when the report says the step showed, when Escape was made), as offsets from the step's opening.
+    let cases: [(&str, Option<u32>, Option<u32>); 4] = [
+        ("before the report", Some(300), Some(100)),
+        ("at a tie", Some(300), Some(300)),
+        ("no report ever", None, Some(9_000)),
+        ("unknown time", Some(300), None),
+    ];
+    for (what, report, escape) in cases {
+        let mut h = two_pins();
+        let step = open_unshown(&mut h);
+        let opened = h.msg;
+        if let Some(at) = report {
+            h.raw(1, Event::StepShown { step, at: opened.wrapping_add(at) });
+        }
+        let made = escape.map_or(0, |e| opened.wrapping_add(e));
+        let fx = h.raw(1, key_made(Key::Escape, made));
+        assert_eq!(h.s.confirm(), None, "{what}: cancelled");
+        // 01's REQ-04 follows: with no text, the window hides.
+        assert_eq!(fx, [Effect::Redraw, Effect::Hide { restore_previous: true }], "{what}");
+    }
+    // A key of unknown time, as the window never sends inside a step: Escape still cancels.
+    let mut h = two_pins();
+    open_unshown(&mut h);
+    h.raw(1, Event::Key { key: Key::Escape, composing: false });
+    assert_eq!(h.s.confirm(), None);
+}
+
+/// Review B3: choosing by keyboard ends the step as every other ending does. A button pressed during the step and
+/// still down when Enter runs the action takes its release with it: summoned again, the release over a pinned 锁屏
+/// row runs nothing.
+#[test]
+fn a_keyboard_choice_takes_a_held_buttons_release() {
+    let user = pinned(&[Named::Restart, Named::ShutDown, Named::Lock]);
+    let mut h = H::from(Session::with_actions(Settings::default(), user, monitors(), ActionSettings::default()), &[]);
+    h.key(Key::Down);
+    assert!(h.key(Key::Enter).contains(&Effect::Redraw));
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+    h.at(100, Event::KeyMade { key: Key::Down, composing: false, held: false, made: 0 });
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Proceed));
+    assert!(h.at(700, press(CANCEL, false, 500)).is_empty(), "held on Cancel");
+    let fx = h.at(100, Event::KeyMade { key: Key::Enter, composing: false, held: false, made: 0 });
+    assert_eq!(ran(&fx).map(|(_, n)| n), Some(Named::ShutDown), "the keyboard choice runs");
+    h.summon();
+    assert_eq!(h.picks()[2], "锁屏");
+    let fx = h.at(100, Event::RowClicked(2));
+    assert!(fx.is_empty(), "the held button's release runs nothing: {fx:?}");
+    h.at(300, press(Spot::Elsewhere, false, 500));
+    assert!(ran(&h.at(60, Event::RowClicked(2))).is_some(), "the next click on 锁屏 runs it");
 }
 
 // ---------------------------------------------------------------------------------- a held button and its step
@@ -970,15 +1070,16 @@ fn the_room_rule() {
 
 // --------------------------------------------------------------------------------------------- every order
 
-/// A place on the desk, as the adapter maps it. With the step closed, lines 1 to 3 are the pins 重启, 关机 and 清空使用
-/// 历史; with it open, line 1 is Cancel, line 2 the proceed line and line 3 nothing. `L2b` is line 2 too, far enough
-/// from `L2` that Windows does not pair them; `Input` is the input row.
+/// A place on the desk, as the adapter maps it. With the step closed, lines 1 to 4 are the pins 重启, 关机, 清空使用
+/// 历史 and 锁屏; with it open, line 1 is Cancel, line 2 the proceed line and lines 3 and 4 nothing. `L2b` is line 2
+/// too, far enough from `L2` that Windows does not pair them; `Input` is the input row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
     L1,
     L2,
     L2b,
     L3,
+    L4,
     Input,
 }
 
@@ -994,19 +1095,24 @@ enum In {
     Hotkey,
     /// The window stops taking input for 700 ms: from now on each input is handled that much later than it is made.
     Stall,
+    /// The window's report that the open step is on the screen, posted at this input's time. It can come late, tie
+    /// with the input made next (a gap of 0), or never come.
+    Shown,
 }
 
 const DC: u32 = 500;
 
-const INPUTS: [In; 15] = [
+const INPUTS: [In; 18] = [
     In::Down(Place::L1),
     In::Down(Place::L2),
     In::Down(Place::L2b),
     In::Down(Place::L3),
+    In::Down(Place::L4),
     In::Down(Place::Input),
     In::Up(Place::L1),
     In::Up(Place::L2),
     In::Up(Place::L3),
+    In::Up(Place::L4),
     In::EnterDown,
     In::EnterUp,
     In::ArrowDown,
@@ -1014,16 +1120,17 @@ const INPUTS: [In; 15] = [
     In::Deactivate,
     In::Hotkey,
     In::Stall,
+    In::Shown,
 ];
 
 /// The adapter and Windows around a real session, with three clocks: when input is made (the message clock,
-/// wrapping), when it is handled (made plus the stall so far), and when a step is shown (the moment the input that
-/// opened it was handled: the window paints before it takes more input). A press is a double-click when it follows
-/// the last press within the double-click time at the same place and that press was not one; a release is `Released`
-/// while the step shows and `RowClicked` on a row otherwise; a held Enter repeats; a hidden window gets no click.
+/// wrapping), when it is handled (made plus the stall so far), and when the step was reported shown (an input of its
+/// own). A press is a double-click when it follows the last press within the double-click time at the same place and
+/// that press was not one; a release is `Released` while the step shows and `RowClicked` on a row otherwise; a held
+/// Enter repeats; a hidden window gets no click.
 ///
-/// The test keeps its own model of the step: which choice is selected and which press armed it. It never asks the
-/// session which choice is selected.
+/// The test keeps its own model of the step: when it was shown, which choice is selected, which press armed it, and
+/// whether the button now down went down during a step. It never asks the session which choice is selected.
 struct Desk {
     s: Session,
     made: u32,
@@ -1031,23 +1138,28 @@ struct Desk {
     lag: u64,
     last_down: Option<(u32, Place, bool)>,
     enter_down: bool,
-    /// The step's moment on the screen, on the message clock.
+    /// The open step's number, as last seen.
+    step: Option<u64>,
+    /// When the open step was reported shown, on the message clock.
     shown: Option<u32>,
     /// The choice the model says is selected.
     choice: Choice,
-    /// The last press while the step showed: when it was made, where, and whether it was a double-click.
+    /// The last press during the open step: when it was made, where, and whether it was a double-click.
     arming: Option<(u32, Place, bool)>,
+    /// The button now down, and whether it went down while a step was open.
+    button: Option<(Place, bool)>,
     trace: Option<Vec<String>>,
 }
 
-/// Made at or after `from`, on the wrapping clock.
-fn not_before(made: u32, from: u32) -> bool {
-    made.wrapping_sub(from) as i32 >= 0
+/// Made strictly after `from`, on the wrapping clock, and of a known time.
+fn after(made: u32, from: u32) -> bool {
+    made != 0 && (made.wrapping_sub(from) as i32) > 0
 }
 
 impl Desk {
     fn new(traced: bool) -> Desk {
-        let user = UserData { recents: vec![key(Named::Lock)], ..pinned(&[Named::Restart, Named::ShutDown, Named::ClearUsageHistory]) };
+        let user =
+            UserData { recents: vec![key(Named::Sleep)], ..pinned(&[Named::Restart, Named::ShutDown, Named::ClearUsageHistory, Named::Lock]) };
         let mut s = Session::with_actions(Settings::default(), user, monitors(), ActionSettings::default());
         s.handle(0, Event::Hotkey { focused: false, at: AT });
         Desk {
@@ -1057,58 +1169,72 @@ impl Desk {
             lag: 0,
             last_down: None,
             enter_down: false,
+            step: None,
             shown: None,
             choice: Choice::Cancel,
             arming: None,
+            button: None,
             trace: traced.then(Vec::new),
         }
     }
 
-    /// The confirm-first action this input ran, with whether a deliberate choice ran it.
-    fn input(&mut self, gap: u64, i: In) -> Option<(Named, bool)> {
+    fn note(&mut self, line: String) {
+        if let Some(t) = &mut self.trace {
+            t.push(line);
+        }
+    }
+
+    /// The input's runs, each with whether it was permitted; `Err` names a run or a step that nothing permitted.
+    fn input(&mut self, gap: u64, i: In) -> Result<u32, String> {
         self.made = self.made.wrapping_add(gap as u32);
         self.elapsed += gap;
-        if i == In::Stall {
-            self.lag += 700;
-            if let Some(t) = &mut self.trace {
-                t.push(format!("made {:>10} Stall: lag now {}", self.made, self.lag));
-            }
-            return None;
-        }
         let made = self.made;
         let handled = 1_000 + self.elapsed + self.lag;
+        if i == In::Stall {
+            self.lag += 700;
+            let line = format!("made {made:>10} Stall: lag now {}", self.lag);
+            self.note(line);
+            return Ok(0);
+        }
         let before = self.s.confirm();
         let open = before.is_some();
         let visible = self.s.visible();
         let had_recents = !self.s.user().recents.is_empty();
-        let fresh = |shown: Option<u32>| shown.is_some_and(|at| not_before(made, at));
+        let shown = self.shown;
+        let fresh = shown.is_some_and(|at| after(made, at));
         let mut fresh_enter = false;
-        let mut released_on = None;
+        let mut released = None;
         let event = match i {
-            In::Down(_) | In::Up(_) if !visible => None,
             In::Down(p) => {
-                let double = self.last_down.is_some_and(|(t, q, was)| !was && made.wrapping_sub(t) <= DC && q == p);
-                self.last_down = Some((made, p, double));
-                if open {
-                    self.arming = Some((made, p, double));
+                self.button = Some((p, open));
+                if !visible {
+                    None
+                } else {
+                    let double = self.last_down.is_some_and(|(t, q, was)| !was && made.wrapping_sub(t) <= DC && q == p);
+                    self.last_down = Some((made, p, double));
+                    if open {
+                        self.arming = Some((made, p, double));
+                    }
+                    let spot = match (open, p) {
+                        (true, Place::L1) => CANCEL,
+                        (true, Place::L2 | Place::L2b) => PROCEED,
+                        _ => Spot::Elsewhere,
+                    };
+                    Some(press_made(spot, double, DC, made))
                 }
-                let spot = match (open, p) {
-                    (true, Place::L1) => CANCEL,
-                    (true, Place::L2 | Place::L2b) => PROCEED,
-                    _ => Spot::Elsewhere,
-                };
-                Some(press_made(spot, double, DC, made))
             }
             In::Up(p) => {
-                released_on = Some(p);
-                match (open, p) {
-                    (true, Place::L1) => Some(Event::Released { spot: CANCEL }),
-                    (true, Place::L2 | Place::L2b) => Some(Event::Released { spot: PROCEED }),
-                    (true, Place::L3 | Place::Input) => Some(Event::Released { spot: Spot::Elsewhere }),
-                    (false, Place::L1) => Some(Event::RowClicked(0)),
-                    (false, Place::L2 | Place::L2b) => Some(Event::RowClicked(1)),
-                    (false, Place::L3) => Some(Event::RowClicked(2)),
-                    (false, Place::Input) => None,
+                released = Some((p, self.button.take()));
+                match (visible, open, p) {
+                    (false, ..) => None,
+                    (true, true, Place::L1) => Some(Event::Released { spot: CANCEL }),
+                    (true, true, Place::L2 | Place::L2b) => Some(Event::Released { spot: PROCEED }),
+                    (true, true, _) => Some(Event::Released { spot: Spot::Elsewhere }),
+                    (true, false, Place::L1) => Some(Event::RowClicked(0)),
+                    (true, false, Place::L2 | Place::L2b) => Some(Event::RowClicked(1)),
+                    (true, false, Place::L3) => Some(Event::RowClicked(2)),
+                    (true, false, Place::L4) => Some(Event::RowClicked(3)),
+                    (true, false, Place::Input) => None,
                 }
             }
             In::EnterDown => {
@@ -1121,7 +1247,7 @@ impl Desk {
                 None
             }
             In::ArrowDown => {
-                if open && fresh(self.shown) {
+                if open && fresh {
                     self.choice = if self.choice == Choice::Cancel { Choice::Proceed } else { Choice::Cancel };
                 }
                 Some(key_made(Key::Down, made))
@@ -1129,101 +1255,151 @@ impl Desk {
             In::Esc => Some(key_made(Key::Escape, made)),
             In::Deactivate => Some(Event::Deactivated),
             In::Hotkey => Some(Event::Hotkey { focused: visible, at: AT }),
+            In::Shown => match self.s.confirm_unshown() {
+                Some(step) => {
+                    self.shown = Some(made);
+                    Some(Event::StepShown { step, at: made })
+                }
+                None => None,
+            },
             In::Stall => None,
         };
         let Some(event) = event else {
-            if let Some(t) = &mut self.trace {
-                t.push(format!("made {made:>10} {i:?}: no event"));
-            }
-            return None;
+            self.note(format!("made {made:>10} {i:?}: no event"));
+            return Ok(0);
         };
-        let shown_text = self.trace.is_some().then(|| format!("{event:?}"));
+        let text = self.trace.is_some().then(|| format!("{event:?}"));
         let fx = self.s.handle(handled, event);
-        // The window paints a step that opened, then reports it shown, before any more input.
-        let mut opened = None;
-        if let Some(step) = self.s.confirm_unshown() {
-            let at = made.wrapping_add(self.lag as u32);
-            self.s.handle(handled, Event::StepShown { step, at });
-            self.shown = Some(at);
+        // A new step: not shown, on Cancel, armed by nothing.
+        let opened = self.s.confirm_unshown().filter(|n| Some(*n) != self.step);
+        if let Some(n) = opened {
+            self.step = Some(n);
+            self.shown = None;
             self.choice = Choice::Cancel;
             self.arming = None;
-            opened = Some(at);
+        }
+        if self.s.confirm().is_none() {
+            self.step = None;
         }
         let cleared = had_recents && self.s.user().recents.is_empty();
-        let run = fx
+        let mut runs: Vec<Named> = fx
             .iter()
-            .find_map(|e| match e {
-                Effect::Run { action: Action::Named(n), .. } if n.row().confirm => Some(*n),
+            .filter_map(|e| match e {
+                Effect::Run { action: Action::Named(n), .. } => Some(*n),
                 _ => None,
             })
-            .or(cleared.then_some(Named::ClearUsageHistory));
-        if let (Some(t), Some(text)) = (&mut self.trace, shown_text) {
-            t.push(format!(
-                "made {made:>10} handled {handled:>6} {i:?} -> {text} => {:?}{}{}",
-                self.s.confirm(),
-                opened.map_or(String::new(), |at| format!(" SHOWN at {at}")),
-                run.map_or(String::new(), |n| format!(" RUN {n:?}"))
-            ));
+            .collect();
+        if cleared {
+            runs.push(Named::ClearUsageHistory);
         }
-        let n = run?;
-        let by_enter = fresh_enter && fresh(self.shown) && self.choice == Choice::Proceed;
-        let by_click = matches!(released_on, Some(Place::L2 | Place::L2b))
-            && self.arming.is_some_and(|(t, p, double)| {
-                !double
-                    && matches!(p, Place::L2 | Place::L2b)
-                    && self.shown.is_some_and(|at| not_before(t, at) && t.wrapping_sub(at) >= DC)
-            });
-        Some((n, before.is_some_and(|c| c.action == n) && (by_enter || by_click)))
+        let launched = fx.iter().any(|e| matches!(e, Effect::Launch { .. }));
+        if let Some(text) = text {
+            let opened_text = opened.map_or(String::new(), |n| format!(" OPENED step {n}"));
+            let runs_text = if runs.is_empty() { String::new() } else { format!(" RUN {runs:?}") };
+            let line = format!("made {made:>10} handled {handled:>6} {i:?} -> {text} => {:?}{opened_text}{runs_text}", self.s.confirm());
+            self.note(line);
+        }
+        // A release whose press went down during a step that has ended since ends with that step: it opens and runs
+        // nothing.
+        let from_a_step = !open && matches!(released, Some((_, Some((_, true)))));
+        if from_a_step && (opened.is_some() || !runs.is_empty() || launched) {
+            return Err("a release whose press went down during a step did something".into());
+        }
+        if launched {
+            return Err("a launch, with no entry on the desk".into());
+        }
+        let mut permitted = 0;
+        for n in runs {
+            let ok = if n.row().confirm {
+                let by_enter = fresh_enter && fresh && self.choice == Choice::Proceed;
+                let by_click = matches!(released, Some((Place::L2 | Place::L2b, _)))
+                    && self.arming.is_some_and(|(t, p, double)| {
+                        !double && matches!(p, Place::L2 | Place::L2b) && shown.is_some_and(|at| after(t, at) && t.wrapping_sub(at) >= DC)
+                    });
+                before.is_some_and(|c| c.action == n) && (by_enter || by_click)
+            } else {
+                // 锁屏 runs at once: by a fresh Enter, or by a click whose press went down with no step open.
+                !open && (fresh_enter || matches!(released, Some((Place::L4, None | Some((_, false))))))
+            };
+            if !ok {
+                return Err(format!("{n:?} ran with nothing to permit it"));
+            }
+            permitted += 1;
+        }
+        Ok(permitted)
     }
 }
 
-/// Plays an order of inputs: whether a confirm-first action ran by a deliberate choice, or `Err(trace)` when one
-/// ran without it.
-fn play(order: &[(u64, In)]) -> Result<bool, String> {
+/// Plays an order of inputs to its end: how many runs it made, all permitted, or `Err(trace)` at the first run or
+/// step nothing permitted. Judging goes on after a permitted run, so a second effect of one gesture fails.
+fn play(order: &[(u64, In)]) -> Result<u32, String> {
     let mut d = Desk::new(false);
+    let mut ran = 0;
     for &(gap, i) in order {
         match d.input(gap, i) {
-            Some((_, true)) => return Ok(true),
-            Some((_, false)) => {
+            Ok(n) => ran += n,
+            Err(why) => {
                 let mut d = Desk::new(true);
                 for &(gap, i) in order {
-                    d.input(gap, i);
+                    if d.input(gap, i).is_err() {
+                        break;
+                    }
                 }
-                return Err(d.trace.unwrap_or_default().join("\n"));
+                return Err(format!("{why}:\n{}", d.trace.unwrap_or_default().join("\n")));
             }
-            None => {}
         }
     }
-    Ok(false)
+    Ok(ran)
 }
 
-/// The only ways to run a confirm-first action, clear usage history included, are a fresh Enter made after the step
-/// showed with the proceed choice selected by arrows made after it showed, or a plain press and release on the
-/// proceed line whose press was made at least the double-click time after the step showed. Every order of four
-/// inputs from fifteen kinds, each made 40 ms or 600 ms after the last.
+/// Every order of `depth` inputs drawn from `symbols`, after `prefix`: how many orders ran something.
+fn every_order(prefix: &[(u64, In)], symbols: &[(u64, In)], depth: u32) -> u64 {
+    let total = symbols.len().pow(depth);
+    let mut order: Vec<(u64, In)> = prefix.to_vec();
+    let mut ran = 0;
+    for mut n in 0..total {
+        order.truncate(prefix.len());
+        for _ in 0..depth {
+            order.push(symbols[n % symbols.len()]);
+            n /= symbols.len();
+        }
+        match play(&order) {
+            Ok(r) => ran += u64::from(r > 0),
+            Err(trace) => panic!("after {prefix:?}:\n{trace}"),
+        }
+    }
+    ran
+}
+
+/// The only ways to run a confirm-first action, clear usage history included, are a fresh Enter made strictly after
+/// the step was reported shown with the proceed choice selected by arrows made strictly after it, or a plain press
+/// and release on the proceed line whose press was made at least the double-click time after it. A release whose
+/// press went down during a step does nothing at all. Every order of four inputs from eighteen kinds, each made 40 ms
+/// or 600 ms after the last.
 #[test]
 fn every_order_of_four_inputs_runs_only_by_a_deliberate_choice() {
     let symbols: Vec<(u64, In)> = [40u64, 600].iter().flat_map(|g| INPUTS.iter().map(move |i| (*g, *i))).collect();
-    let (mut total, mut ran) = (0u64, 0u64);
-    for a in &symbols {
-        for b in &symbols {
-            for c in &symbols {
-                for d in &symbols {
-                    total += 1;
-                    match play(&[*a, *b, *c, *d]) {
-                        Ok(r) => ran += u64::from(r),
-                        Err(trace) => panic!("ran without a deliberate choice:\n{trace}"),
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(total, 30u64.pow(4));
-    assert!(ran > 100, "the orders reach the action: {ran}");
+    assert!(every_order(&[], &symbols, 4) > 100, "the orders reach an action");
 }
 
-/// Longer orders, drawn from a fixed seed: five to twelve inputs, each made 0 to 1,200 ms after the last, so the gaps
-/// land on both sides of the double-click time and on it, with stalls among them.
+/// From a step opened by Enter, by a click, shown, and with Proceed selected and the button held on Cancel: every
+/// order of three more inputs, each made 0 ms (the same tick as the last), 40 ms or 600 ms after the last.
+#[test]
+fn every_order_of_three_inputs_from_an_open_step_runs_only_by_a_deliberate_choice() {
+    let symbols: Vec<(u64, In)> = [0u64, 40, 600].iter().flat_map(|g| INPUTS.iter().map(move |i| (*g, *i))).collect();
+    let opened_by_enter = [(0, In::EnterDown), (600, In::EnterUp)];
+    let opened_by_click = [(0, In::Down(Place::L2)), (40, In::Up(Place::L2))];
+    let shown = [(0, In::EnterDown), (600, In::EnterUp), (600, In::Shown)];
+    let held = [(0, In::EnterDown), (600, In::EnterUp), (600, In::Shown), (600, In::ArrowDown), (600, In::Down(Place::L1))];
+    for prefix in [&opened_by_enter[..], &opened_by_click, &shown, &held] {
+        assert!(play(prefix).is_ok_and(|r| r == 0), "{prefix:?}");
+        every_order(prefix, &symbols, 3);
+    }
+}
+
+/// Longer orders, drawn from a fixed seed: five to fourteen inputs, a quarter of them made in the same tick as the
+/// last and the rest 0 to 1,200 ms after it, so the gaps land on both sides of the double-click time, on it, and on
+/// the shown report, with stalls among them.
 #[test]
 fn long_random_orders_run_only_by_a_deliberate_choice() {
     let mut seed: u64 = 0x5eed_0311_5afe_0301;
@@ -1235,12 +1411,17 @@ fn long_random_orders_run_only_by_a_deliberate_choice() {
     };
     let mut ran = 0u32;
     for _ in 0..40_000 {
-        let len = 5 + next(8) as usize;
-        let order: Vec<(u64, In)> = (0..len).map(|_| (next(1_201), INPUTS[next(INPUTS.len() as u64) as usize])).collect();
+        let len = 5 + next(10) as usize;
+        let order: Vec<(u64, In)> = (0..len)
+            .map(|_| {
+                let gap = if next(4) == 0 { 0 } else { next(1_201) };
+                (gap, INPUTS[next(INPUTS.len() as u64) as usize])
+            })
+            .collect();
         match play(&order) {
-            Ok(r) => ran += u32::from(r),
-            Err(trace) => panic!("ran without a deliberate choice:\n{trace}"),
+            Ok(r) => ran += u32::from(r > 0),
+            Err(trace) => panic!("{trace}"),
         }
     }
-    assert!(ran > 100, "the orders reach the action: {ran}");
+    assert!(ran > 100, "the orders reach an action: {ran}");
 }
