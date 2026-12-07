@@ -13,7 +13,7 @@ use std::path::Path;
 use ft_actions_core::offer::ContentAction;
 use ft_actions_core::recognize::{expand_path, PathForm};
 
-pub use ft_actions_core::action::{Action, Failure, Outcome};
+pub use ft_actions_core::action::{Action, Failure, Outcome, Power};
 
 mod path;
 mod shell;
@@ -44,12 +44,22 @@ pub trait System: Send + Sync {
     fn select_in_folder(&self, file: &Path) -> Outcome;
     /// A network path handed to Explorer, a process of its own, to select; `Done` once it has started (SAFE-304).
     fn select_in_explorer(&self, path: &Path) -> Outcome;
+    /// Lock, sleep, sign out, restart or shut down (REQ-312 to REQ-314). Refused unless a system provides it: no
+    /// library of the workspace does, only the program's own binary and, in test builds, [`Recorder`].
+    fn power(&self, p: Power) -> Outcome {
+        let _ = p;
+        Outcome::Failed(Failure::Refused)
+    }
 }
 
 /// Runs an action. Recognition never touched the disk (REQ-310); this does, through `system` only, and a network
 /// path not even then.
 pub fn run(action: &Action, system: &dyn System) -> Outcome {
-    let Action::Content(c) = action;
+    let c = match action {
+        Action::Content(c) => c,
+        // Clear usage history is the launcher's own, and the tools come later: neither reaches the system here.
+        Action::Named(n) => return n.power().map_or(Outcome::Failed(Failure::Refused), |p| system.power(p)),
+    };
     match c {
         ContentAction::OpenUrl(u) => system.open_address(u.address()),
         ContentAction::WebSearch(s) => system.open_address(s.url()),
@@ -112,11 +122,12 @@ impl System for Shell {
 pub enum Handed {
     Address(String),
     Explorer(String),
+    Power(Power),
 }
 
 /// The system of a `desktop-tests` build: real reads and real file manager windows on local paths, and a record in
-/// place of every address and network path, so a test never starts a browser or contacts a host. Clones share the
-/// record.
+/// place of every address, network path and power call, so a test never starts a browser, contacts a host, or locks,
+/// sleeps, signs out, restarts or shuts down the machine. Clones share the record.
 #[cfg(feature = "desktop-tests")]
 #[derive(Clone, Default)]
 pub struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Handed>>>);
@@ -158,5 +169,8 @@ impl System for Recorder {
     }
     fn select_in_explorer(&self, path: &Path) -> Outcome {
         self.keep(Handed::Explorer(path.to_string_lossy().into_owned()))
+    }
+    fn power(&self, p: Power) -> Outcome {
+        self.keep(Handed::Power(p))
     }
 }

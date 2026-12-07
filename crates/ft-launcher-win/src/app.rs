@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_actions_core::offer::ContentAction;
+use ft_actions_core::registry::Named;
 use ft_actions_win::System;
 use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
 use ft_clip_core::history::{Clear, Refusal};
@@ -1758,14 +1759,30 @@ fn notice_text(n: &Notice) -> String {
 
 /// 03's REQ-307: what failed, by the kind of action and why. A browser is named only where one was asked for.
 fn action_failed_text(action: &Action, failure: Failure) -> String {
-    let Action::Content(c) = action;
+    let c = match action {
+        Action::Content(c) => c,
+        Action::Named(n) => return named_failed_text(*n, failure),
+    };
     const NO_BROWSER: &str = "系统没有可用的默认浏览器，或拒绝了打开。";
     match (c, failure) {
         (ContentAction::GoToPath(p), Failure::Missing) => format!("无法前往「{}」：路径不存在，或没有访问权限。", clipped(p.text())),
-        (ContentAction::GoToPath(p), Failure::Refused) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
+        (ContentAction::GoToPath(p), _) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
         (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
         (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
         (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => format!("无法执行「{}」。", c.display()),
+    }
+}
+
+/// A named action's failure (REQ-307, REQ-313): the action and why.
+fn named_failed_text(n: Named, failure: Failure) -> String {
+    let name = n.row().display;
+    match failure {
+        Failure::Unsupported => format!("无法{name}：这台电脑不支持{name}。"),
+        Failure::Unsaved => format!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。"),
+        Failure::DevelopmentBuild => {
+            format!("这份 FinalTools 是开发版本（位于构建文件夹中），不执行「{name}」等电源操作。请使用复制到其他文件夹或安装的版本。")
+        }
+        Failure::Missing | Failure::Refused => format!("无法执行「{name}」：系统拒绝了这个操作。"),
     }
 }
 
@@ -1781,13 +1798,32 @@ fn clipped(text: &str) -> String {
 /// What an action row shows under its name, and its glyph from Segoe MDL2 Assets (the operator's decision 7.1):
 /// the address, the path as typed, or the searched text.
 fn action_face(action: &Action) -> (String, char) {
-    let Action::Content(c) = action;
+    let c = match action {
+        Action::Content(c) => c,
+        Action::Named(n) => return (n.row().english().to_owned(), named_glyph(*n)),
+    };
     match c {
         ContentAction::OpenUrl(u) => (u.address().to_owned(), '\u{E774}'),
         ContentAction::GoToPath(p) => (p.text().to_owned(), '\u{E838}'),
         ContentAction::WebSearch(s) => (s.query().to_owned(), '\u{E721}'),
         ContentAction::CopyPath(p) => (p.text().unwrap_or_default().to_owned(), '\u{E8C8}'),
         ContentAction::OpenInTerminal(t) => (t.folder().unwrap_or_default().to_owned(), '\u{E756}'),
+    }
+}
+
+/// A named action's glyph from Segoe MDL2 Assets.
+fn named_glyph(n: Named) -> char {
+    match n {
+        Named::Lock => '\u{E72E}',
+        Named::Sleep => '\u{E708}',
+        Named::SignOut => '\u{E748}',
+        Named::Restart => '\u{E777}',
+        Named::ShutDown => '\u{E7E8}',
+        Named::ClearUsageHistory => '\u{E74D}',
+        Named::WindowInfo => '\u{E946}',
+        Named::ClipboardHistory => '\u{E77F}',
+        Named::Screenshot => '\u{E722}',
+        Named::ColorPicker => '\u{E790}',
     }
 }
 
@@ -2688,9 +2724,12 @@ fn write_test_state() {
                 // 03: one line per action, the second line it shows as its target.
                 Line::Action(j) => {
                     let row = &v.actions[*j];
-                    let Action::Content(c) = &row.action;
+                    let id = match &row.action {
+                        Action::Content(c) => c.kind().row().id,
+                        Action::Named(n) => n.row().id,
+                    };
                     let (target, _) = action_face(&row.action);
-                    out.push_str(&format!("action\t{:?}\t{}\t{}\t{target}\n", row.section, row.action.display(), c.kind().row().id));
+                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, row.action.display()));
                 }
             }
         }
@@ -2704,6 +2743,11 @@ fn write_test_state() {
             out.push_str(&match handed {
                 ft_actions_win::Handed::Address(x) => format!("opened\t{x}\n"),
                 ft_actions_win::Handed::Explorer(x) => format!("explorer\t{x}\n"),
+                // What a normal build would have locked, slept, signed out, restarted or shut down, by action id.
+                ft_actions_win::Handed::Power(p) => {
+                    let id = ft_actions_core::registry::NAMED.iter().find(|r| r.action.power() == Some(p)).map_or("?", |r| r.id);
+                    format!("ran\t{id}\n")
+                }
             });
         }
         if let Some(m) = &a.menu_open {

@@ -2,6 +2,7 @@
 //!
 //! Ids are stable: the pinned and recent lists, learning and `actions.json` store them.
 
+use crate::action::Power;
 use crate::content::{FileKind, Rule, TextForm};
 use crate::search::SEARCH_TEXT_LIMIT;
 
@@ -192,6 +193,25 @@ impl Named {
 
     pub fn from_id(id: &str) -> Option<Named> {
         NAMED.iter().find(|r| r.id == id).map(|r| r.action)
+    }
+
+    /// The system call it makes; `None` for the actions the launcher runs itself or that need a tool.
+    pub fn power(self) -> Option<Power> {
+        match self {
+            Named::Lock => Some(Power::Lock),
+            Named::Sleep => Some(Power::Sleep),
+            Named::SignOut => Some(Power::SignOut),
+            Named::Restart => Some(Power::Restart),
+            Named::ShutDown => Some(Power::ShutDown),
+            Named::ClearUsageHistory | Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker => None,
+        }
+    }
+}
+
+impl NamedRow {
+    /// Its first English lookup name.
+    pub fn english(&self) -> &'static str {
+        self.names.iter().copied().find(|n| n.is_ascii()).expect("every named action has an English name (REQ-308)")
     }
 }
 

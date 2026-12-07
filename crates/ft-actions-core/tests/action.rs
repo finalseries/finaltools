@@ -51,3 +51,69 @@ fn a_web_search_exposes_the_text_it_searches() {
         .collect();
     assert_eq!(queries, ["hello"; 3]);
 }
+
+/// REQ-306: a named action opens no window of its own, so the focus goes back to the window in front at summon.
+#[test]
+fn named_actions_open_no_window() {
+    use ft_actions_core::registry::NAMED;
+    for row in &NAMED {
+        let a = Action::Named(row.action);
+        assert!(!a.opens_window(), "{:?}", row.action);
+        assert_eq!(a.display(), row.display, "the row shows the display name");
+    }
+}
+
+/// REQ-312 to REQ-314: exactly lock, sleep, sign out, restart and shut down reach the system's power calls; clear
+/// usage history and the four tools do not.
+#[test]
+fn only_the_five_have_power() {
+    use ft_actions_core::action::Power;
+    use ft_actions_core::registry::Named;
+    let expected = [
+        (Named::Lock, Some(Power::Lock)),
+        (Named::Sleep, Some(Power::Sleep)),
+        (Named::SignOut, Some(Power::SignOut)),
+        (Named::Restart, Some(Power::Restart)),
+        (Named::ShutDown, Some(Power::ShutDown)),
+        (Named::ClearUsageHistory, None),
+        (Named::WindowInfo, None),
+        (Named::ClipboardHistory, None),
+        (Named::Screenshot, None),
+        (Named::ColorPicker, None),
+    ];
+    for (n, p) in expected {
+        assert_eq!(n.power(), p, "{n:?}");
+    }
+}
+
+/// Sign out, restart and shut down end the session; lock and sleep come back to it.
+#[test]
+fn only_three_end_the_session() {
+    use ft_actions_core::action::Power;
+    let ending: Vec<Power> =
+        [Power::Lock, Power::Sleep, Power::SignOut, Power::Restart, Power::ShutDown].into_iter().filter(|p| p.ends_session()).collect();
+    assert_eq!(ending, [Power::SignOut, Power::Restart, Power::ShutDown]);
+}
+
+/// Every action that ends the session confirms first (REQ-311): a power action without a confirm step comes back
+/// to the session.
+#[test]
+fn every_session_ending_action_confirms_first() {
+    use ft_actions_core::registry::NAMED;
+    for row in &NAMED {
+        if row.action.power().is_some_and(|p| p.ends_session()) {
+            assert!(row.confirm, "{:?}", row.action);
+        }
+    }
+}
+
+/// The second line of a named row matched through its display name: its English name.
+#[test]
+fn every_named_action_has_an_english_name() {
+    use ft_actions_core::registry::Named;
+    let english: Vec<&str> = [Named::Lock, Named::Sleep, Named::SignOut, Named::Restart, Named::ShutDown, Named::ClearUsageHistory]
+        .into_iter()
+        .map(|n| n.row().english())
+        .collect();
+    assert_eq!(english, ["Lock Screen", "Sleep", "Sign Out", "Restart", "Shutdown", "Clear History"]);
+}

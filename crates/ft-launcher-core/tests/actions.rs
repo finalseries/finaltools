@@ -94,7 +94,7 @@ impl H {
 }
 
 fn content(a: &Action) -> &ContentAction {
-    let Action::Content(c) = a;
+    let Action::Content(c) = a else { panic!("{a:?} is not a content action") };
     c
 }
 
