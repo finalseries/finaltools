@@ -140,19 +140,14 @@ impl Store {
         self.write(USER_DATA_FILE, Snapshot::UserData(u.clone()));
     }
 
-    /// Waits until every save made so far is on disk, at most `within`; whether it is. A writer waiting to try a
-    /// failed write again tries at once.
+    /// Waits until every save made so far is on disk, at most `within`; see [`Flusher::flush`].
     pub fn flush(&self, within: Duration) -> bool {
-        let Ok(mut p) = self.shared.pending.lock() else { return false };
-        if p.files.is_empty() && !p.busy {
-            return true;
-        }
-        p.hurry = true;
-        self.shared.wake.notify_one();
-        match self.shared.written.wait_timeout_while(p, within, |p| !p.files.is_empty() || p.busy) {
-            Ok((p, _)) => p.files.is_empty() && !p.busy,
-            Err(_) => false,
-        }
+        self.flusher().flush(within)
+    }
+
+    /// A handle that flushes this store from any thread.
+    pub fn flusher(&self) -> Flusher {
+        Flusher(self.shared.clone())
     }
 
     fn write(&self, name: &'static str, snapshot: Snapshot) {
@@ -182,6 +177,28 @@ impl Drop for Store {
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// Flushes a store from another thread: an action that ends the Windows session waits for the data first (03).
+#[derive(Clone)]
+pub struct Flusher(Arc<Shared>);
+
+impl Flusher {
+    /// Waits until every save made so far is on disk, at most `within`; whether it is. A writer waiting to try a
+    /// failed write again tries at once.
+    pub fn flush(&self, within: Duration) -> bool {
+        let shared = &self.0;
+        let Ok(mut p) = shared.pending.lock() else { return false };
+        if p.files.is_empty() && !p.busy {
+            return true;
+        }
+        p.hurry = true;
+        shared.wake.notify_one();
+        match shared.written.wait_timeout_while(p, within, |p| !p.files.is_empty() || p.busy) {
+            Ok((p, _)) => p.files.is_empty() && !p.busy,
+            Err(_) => false,
         }
     }
 }
