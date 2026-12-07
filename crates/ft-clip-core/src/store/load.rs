@@ -241,7 +241,7 @@ fn take(
     match r {
         Record::Add { id, body, .. } => {
             let text_blob_ok = match body {
-                Body::TextBlob { units } => blobs.get(&BlobName::new(*id, BlobKind::Text)) == Some(&text_blob_len(*units)),
+                Body::TextBlob { units, .. } => blobs.get(&BlobName::new(*id, BlobKind::Text)) == Some(&text_blob_len(*units)),
                 _ => true,
             };
             // A second addition of a held id is a writer's error; the first one stands.

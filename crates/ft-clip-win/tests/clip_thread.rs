@@ -19,7 +19,8 @@ use ft_clip_core::content::{Alpha, Content, ImageBody, TextBody};
 use ft_clip_core::history::{Refusal, Written};
 use ft_clip_core::model::Measure;
 use ft_clip_core::settings::{ClipSettings, TakeMode};
-use ft_clip_win::engine::{attempt_at, Event, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
+use ft_clip_core::search::names::text_row;
+use ft_clip_win::engine::{attempt_at, Event, Preview, RowSummary, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
 use ft_clip_win::{IoHooks, WriteFault};
 use kit::clip::{self, cf, Fmt};
 use kit::*;
@@ -53,6 +54,17 @@ fn next_not_changed(k: &mut Kit) -> Event {
             return e;
         }
     }
+}
+
+/// Flips a byte inside the one blob file holding the text with `piece`, the way CI-09 damages a kept text:
+/// the file stays, with its length, but no longer matches what was kept. Returns the file.
+fn damage_text_file(k: &Kit, piece: &str) -> std::path::PathBuf {
+    let held: Vec<_> = text_found(k.data.path(), piece).into_iter().filter(|p| p.to_string_lossy().contains("blobs")).collect();
+    assert_eq!(held.len(), 1, "the text's own file");
+    let mut b = std::fs::read(&held[0]).unwrap();
+    b[100] ^= 0x20;
+    std::fs::write(&held[0], &b).unwrap();
+    held[0].clone()
 }
 
 fn updates(events: &[Event]) -> Vec<(u32, UpdateOutcome)> {
@@ -746,6 +758,72 @@ isolated! {
         assert_eq!(clip::reading(clip::text).as_deref(), Some("after"));
         assert_eq!(k.zones(), (vec![], vec!["after".to_string()]), "removed from the pinned zone");
         assert!(!held[0].exists(), "its kept text is deleted as a delete deletes it");
+    }
+
+    /// CI-09: a long text whose own file is damaged after the copy stays listed with the summary it had, and
+    /// nothing is removed until a preview or a take finds it (REQ-243).
+    fn ci_09_a_damaged_long_text_keeps_its_summary() {
+        let piece = "长文本 kept in a file of its own ";
+        let long = piece.repeat(400);
+        let mut k = Kit::new();
+        assert!(matches!(k.copy("L", vec![Fmt::Text(long.clone())]), UpdateOutcome::Decided(Decision::Added(_))));
+        k.tick();
+        assert!(matches!(k.copy_text("c"), UpdateOutcome::Decided(Decision::Added(_))));
+        damage_text_file(&k, piece);
+        let units: Vec<u16> = long.encode_utf16().collect();
+        let rows = k.engine().summaries(vec![k.id("L")]);
+        assert!(matches!(&rows[..], [RowSummary::Text(t)] if *t == text_row(&units, &[])), "the summary it had");
+        assert_eq!(k.normal(), strings(&["c", "L"]));
+        assert_eq!(k.readouts().total, 2);
+    }
+
+    /// CI-10 at the engine: the preview finds the damaged text, says so, and the item goes as a delete removes
+    /// it; the clipboard is untouched and the other item previews as before (REQ-243).
+    fn ci_10_a_preview_of_a_damaged_text_removes_it() {
+        let piece = "长文本 kept in a file of its own ";
+        let long = piece.repeat(400);
+        let mut k = Kit::new();
+        assert!(matches!(k.copy("L", vec![Fmt::Text(long)]), UpdateOutcome::Decided(Decision::Added(_))));
+        k.tick();
+        assert!(matches!(k.copy_text("c"), UpdateOutcome::Decided(Decision::Added(_))));
+        let file = damage_text_file(&k, piece);
+        let seq = clip::seq();
+        assert!(matches!(k.engine().preview(k.id("L"), (400, 300)), Preview::Damaged));
+        assert_eq!(k.normal(), strings(&["c"]));
+        assert_eq!(k.readouts().total, 1);
+        assert!(!file.exists(), "its kept text is deleted as a delete deletes it");
+        assert_eq!(clip::seq(), seq, "the clipboard is not touched");
+        assert!(matches!(k.engine().preview(k.id("c"), (400, 300)), Preview::Text { text, .. } if text == "c"));
+        assert_eq!(k.take("c").result, Ok(Written { skipped_paths: 0 }));
+    }
+
+    /// CI-09 and CI-10 across a restart: a long text whose own file was damaged while the program was not
+    /// running is listed after the start with the summary it had, kept in its addition record; a preview, or a
+    /// take, then finds it and removes it (REQ-243).
+    fn ci_09_ci_10_a_long_text_damaged_while_stopped_keeps_its_summary() {
+        let piece = "长文本 damaged while the program was stopped ";
+        let long = piece.repeat(400);
+        let units: Vec<u16> = long.encode_utf16().collect();
+        for by_take in [false, true] {
+            let mut k = Kit::new();
+            assert!(matches!(k.copy("L", vec![Fmt::Text(long.clone())]), UpdateOutcome::Decided(Decision::Added(_))));
+            k.tick();
+            assert!(matches!(k.copy_text("c"), UpdateOutcome::Decided(Decision::Added(_))));
+            k.stop();
+            damage_text_file(&k, piece);
+            k.restart();
+            let rows = k.engine().summaries(vec![k.id("L")]);
+            assert!(matches!(&rows[..], [RowSummary::Text(t)] if *t == text_row(&units, &[])), "the summary it had");
+            assert_eq!(k.normal(), strings(&["c", "L"]));
+            assert_eq!(k.readouts().total, 2);
+            if by_take {
+                assert_eq!(k.take("L").result, Err(Refusal::TextDamaged));
+            } else {
+                assert!(matches!(k.engine().preview(k.id("L"), (400, 300)), Preview::Damaged));
+            }
+            assert_eq!(k.normal(), strings(&["c"]));
+            assert_eq!(k.readouts().total, 1);
+        }
     }
 
     // ---- alpha by REQ-221 (定稿 3) ---------------------------------------------------------------------------

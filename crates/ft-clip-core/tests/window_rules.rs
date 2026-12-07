@@ -165,6 +165,22 @@ fn a_stale_answer_is_ignored() {
 }
 
 #[test]
+fn the_session_says_while_its_rows_wait_for_the_current_answer() {
+    let mut w = five();
+    assert!(!w.s.searching());
+    w.answer = false;
+    w.type_text("e");
+    w.type_text("ep");
+    assert!(w.s.searching());
+    // The earlier query's answer does not end the wait.
+    w.answer_request(0);
+    assert!(w.s.searching());
+    w.answer_request(1);
+    assert!(!w.s.searching());
+    assert_eq!(w.rows(), vec!["epsilon"]);
+}
+
+#[test]
 fn tab_steps_through_the_filters_both_ways() {
     let mut w = five();
     let mut seen = Vec::new();
@@ -271,4 +287,46 @@ fn a_take_of_a_damaged_text_keeps_the_window_and_the_item_leaves_the_list() {
     w.publish();
     assert_eq!(w.rows(), vec!["alpha", "gamma", "delta", "epsilon"]);
     assert_eq!(w.highlighted(), Some((2, "gamma".to_string())));
+}
+
+/// REQ-279, REQ-284: a copy-only take written hides the window with the focus going back, sends no paste, and asks
+/// the window crate to settle the modifiers still held.
+#[test]
+fn a_copy_only_take_hides_and_settles_without_a_paste() {
+    let mut w = five();
+    let from = w.log.len();
+    w.chord(Key::Enter, Mods::SHIFT);
+    let fx = w.log[from..].to_vec();
+    let tail: Vec<&Effect> = fx.iter().skip_while(|e| !matches!(e, Effect::Hide { .. })).collect();
+    assert_eq!(tail, vec![&Effect::Hide { restore_origin: true }, &Effect::Settle]);
+    assert!(!fx.contains(&Effect::Paste));
+}
+
+/// REQ-282: the paste could not be sent, so the user is told to paste by hand; a paste sent says nothing (REQ-283).
+#[test]
+fn a_paste_that_could_not_be_sent_asks_for_a_paste_by_hand() {
+    let mut w = five();
+    w.key(Key::Enter);
+    assert_eq!(w.ev(Event::Pasted { sent: false }), vec![Effect::Notify(Notice::PasteByHand)]);
+    assert!(w.ev(Event::Pasted { sent: true }).is_empty());
+}
+
+/// A take answered after the window was hidden (Esc during the write): nothing is pasted into whatever is in
+/// front now and nothing is hidden again; a refusal is still told.
+#[test]
+fn a_take_answered_after_the_window_was_hidden_pastes_nothing() {
+    let mut w = five();
+    let mut s = Session::new(settings(SummonPosition::PointerMonitor), one_monitor(), None, Box::new(Allow(true)));
+    s.handle(Event::HistoryChanged(w.infos()));
+    s.handle(Event::Hotkey { focused: false, at: AT_0 });
+    let fx = s.handle(Event::Key { key: Key::Enter, mods: Mods::NONE, composing: false });
+    assert!(fx.iter().any(|e| matches!(e, Effect::Take { .. })), "{fx:?}");
+    s.handle(Event::Key { key: Key::Escape, mods: Mods::NONE, composing: false });
+    assert!(!s.visible());
+    assert!(s.handle(Event::TakeDone(Ok(ft_clip_core::history::Written { skipped_paths: 0 }))).is_empty());
+    // A second take, refused after the hide: told, nothing else.
+    s.handle(Event::Hotkey { focused: false, at: AT_0 });
+    s.handle(Event::Key { key: Key::Enter, mods: Mods::NONE, composing: false });
+    s.handle(Event::Replaced);
+    assert_eq!(s.handle(Event::TakeDone(Err(Refusal::ClipboardBusy))), vec![Effect::Notify(Notice::Refused(Refusal::ClipboardBusy))]);
 }

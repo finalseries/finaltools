@@ -179,6 +179,9 @@ pub enum Notice {
     Refused(Refusal),
     /// A file take left out paths that are gone (REQ-245).
     SkippedPaths(u32),
+    /// A paste could not be sent because the focus did not go back to the original window, or there was none: the
+    /// content is on the clipboard, to be pasted by hand (REQ-282).
+    PasteByHand,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -214,6 +217,9 @@ pub enum Event {
     Found { generation: u64, hits: Vec<Hit> },
     /// The outcome of the take last requested.
     TakeDone(Result<Written, Refusal>),
+    /// What became of the paste after a take: `sent` when the original window had the foreground and got one paste
+    /// chord (REQ-280, REQ-283); otherwise no input was sent (REQ-282).
+    Pasted { sent: bool },
     /// A pin, unpin, delete or clear did not happen, or the preview found a text damaged and the engine removed
     /// it (REQ-243).
     Refused(Refusal),
@@ -234,8 +240,12 @@ pub enum Effect {
     Search(Request),
     /// Put this item on the clipboard (REQ-279 to REQ-281); answered by [`Event::TakeDone`].
     Take { id: ItemId, mode: TakeMode },
-    /// After a take written in paste mode: one paste to the original window (REQ-280, REQ-284).
+    /// After a take written in paste mode: one paste to the original window (REQ-280, REQ-284); answered by
+    /// [`Event::Pasted`].
     Paste,
+    /// After a take written in copy-only mode: no paste, and a modifier the user still holds triggers nothing in the
+    /// original window when released (REQ-279, REQ-284).
+    Settle,
     Pin(ItemId),
     Unpin(ItemId),
     Delete(ItemId),
@@ -307,6 +317,12 @@ impl Session {
     pub fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
     }
+    /// Whether the rows wait for the answer to the box's current query (REQ-272): until it comes, they are the
+    /// previous query's.
+    pub fn searching(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn layout(&self) -> Option<Layout> {
         self.placement.as_ref().map(layout::layout)
     }
@@ -441,11 +457,12 @@ impl Session {
             Event::TakeDone(result) => {
                 if let Some(mode) = self.taking.take() {
                     match result {
+                        // Hidden meanwhile (Esc, the other mode, another window activated): the content is on the
+                        // clipboard and nothing is pasted into whatever is in front now (REQ-282).
+                        Ok(_) if !self.visible => {}
                         Ok(written) => {
                             self.hide(true, &mut out);
-                            if mode == TakeMode::Paste {
-                                out.push(Effect::Paste);
-                            }
+                            out.push(if mode == TakeMode::Paste { Effect::Paste } else { Effect::Settle });
                             if written.skipped_paths > 0 {
                                 out.push(Effect::Notify(Notice::SkippedPaths(written.skipped_paths)));
                             }
@@ -453,6 +470,11 @@ impl Session {
                         // The window stays; the item is unchanged (REQ-243, REQ-245, REQ-286).
                         Err(refusal) => out.push(Effect::Notify(Notice::Refused(refusal))),
                     }
+                }
+            }
+            Event::Pasted { sent } => {
+                if !sent {
+                    out.push(Effect::Notify(Notice::PasteByHand));
                 }
             }
             Event::Refused(refusal) => out.push(Effect::Notify(Notice::Refused(refusal))),

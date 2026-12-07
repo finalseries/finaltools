@@ -5,9 +5,18 @@
 //! Content is never logged: the log lines of this crate carry sequence numbers, ids, kinds, sizes, durations and
 //! error codes only (REQ-299).
 
+// The diagnostic trace of the paste, in test builds only: `diag` is switched on by ft-launcher-win's
+// `desktop-tests` feature; without it the empty stand-in is compiled instead, so no release build contains it.
+#[cfg(feature = "diag")]
+pub mod diag;
+#[cfg(not(feature = "diag"))]
+#[path = "diag_off.rs"]
+mod diag;
 pub mod engine;
 mod io;
 mod paths;
+pub mod ops;
+pub mod paste;
 mod source;
 pub mod store;
 mod sys;

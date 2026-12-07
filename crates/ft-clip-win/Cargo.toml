@@ -7,6 +7,11 @@ license.workspace = true
 publish = false
 description = "Windows adapters of the clipboard history: the store on real files, the clipboard thread and the engine thread."
 
+[features]
+# The diagnostic trace of the paste (src/diag.rs): test builds only, switched on through ft-launcher-win's
+# `desktop-tests`. Release builds compile the empty stand-in instead.
+diag = []
+
 [dependencies]
 ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
@@ -26,6 +31,7 @@ features = [
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]

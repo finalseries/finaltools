@@ -153,7 +153,7 @@ impl Where {
     fn of(body: &Body, measure: Measure) -> Where {
         match (body, measure) {
             (Body::Text(_), _) => Where::InlineText,
-            (Body::TextBlob { units }, _) => Where::TextBlob { units: *units },
+            (Body::TextBlob { units, .. }, _) => Where::TextBlob { units: *units },
             (Body::ImageBlob, Measure::Image { width, height }) => Where::Image { width, height },
             (Body::ImageBlob, _) => Where::Image { width: 0, height: 0 },
             (Body::Paths(_), _) => Where::Paths,

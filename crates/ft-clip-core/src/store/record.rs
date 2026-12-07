@@ -13,6 +13,7 @@ use ft_common::placement::PointPx;
 use crate::content::{Content, FilePath, FilesBody, PathKind, TextBody, TextShape};
 use crate::history::{Change, Op};
 use crate::model::{ContentHash, ItemId, Kind, Measure, SourceId, Time};
+use crate::search::names::{text_row, SUMMARY_UNITS};
 use crate::store::bytes::{len32, put_i32, put_i64, put_u32, put_u64, Cursor};
 
 /// The largest text kept in the log itself: 8 KiB of UTF-16LE, 4,096 code units. A longer one is kept in
@@ -110,13 +111,32 @@ impl Cause {
     }
 }
 
+/// A long text's row summary (REQ-260), kept in its addition record so that it is written with the item, goes
+/// with it, and outlives damage to the blob (REQ-243). It implements no `Debug`, since it is content (REQ-299).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TextSummary {
+    /// At most [`SUMMARY_UNITS`] UTF-16 code units, as [`text_row`] gives it.
+    pub text: String,
+    /// The text goes on after the summary.
+    pub cut_after: bool,
+}
+
+impl TextSummary {
+    /// The summary of a text, as its row shows it.
+    pub fn of(units: &[u16]) -> TextSummary {
+        let row = text_row(units, &[]);
+        TextSummary { text: row.text, cut_after: row.cut_after }
+    }
+}
+
 /// Where an added item's content is.
 #[derive(Clone)]
 pub enum Body {
     /// In the record, at most [`INLINE_TEXT_BYTES`].
     Text(TextBody),
-    /// In `blobs\<id>.txt`, `units` UTF-16 code units long. The record's digest checks it.
-    TextBlob { units: u32 },
+    /// In `blobs\<id>.txt`, `units` UTF-16 code units long. The record's digest checks it. `summary` is `None`
+    /// in an addition written before summaries were kept.
+    TextBlob { units: u32, summary: Option<TextSummary> },
     /// In `blobs\<id>.px`.
     ImageBlob,
     /// In the record.
@@ -146,7 +166,7 @@ impl PartialEq for Body {
     fn eq(&self, other: &Body) -> bool {
         match (self, other) {
             (Body::Text(a), Body::Text(b)) => a.units() == b.units(),
-            (Body::TextBlob { units: a }, Body::TextBlob { units: b }) => a == b,
+            (Body::TextBlob { units: a, summary: x }, Body::TextBlob { units: b, summary: y }) => a == b && x == y,
             (Body::ImageBlob, Body::ImageBlob) => true,
             (Body::Paths(a), Body::Paths(b)) => same_paths(a, b),
             _ => false,
@@ -215,6 +235,8 @@ const BODY_TEXT: u8 = 1;
 const BODY_TEXT_BLOB: u8 = 2;
 const BODY_IMAGE_BLOB: u8 = 3;
 const BODY_PATHS: u8 = 4;
+/// A text blob with its row summary; [`BODY_TEXT_BLOB`] is one written before summaries were kept.
+const BODY_TEXT_BLOB_SUMMARY: u8 = 5;
 
 impl Record {
     /// The record that keeps `change`. `content` is the new item's content for an addition and the new file
@@ -230,7 +252,7 @@ impl Record {
                 }
                 let body = match content {
                     Content::Text(t) if t.units().len() * 2 <= INLINE_TEXT_BYTES => Body::Text(t.clone()),
-                    Content::Text(t) => Body::TextBlob { units: len32(t.units().len()).ok_or(Mismatch)? },
+                    Content::Text(t) => Body::TextBlob { units: len32(t.units().len()).ok_or(Mismatch)?, summary: Some(TextSummary::of(t.units())) },
                     Content::Image(_) => Body::ImageBlob,
                     Content::Files(f) => Body::Paths(f.clone()),
                 };
@@ -332,9 +354,15 @@ impl Record {
                             out.extend_from_slice(&u.to_le_bytes());
                         }
                     }
-                    Body::TextBlob { units } => {
+                    Body::TextBlob { units, summary: None } => {
                         out.push(BODY_TEXT_BLOB);
                         put_u32(&mut out, *units);
+                    }
+                    Body::TextBlob { units, summary: Some(s) } => {
+                        out.push(BODY_TEXT_BLOB_SUMMARY);
+                        put_u32(&mut out, *units);
+                        out.push(u8::from(s.cut_after));
+                        put_str(&mut out, &s.text)?;
                     }
                     Body::ImageBlob => out.push(BODY_IMAGE_BLOB),
                     Body::Paths(p) => {
@@ -415,7 +443,20 @@ fn decode_in(kind: RecordKind, header_id: u64, c: &mut Cursor<'_>) -> Option<Rec
                     if !matches!(measure, Measure::Text { .. }) {
                         return None;
                     }
-                    Body::TextBlob { units }
+                    Body::TextBlob { units, summary: None }
+                }
+                BODY_TEXT_BLOB_SUMMARY => {
+                    let units = c.u32()?;
+                    let cut_after = match c.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    };
+                    let text = get_str(c)?;
+                    if !matches!(measure, Measure::Text { .. }) || text.encode_utf16().count() > SUMMARY_UNITS {
+                        return None;
+                    }
+                    Body::TextBlob { units, summary: Some(TextSummary { text, cut_after }) }
                 }
                 BODY_IMAGE_BLOB => {
                     if !matches!(measure, Measure::Image { .. }) {

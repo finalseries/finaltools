@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ft_clip_core::content::PathKind;
+use ft_clip_core::history::{Readouts, Refusal};
 use ft_clip_core::model::{Entry, ItemId, Kind, Measure, SourceId, Time, Zone};
 use ft_clip_core::search::{Caps, Cost, FastIndex, NameSource};
 use ft_clip_core::search::names::RowText;
@@ -87,6 +88,8 @@ pub struct HistoryMode {
     pub retired: Vec<JoinHandle<()>>,
     /// Test builds only: the next loss of activation does not hide the window (CW-12's scene).
     pub hold: bool,
+    /// REQ-298's readouts as of the last read.
+    pub readouts: Readouts,
 }
 
 impl HistoryMode {
@@ -102,6 +105,7 @@ impl HistoryMode {
             worker: None,
             retired: Vec::new(),
             hold: false,
+            readouts: Readouts::default(),
         }
     }
 
@@ -109,6 +113,7 @@ impl HistoryMode {
     pub fn load(&mut self) -> Vec<ItemInfo> {
         let Some(engine) = &self.engine else { return Vec::new() };
         let snap = engine.snapshot();
+        self.readouts = snap.readouts;
         self.entries = snap.pinned.iter().chain(&snap.normal).map(|e| (e.id(), e.clone())).collect();
         self.items = snap
             .pinned
@@ -237,10 +242,20 @@ impl HistoryMode {
         parts.join("  ·  ")
     }
 
-    /// The worker's preview of `id`: shown when it is still the item the preview wants.
-    pub fn preview_read(&mut self, id: ItemId, preview: Preview) {
-        if self.preview.as_ref().map(|(p, _)| *p) != Some(id) {
-            return;
+    /// The worker's preview of `id`: shown when it is still the item the preview wants. True when the preview
+    /// found a text damaged: the engine has removed it, and the user is to be told (REQ-243), even when the list
+    /// has already followed the removal and the preview wants another item.
+    pub fn preview_read(&mut self, id: ItemId, preview: Preview) -> bool {
+        let wanted = self.preview.as_ref().map(|(p, _)| *p) == Some(id);
+        if matches!(preview, Preview::Damaged) {
+            if wanted {
+                self.preview = None;
+            }
+            self.summaries.remove(&id);
+            return true;
+        }
+        if !wanted {
+            return false;
         }
         let mut info = self.info(id);
         let kind = self.entries.get(&id).map(|e| e.kind());
@@ -269,9 +284,24 @@ impl HistoryMode {
                 }
                 Doc::Lines { info, body, pieces, first: 0, offset: 0.0 }
             }
-            Preview::Unavailable => Doc::Unavailable { info, text: if kind == Some(Kind::Image) { "图片不可用" } else { "内容不可用" } },
+            Preview::Unavailable => {
+                // The row read again: an image found damaged here shows 图片不可用 in its row too (REQ-243).
+                self.summaries.remove(&id);
+                Doc::Unavailable { info, text: if kind == Some(Kind::Image) { "图片不可用" } else { "内容不可用" } }
+            }
+            // Handled above.
+            Preview::Damaged => return true,
         };
         self.preview = Some((id, doc));
+        false
+    }
+
+    /// A take of `id` was refused for `refusal`. A picture found unavailable by the take's check shows the
+    /// placeholder in its row at once, as a preview that finds it does (REQ-243).
+    pub fn take_refused(&mut self, id: ItemId, refusal: Refusal) {
+        if refusal == Refusal::ImageUnavailable {
+            self.summaries.remove(&id);
+        }
     }
 
     /// Scrolls the text or path list of the preview by `delta` DIP (down when positive), never before the first
@@ -385,10 +415,13 @@ impl HistoryMode {
         let view = self.session.view().clone();
         let filter = format!("{:?}", view.filter);
         out.push_str(&format!("htext\t{}\n", self.session.text()));
+        out.push_str(&format!("hsearching\t{}\n", u8::from(self.session.searching())));
         out.push_str(&format!("hfilter\t{filter}\n"));
         out.push_str(&format!("hselected\t{}\n", view.selected.map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("htop\t{}\n", view.top));
         out.push_str(&format!("hstatus\t{}\n", view.status.map_or("-", status_text)));
+        let r = self.readouts;
+        out.push_str(&format!("hreadouts\t{}\t{}\t{}\t{}\t{}\n", r.total, r.text, r.image, r.files, r.pinned));
         if let Some(p) = self.session.placement() {
             out.push_str(&format!(
                 "hplace\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -431,6 +464,12 @@ impl HistoryMode {
                     Doc::Unavailable { text, .. } => format!("unavailable\t{text}"),
                 };
                 out.push_str(&format!("hpreview\t{}\t{}\t{what}\n", id.0, doc.info()));
+                if let Doc::Lines { body, pieces, first, .. } = doc {
+                    // Where the view of a long preview is: its first piece, the number of pieces, and the last
+                    // piece's length in code units (CG-01 scrolls to the end).
+                    let last = pieces.last().map_or(0, |r| body[r.clone()].encode_utf16().count());
+                    out.push_str(&format!("hscroll\t{first}\t{}\t{last}\n", pieces.len()));
+                }
             }
         }
         out
@@ -819,5 +858,43 @@ mod tests {
         let all = "y".repeat(2 * PIECE_UNITS + 1);
         let n: Vec<usize> = pieces(&all).into_iter().map(|r| r.len()).collect();
         assert_eq!(n, vec![PIECE_UNITS, PIECE_UNITS, 1]);
+    }
+
+    struct Allow;
+    impl ft_common::summon::SummonGate for Allow {
+        fn allows_summon(&self) -> bool {
+            true
+        }
+    }
+
+    /// REQ-243, CI-10: a text the preview found damaged is told to the user even when the list has already
+    /// followed its removal and the preview waits for another item; that item's preview is kept.
+    #[test]
+    fn req_243_a_damaged_text_is_told_even_after_the_list_moved_on() {
+        let settings = ft_clip_core::session::Settings {
+            take: ft_clip_core::settings::TakeMode::Paste,
+            position: ft_common::summon::SummonPosition::PointerMonitor,
+            hotkey: ft_common::summon::Hotkey::DEFAULT,
+        };
+        let mut h = HistoryMode::new(Session::new(settings, Vec::new(), None, Box::new(Allow)), None);
+        let (damaged, next) = (ItemId(1), ItemId(2));
+        h.preview = Some((next, Doc::Waiting { info: String::new() }));
+        assert!(h.preview_read(damaged, Preview::Damaged), "the notice is due");
+        assert!(matches!(h.preview, Some((id, Doc::Waiting { .. })) if id == next), "the other item's preview stays");
+        // The answer for the item the preview wants clears it.
+        assert!(h.preview_read(next, Preview::Damaged));
+        assert!(h.preview.is_none());
+        // A picture refused by a take shows the placeholder at once: its summary is read again (REQ-243).
+        let row = || Summary::Text(RowText { text: "x".into(), marks: Vec::new(), cut_before: false, cut_after: false });
+        h.summaries.insert(damaged, row());
+        h.summaries.insert(next, row());
+        h.take_refused(damaged, Refusal::ClipboardBusy);
+        assert!(h.summaries.contains_key(&damaged), "another refusal keeps the row");
+        h.take_refused(damaged, Refusal::ImageUnavailable);
+        assert!(!h.summaries.contains_key(&damaged) && h.summaries.contains_key(&next));
+        // Any other stale answer is dropped.
+        h.preview = Some((next, Doc::Waiting { info: String::new() }));
+        assert!(!h.preview_read(damaged, Preview::Unavailable));
+        assert!(matches!(h.preview, Some((_, Doc::Waiting { .. }))));
     }
 }

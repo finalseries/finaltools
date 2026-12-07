@@ -17,8 +17,8 @@ ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 [features]
 # Test-only switches: no input method on the input boxes, a state file for the desktop tests, and the memory
 # probe. The OLE bindings let the desktop tests read the file manager's selection; the memory and tool-help
-# bindings serve the probe. Release builds compile none of them.
-desktop-tests = ["windows/Win32_System_Ole", "windows/Win32_System_Memory", "windows/Win32_System_Diagnostics_ToolHelp"]
+# bindings serve the probe; `ft-clip-win/diag` is the paste's diagnostic trace. Release builds compile none of them.
+desktop-tests = ["windows/Win32_System_Ole", "windows/Win32_System_Memory", "windows/Win32_System_Diagnostics_ToolHelp", "ft-clip-win/diag"]
 
 [dependencies.windows]
 version = "0.101"
