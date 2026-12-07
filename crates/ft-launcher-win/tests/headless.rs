@@ -553,3 +553,51 @@ fn an_action_outcome_is_kept_when_its_message_cannot_be_posted() {
     assert_eq!(mailbox.drain(), vec![(3, Outcome::Failed(Failure::Missing))]);
     assert!(mailbox.drain().is_empty());
 }
+
+/// 03's sign out, restart and shut down wait for the data to be on disk: a flush returns once every save made
+/// before it is written, and at once when nothing waits.
+#[test]
+fn flush_returns_once_pending_saves_are_written() {
+    let t = Temp::new("flush");
+    let store = Store::open(&t.0).unwrap();
+    assert!(store.flush(Duration::ZERO), "nothing waits");
+    let mut user = UserData::default();
+    user.pinned.push(ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::Lock));
+    store.save_user_data(&user);
+    store.save_settings(&Settings { recents_limit: 4, ..Settings::default() });
+    assert!(store.flush(Duration::from_secs(2)));
+    let disk = Store::open(&t.0).unwrap();
+    assert_eq!(disk.load_user_data(), user, "on disk when the flush returned");
+    assert_eq!(disk.load_settings().recents_limit, 4);
+}
+
+/// A writer waiting to try a failed write again is woken by a flush instead of waiting out its back-off.
+#[test]
+fn flush_wakes_a_writer_in_back_off() {
+    let t = Temp::new("flush-backoff");
+    let store = Store::open(&t.0).unwrap();
+    // A folder where the file goes: the replace fails until it is removed.
+    let block = t.dir(USER_DATA_FILE);
+    let user = UserData { pinned: vec![ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::Sleep)], ..UserData::default() };
+    store.save_user_data(&user);
+    // Tries at 0 s and 1 s fail; the next would come at 3 s.
+    std::thread::sleep(Duration::from_millis(1_400));
+    std::fs::remove_dir(&block).unwrap();
+    let start = Instant::now();
+    assert!(store.flush(Duration::from_secs(1)), "the writer was woken");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(Store::open(&t.0).unwrap().load_user_data(), user);
+}
+
+/// A write that keeps failing makes the flush give up when its time is out, not before, not long after.
+#[test]
+fn flush_gives_up_after_its_time() {
+    let t = Temp::new("flush-fails");
+    let store = Store::open(&t.0).unwrap();
+    let _block = t.dir(USER_DATA_FILE);
+    store.save_user_data(&UserData::default());
+    let start = Instant::now();
+    assert!(!store.flush(Duration::from_millis(300)));
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(2), "{took:?}");
+}

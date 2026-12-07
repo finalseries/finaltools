@@ -57,11 +57,17 @@ struct Pending {
     /// set aside under another name, so data that could not be read is never replaced.
     protect: BTreeSet<&'static str>,
     stop: bool,
+    /// The writer holds a batch it has not finished.
+    busy: bool,
+    /// A flush waits: a writer in back-off tries again now.
+    hurry: bool,
 }
 
 struct Shared {
     pending: Mutex<Pending>,
     wake: Condvar,
+    /// Signalled whenever the writer finishes a batch.
+    written: Condvar,
 }
 
 /// After a failed write, the writer tries again after this long, doubling up to `RETRY_MAX`.
@@ -77,7 +83,7 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Store> {
         std::fs::create_dir_all(dir)?;
-        let shared = Arc::new(Shared { pending: Mutex::new(Pending::default()), wake: Condvar::new() });
+        let shared = Arc::new(Shared { pending: Mutex::new(Pending::default()), wake: Condvar::new(), written: Condvar::new() });
         let inner = shared.clone();
         let folder = dir.to_path_buf();
         let thread = std::thread::Builder::new().name("writer".into()).spawn(move || writer(&folder, &inner))?;
@@ -132,6 +138,21 @@ impl Store {
 
     pub fn save_user_data(&self, u: &UserData) {
         self.write(USER_DATA_FILE, Snapshot::UserData(u.clone()));
+    }
+
+    /// Waits until every save made so far is on disk, at most `within`; whether it is. A writer waiting to try a
+    /// failed write again tries at once.
+    pub fn flush(&self, within: Duration) -> bool {
+        let Ok(mut p) = self.shared.pending.lock() else { return false };
+        if p.files.is_empty() && !p.busy {
+            return true;
+        }
+        p.hurry = true;
+        self.shared.wake.notify_one();
+        match self.shared.written.wait_timeout_while(p, within, |p| !p.files.is_empty() || p.busy) {
+            Ok((p, _)) => p.files.is_empty() && !p.busy,
+            Err(_) => false,
+        }
     }
 
     fn write(&self, name: &'static str, snapshot: Snapshot) {
@@ -189,6 +210,8 @@ fn writer(dir: &Path, shared: &Shared) {
                     Err(_) => return,
                 };
             }
+            p.busy = true;
+            p.hurry = false;
             (std::mem::take(&mut p.files), p.protect.clone(), p.stop)
         };
         let mut failed = Vec::new();
@@ -211,6 +234,8 @@ fn writer(dir: &Path, shared: &Shared) {
                 // A newer snapshot saved meanwhile wins.
                 p.files.entry(name).or_insert(snapshot);
             }
+            p.busy = false;
+            shared.written.notify_all();
         }
         if stop {
             if !failed.is_empty() {
@@ -235,8 +260,8 @@ fn writer(dir: &Path, shared: &Shared) {
             let wait = retry.map_or(RETRY_FIRST, |r| (r * 2).min(RETRY_MAX));
             retry = Some(wait);
             if let Ok(p) = shared.pending.lock() {
-                // Wakes early only to stop; a save made meanwhile is written with the retry.
-                let _ = shared.wake.wait_timeout_while(p, wait, |p| !p.stop);
+                // Wakes early only to stop or for a flush; a save made meanwhile is written with the retry.
+                let _ = shared.wake.wait_timeout_while(p, wait, |p| !p.stop && !p.hurry);
             }
         }
     }
