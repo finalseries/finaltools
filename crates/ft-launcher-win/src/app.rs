@@ -3061,7 +3061,8 @@ fn write_test_state() {
                 Choice::Cancel => "cancel",
                 Choice::Proceed => "proceed",
             };
-            out.push_str(&format!("confirm\t{}\t{choice}\n", c.action.row().id));
+            let shown = if a.session.confirm_unshown().is_some() { "unshown" } else { "shown" };
+            out.push_str(&format!("confirm\t{}\t{choice}\t{shown}\n", c.action.row().id));
         }
         if let Some(m) = &a.menu_open {
             out.push_str(&format!("menu\t{}\n", m.join("\t")));

@@ -1194,6 +1194,8 @@ pub struct State {
     pub build: Option<String>,
     /// 03: the confirm step while it shows: the action's id and the selected choice (`cancel` or `proceed`).
     pub confirm: Option<(String, String)>,
+    /// 03: the confirm step was reported on the screen: input made after this chooses (REQ-311).
+    pub step_shown: bool,
     /// 03: every power action the test build recorded instead of running it, by id, oldest first.
     pub ran: Vec<String>,
     /// 03: the kind of every line of the view in order (`header`, `status`, `row` or `action`), from the first.
@@ -1289,7 +1291,10 @@ fn parse(text: &str) -> Option<State> {
             "opened" => s.opened.push(f[1..].join("	")),
             "explorer" => s.explorer.push(f[1..].join("	")),
             "build" => s.build = f.get(1).map(|x| x.to_string()),
-            "confirm" => s.confirm = f.get(2).map(|c| (f[1].to_string(), c.to_string())),
+            "confirm" => {
+                s.confirm = f.get(2).map(|c| (f[1].to_string(), c.to_string()));
+                s.step_shown = f.get(3) == Some(&"shown");
+            }
             "ran" => s.ran.push(f[1..].join("\t")),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
@@ -1379,6 +1384,14 @@ launcher log:
     /// Waits until the window is shown and the reported state passes `pred`.
     pub fn wait_shown(&self, what: &str, pred: impl Fn(&State) -> bool) -> State {
         self.wait(what, |s| self.shown() && pred(s))
+    }
+
+    /// Waits until a confirm step is reported on the screen, then 50 ms more: input made in the same tick of the
+    /// message clock as that report cannot be ordered against it and chooses nothing (03's REQ-311).
+    pub fn wait_step(&self, what: &str) -> State {
+        let s = self.wait_shown(what, |s| s.confirm.is_some() && s.step_shown);
+        std::thread::sleep(Duration::from_millis(50));
+        s
     }
 
     /// Waits until the window is hidden, from the window itself.

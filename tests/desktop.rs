@@ -3281,7 +3281,7 @@ mod named_actions {
         l.summon();
         l.search("关机");
         press(VK_RETURN);
-        let s = l.wait_shown("K-02: the step", |s| s.confirm.is_some());
+        let s = l.wait_step("K-02: the step");
         assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-02: Cancel selected");
         assert!(s.ran.is_empty());
         press(VK_ESCAPE);
@@ -3302,7 +3302,7 @@ mod named_actions {
         l.summon();
         l.search("关机");
         hold(VK_RETURN, Duration::from_secs(2));
-        let s = l.wait_shown("K-03: the step", |s| s.confirm.is_some());
+        let s = l.wait_step("K-03: the step");
         assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-03: still on Cancel");
         std::thread::sleep(Duration::from_millis(500));
         let s = l.state();
@@ -3324,7 +3324,7 @@ mod named_actions {
         assert_eq!(named(&s), [("Pinned", "restart")], "K-04");
         assert_eq!(s.pick, Some(("action".to_string(), 0)));
         press(VK_RETURN);
-        let s = l.wait_shown("K-04: the step", |s| s.confirm.is_some());
+        let s = l.wait_step("K-04: the step");
         assert_eq!(s.confirm, Some(("restart".to_string(), "cancel".to_string())));
         assert!(s.ran.is_empty(), "K-04: not before the confirm");
         press(VK_DOWN);
@@ -3351,7 +3351,7 @@ mod named_actions {
         assert_eq!(items, ["固定"], "a named row's menu");
         l.wait_shown("pinned", |s| s.menu.is_none());
         press(VK_RETURN);
-        let s = l.wait_shown("K-05: the step", |s| s.confirm.is_some());
+        let s = l.wait_step("K-05: the step");
         assert_eq!(s.confirm, Some(("sign-out".to_string(), "cancel".to_string())));
         assert!(s.ran.is_empty(), "K-05: not before the confirm");
         press(VK_DOWN);
@@ -3413,7 +3413,7 @@ mod named_actions {
         l.wait_shown("锁屏 recent", |s| named(s).contains(&("Recent", "lock")));
         l.search("清空使用历史");
         press(VK_RETURN);
-        let s = l.wait_shown("the step", |s| s.confirm.is_some());
+        let s = l.wait_step("the step");
         assert_eq!(s.confirm, Some(("clear-usage-history".to_string(), "cancel".to_string())));
         press(VK_DOWN);
         press(VK_RETURN);
@@ -3435,7 +3435,7 @@ mod named_actions {
         let _desk = Desk::new();
         l.summon();
         press(VK_RETURN);
-        l.wait_shown("the step", |s| s.confirm.is_some());
+        l.wait_step("the step");
         press(VK_DOWN);
         l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
         hotkey();
@@ -3443,7 +3443,7 @@ mod named_actions {
         let s = l.summon();
         assert_eq!(s.confirm, None, "SAFE-301: the step is void");
         press(VK_RETURN);
-        let s = l.wait_shown("a new step", |s| s.confirm.is_some());
+        let s = l.wait_step("a new step");
         assert_eq!(s.confirm, Some(("restart".to_string(), "cancel".to_string())), "SAFE-301: from Cancel again");
         press(VK_RETURN);
         let s = l.wait_shown("Enter on Cancel closes it", |s| s.confirm.is_none());
@@ -3470,14 +3470,14 @@ mod named_actions {
         assert!(l.shown());
         l.search("关机");
         press(VK_RETURN);
-        l.wait_shown("the step", |s| s.confirm.is_some());
+        l.wait_step("the step");
         std::thread::sleep(double_click_time() + Duration::from_millis(200));
         // SAFETY: plain query on the launcher's window.
         let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
         click_client(l.hwnd, dpi.px(8), dpi.px(28), false);
         l.wait_shown("a press on the input row voids the step", |s| s.confirm.is_none());
         press(VK_RETURN);
-        l.wait_shown("the step again", |s| s.confirm.is_some());
+        l.wait_step("the step again");
         press(VK_DOWN);
         l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
         assert!(l.state().ran.is_empty());
