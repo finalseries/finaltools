@@ -11,7 +11,8 @@ pub struct FileRef {
     pub is_dir: bool,
 }
 
-/// 附带内容: shown as a chip in the input (REQ-325, REQ-328).
+/// 附带内容: shown as a chip in the input (REQ-325, REQ-328). `Files` with an empty list counts as nothing
+/// attached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attached {
     Text(String),
@@ -87,6 +88,11 @@ pub(crate) enum Selected<'a> {
 }
 
 impl Context<'_> {
+    /// What is attached. An empty list of files is nothing attached.
+    pub(crate) fn attachment(&self) -> Option<&Attached> {
+        self.attached.filter(|a| !matches!(a, Attached::Files(files) if files.is_empty()))
+    }
+
     /// The typed text trimmed, or `None` when nothing but white space was typed.
     pub(crate) fn query(&self) -> Option<&str> {
         non_empty(self.typed.trim())
@@ -95,7 +101,7 @@ impl Context<'_> {
     /// REQ-309: attached files silence text rules; attached text replaces the typed text; window rules hold
     /// only with nothing attached.
     pub(crate) fn facts(&self) -> Facts<'_> {
-        match self.attached {
+        match self.attachment() {
             Some(Attached::Files(files)) => Facts { files: Some(files), ..Facts::default() },
             Some(Attached::Text(text)) => Facts { text: non_empty(text.trim()), ..Facts::default() },
             None => Facts { text: self.query(), files: None, window: self.window },

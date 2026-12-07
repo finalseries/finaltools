@@ -119,7 +119,8 @@ pub struct ContentRow {
     pub id: &'static str,
     /// For web search, the switch's label; each engine's action shows as 用〈名称〉搜索.
     pub display: &'static str,
-    /// Lookup names, the display name first. A web search action is also found by its engine's name and host.
+    /// Lookup names, the display name first. A web search action is also found by its engine's name and its
+    /// template's lookup name.
     pub names: &'static [&'static str],
     /// The action appears when any one holds.
     pub rules: &'static [Rule],

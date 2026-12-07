@@ -159,8 +159,22 @@ fn joining_quotes_only_what_needs_it() {
 #[test]
 fn req_333_a_custom_command_with_a_line_break_is_refused() {
     for brk in ['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
-        for line in [format!("term.exe --cwd{brk}{{path}}"), format!("term.exe {{path}}{brk}"), format!("{brk}term.exe {{path}}")] {
+        let lines = [
+            format!("term.exe --cwd{brk}{{path}}"),
+            format!("term.exe {{path}}{brk}"),
+            format!("{brk}term.exe {{path}}"),
+        ];
+        for line in lines {
             assert_eq!(CustomCommand::parse(&line), Err(CommandError::LineBreak), "{line:?}");
         }
     }
+}
+
+/// An empty program is written as `""`, so the first argument stays an argument.
+#[test]
+fn joining_an_empty_program_keeps_the_arguments_in_place() {
+    let args = strings(&["a", "b c"]);
+    let line = join_command_line("", &args);
+    assert_eq!(line, r#""" a "b c""#);
+    assert_eq!(split_command_line(&line), strings(&["", "a", "b c"]));
 }

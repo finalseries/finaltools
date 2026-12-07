@@ -163,3 +163,27 @@ fn req_324_a_dot_segment_in_the_path_gives_no_address() {
         assert_eq!(Template::parse(template).unwrap().url_for(text).as_deref(), url, "{template} {text:?}");
     }
 }
+
+/// K-12: the template's host without one leading `www.` label and without its last label, with no list of
+/// public suffixes; a host of one label and an IPv4 address stay whole (the operator's decision of
+/// 2026-12-07).
+#[test]
+fn k12_the_lookup_name_of_a_template() {
+    let cases = [
+        ("https://www.bing.com/search?q={q}", "bing"),
+        ("https://www.google.com/search?q={q}", "google"),
+        ("https://www.baidu.com/s?wd={q}", "baidu"),
+        ("https://duckduckgo.com/?q={q}", "duckduckgo"),
+        ("https://search.example.org/?q={q}", "search.example"),
+        ("https://www.google.co.uk/search?q={q}", "google.co"),
+        ("https://WWW.Bing.com/search?q={q}", "Bing"),
+        ("https://www.www.example.com/?q={q}", "www.example"),
+        ("http://localhost:8080/?q={q}", "localhost"),
+        ("http://192.168.1.1/s?q={q}", "192.168.1.1"),
+        ("https://user@search.example.org:8443/?q={q}", "search.example"),
+        ("https://en.wikipedia.org/wiki/Special:Search/{q}", "en.wikipedia"),
+    ];
+    for (template, lookup) in cases {
+        assert_eq!(Template::parse(template).unwrap().lookup_name(), lookup, "{template}");
+    }
+}

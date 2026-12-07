@@ -258,9 +258,13 @@ pub fn split_command_line(line: &str) -> Vec<String> {
 /// The command line that makes a Windows program read back exactly `program` and `args` (the inverse of
 /// [`split_command_line`]). An argument is quoted when it is empty or holds white space or `"`; inside quotes,
 /// backslashes before a `"` or before the closing quote are doubled and each `"` is escaped. The program is
-/// quoted when it holds white space; it cannot hold `"`.
+/// quoted when it is empty or holds white space; it cannot hold `"`.
 pub fn join_command_line(program: &str, args: &[String]) -> String {
-    let mut line = if program.contains([' ', '\t']) { format!("\"{program}\"") } else { program.to_owned() };
+    let mut line = if program.is_empty() || program.contains([' ', '\t']) {
+        format!("\"{program}\"")
+    } else {
+        program.to_owned()
+    };
     for arg in args {
         line.push(' ');
         if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {

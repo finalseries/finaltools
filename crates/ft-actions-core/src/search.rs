@@ -1,5 +1,7 @@
 //! Web search (REQ-321 to REQ-324).
 
+use crate::recognize::is_ipv4;
+
 /// The longest text, in characters after trimming, that gets web search actions (REQ-323 asks for at least
 /// 2,000). Encoded, 2,000 Han characters make an 18,000-byte query, well inside what browsers open.
 pub const SEARCH_TEXT_LIMIT: usize = 2_000;
@@ -73,12 +75,22 @@ impl Template {
         Some(format!("{before}{encoded}{after}"))
     }
 
-    /// The host as written, such as `www.bing.com`.
-    pub fn host(&self) -> &str {
+    /// The name the engine's search is also found by (K-12): the host without one leading `www.` label and
+    /// without its last label, so `www.bing.com` gives `bing` and `www.google.co.uk` gives `google.co` (no list
+    /// of public suffixes). A host of one label, or an IPv4 address, is kept whole.
+    pub fn lookup_name(&self) -> &str {
         let start = self.text.find("://").map_or(0, |i| i + 3);
         let authority = &self.text[start..authority_end(&self.text, start)];
         let host = authority.rsplit('@').next().unwrap_or_default();
-        host.split(':').next().unwrap_or_default()
+        let host = host.split(':').next().unwrap_or_default();
+        let host = match host.get(..4) {
+            Some(www) if www.eq_ignore_ascii_case("www.") => &host[4..],
+            _ => host,
+        };
+        match host.rsplit_once('.') {
+            Some((rest, _)) if !is_ipv4(host) => rest,
+            _ => host,
+        }
     }
 }
 

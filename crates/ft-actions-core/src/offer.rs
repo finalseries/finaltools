@@ -7,28 +7,101 @@ use crate::recognize::PathForm;
 use crate::registry::{ContentKind, NamedRow, CONTENT, NAMED};
 use crate::settings::ActionSettings;
 
-/// A content action ready to run, carrying what running it needs.
+/// A content action ready to run, carrying what running it needs. Only [`offer`] builds one, so its data
+/// always agrees with the rule that offered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentAction {
-    /// REQ-317: the address to open in the default browser.
-    OpenUrl(String),
-    /// REQ-319: the trimmed text and its form; [`crate::recognize::expand_path`] gives the path to open.
-    GoToPath { text: String, form: PathForm },
-    /// REQ-323, REQ-324: `url` is the address to open; `host` is the template's.
-    WebSearch { engine: String, host: String, url: String },
-    /// REQ-331: the clipboard text, one path per line. `None` when the front window shows a place with no
-    /// path, which fails when run (REQ-307).
-    CopyPath(Option<String>),
-    /// REQ-332: the start folder; `None` as for [`ContentAction::CopyPath`].
-    OpenInTerminal(Option<String>),
+    OpenUrl(OpenUrl),
+    GoToPath(GoToPath),
+    WebSearch(WebSearch),
+    CopyPath(CopyPath),
+    OpenInTerminal(OpenInTerminal),
+}
+
+/// REQ-317: an `http://` or `https://` address to open in the default browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenUrl {
+    address: String,
+}
+
+impl OpenUrl {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+/// REQ-319: a text of one of the path forms; [`crate::recognize::expand_path`] gives the path to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoToPath {
+    text: String,
+    form: PathForm,
+}
+
+impl GoToPath {
+    /// Trimmed.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn form(&self) -> PathForm {
+        self.form
+    }
+}
+
+/// REQ-323, REQ-324: one engine's search for the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSearch {
+    engine: String,
+    /// The template's [`crate::search::Template::lookup_name`].
+    lookup: String,
+    url: String,
+}
+
+impl WebSearch {
+    /// The engine's name.
+    pub fn engine(&self) -> &str {
+        &self.engine
+    }
+
+    /// The address to open.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// REQ-331: the text to put on the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyPath {
+    text: Option<String>,
+}
+
+impl CopyPath {
+    /// One path per line. `None` when the front window shows a place with no path, which fails when run
+    /// (REQ-307).
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
+/// REQ-332: the folder the terminal starts in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenInTerminal {
+    folder: Option<String>,
+}
+
+impl OpenInTerminal {
+    /// `None` as for [`CopyPath::text`].
+    pub fn folder(&self) -> Option<&str> {
+        self.folder.as_deref()
+    }
 }
 
 impl ContentAction {
     pub fn kind(&self) -> ContentKind {
         match self {
             ContentAction::OpenUrl(_) => ContentKind::OpenUrl,
-            ContentAction::GoToPath { .. } => ContentKind::GoToPath,
-            ContentAction::WebSearch { .. } => ContentKind::WebSearch,
+            ContentAction::GoToPath(_) => ContentKind::GoToPath,
+            ContentAction::WebSearch(_) => ContentKind::WebSearch,
             ContentAction::CopyPath(_) => ContentKind::CopyPath,
             ContentAction::OpenInTerminal(_) => ContentKind::OpenInTerminal,
         }
@@ -37,21 +110,22 @@ impl ContentAction {
     /// The name shown in the result list; a web search shows as 用〈名称〉搜索 (REQ-323).
     pub fn display(&self) -> Cow<'static, str> {
         match self {
-            ContentAction::WebSearch { engine, .. } => Cow::Owned(format!("用{engine}搜索")),
+            ContentAction::WebSearch(s) => Cow::Owned(format!("用{}搜索", s.engine)),
             _ => Cow::Borrowed(self.kind().row().display),
         }
     }
 
     /// Every name it is found by (REQ-302, REQ-303), the display name first. A web search is found by 用〈名称〉搜索,
-    /// its engine's name, its template's host (so `bing` finds 用必应搜索) and the names of web search itself.
+    /// its engine's name, its template's lookup name (so `bing` finds 用必应搜索) and the names of web search
+    /// itself.
     pub fn names(&self) -> Vec<Cow<'_, str>> {
         let row_names = self.kind().row().names.iter().map(|n| Cow::Borrowed(*n));
-        let ContentAction::WebSearch { engine, host, .. } = self else {
+        let ContentAction::WebSearch(search) = self else {
             return row_names.collect();
         };
-        let mut names = vec![self.display(), Cow::Borrowed(engine.as_str())];
-        if !host.is_empty() {
-            names.push(Cow::Borrowed(host.as_str()));
+        let mut names = vec![self.display(), Cow::Borrowed(search.engine.as_str())];
+        if !search.lookup.is_empty() {
+            names.push(Cow::Borrowed(search.lookup.as_str()));
         }
         names.extend(row_names);
         names
@@ -74,7 +148,7 @@ pub enum Offer {
 pub fn offer(cx: &Context, settings: &ActionSettings) -> Offer {
     let facts = cx.facts();
     let list = |facts: Facts| content_actions(&facts, settings);
-    match (cx.attached, cx.query()) {
+    match (cx.attachment(), cx.query()) {
         (Some(_), None) => Offer::Attached(list(facts)),
         (Some(_), Some(_)) => Offer::Query { searched: list(facts), after: Vec::new() },
         (None, None) => Offer::Idle(list(facts)),
@@ -101,29 +175,31 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
             continue;
         };
         match (row.kind, selected) {
-            (ContentKind::OpenUrl, Selected::Url(url)) => out.push(ContentAction::OpenUrl(url)),
+            (ContentKind::OpenUrl, Selected::Url(address)) => out.push(ContentAction::OpenUrl(OpenUrl { address })),
             (ContentKind::GoToPath, Selected::Path(form, text)) => {
-                out.push(ContentAction::GoToPath { text: text.to_owned(), form });
+                out.push(ContentAction::GoToPath(GoToPath { text: text.to_owned(), form }));
             }
             (ContentKind::WebSearch, Selected::Text(text)) => {
                 out.extend(settings.engines.iter().filter(|e| e.enabled).filter_map(|e| {
-                    Some(ContentAction::WebSearch {
+                    Some(ContentAction::WebSearch(WebSearch {
                         engine: e.name().to_owned(),
-                        host: e.template.host().to_owned(),
+                        lookup: e.template.lookup_name().to_owned(),
                         url: e.template.url_for(text)?,
-                    })
+                    }))
                 }));
             }
             (ContentKind::CopyPath, Selected::Files(files)) => {
                 let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-                out.push(ContentAction::CopyPath(Some(paths.join("\r\n"))));
+                out.push(ContentAction::CopyPath(CopyPath { text: Some(paths.join("\r\n")) }));
             }
-            (ContentKind::CopyPath, Selected::Window(w)) => out.push(ContentAction::CopyPath(window_folder(w))),
+            (ContentKind::CopyPath, Selected::Window(w)) => {
+                out.push(ContentAction::CopyPath(CopyPath { text: window_folder(w) }));
+            }
             (ContentKind::OpenInTerminal, Selected::Files([file])) => {
-                out.push(ContentAction::OpenInTerminal(start_folder(file)));
+                out.push(ContentAction::OpenInTerminal(OpenInTerminal { folder: start_folder(file) }));
             }
             (ContentKind::OpenInTerminal, Selected::Window(w)) => {
-                out.push(ContentAction::OpenInTerminal(window_folder(w)));
+                out.push(ContentAction::OpenInTerminal(OpenInTerminal { folder: window_folder(w) }));
             }
             // A rule CONTENT does not give this kind.
             _ => {}

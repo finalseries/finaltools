@@ -1,6 +1,7 @@
 //! The recognizers of REQ-310, REQ-316 to REQ-318 and REQ-320.
 
 use ft_actions_core::recognize::{expand_path, recognize_path, recognize_url, PathForm};
+use ft_actions_core::registry::{ContentKind, CONTENT};
 
 #[test]
 fn req_316_317_urls_and_the_address_each_opens() {
@@ -163,24 +164,29 @@ fn req_318_expanding_home_and_variables() {
 /// REQ-316 and REQ-318 never overlap: every path form starts with `X:\`, `X:/`, `\\`, `~` or `%`, none of
 /// which a URL can start with. The fixed order (open URL, then go to path) is the order of the action table.
 #[test]
-fn req_320_no_text_is_both_a_url_and_a_path() {
-    let near_misses = [
-        "c:/x",
-        "c:80/x",
-        r"\\example.com\share",
-        "~example.com",
-        "%example.com%",
-        "http://D:/x",
-        r"D:\example.com",
-        "localhost:80",
-        "a.bc:1/~",
+fn req_320_texts_close_to_both_forms_are_one_or_neither() {
+    let cases = [
+        ("c:/x", None, Some(PathForm::Drive)),
+        ("c:80/x", None, None),
+        (r"\\example.com\share", None, Some(PathForm::Network)),
+        ("~example.com", None, None),
+        ("%example.com%", None, Some(PathForm::Variable)),
+        ("http://D:/x", Some("http://D:/x"), None),
+        (r"D:\example.com", None, Some(PathForm::Drive)),
+        ("localhost:80", Some("https://localhost:80"), None),
+        ("a.bc:1/~", Some("https://a.bc:1/~"), None),
     ];
-    for text in near_misses {
-        assert!(
-            recognize_url(text).is_none() || recognize_path(text).is_none(),
-            "{text:?} is both a URL and a path"
-        );
+    for (text, url, path) in cases {
+        assert_eq!((recognize_url(text).as_deref(), recognize_path(text)), (url, path), "{text:?}");
     }
+}
+
+/// REQ-320's fixed order: open URL, then go to path.
+#[test]
+fn req_320_open_url_shows_before_go_to_path() {
+    let order: Vec<ContentKind> = CONTENT.iter().map(|row| row.kind).collect();
+    let at = |kind| order.iter().position(|k| *k == kind).unwrap();
+    assert!(at(ContentKind::OpenUrl) < at(ContentKind::GoToPath), "{order:?}");
 }
 
 /// REQ-316 and REQ-318 ask for one line. Every character that ends a line splits it, Unicode's included.

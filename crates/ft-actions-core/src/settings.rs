@@ -136,7 +136,11 @@ impl From<&ActionSettings> for Raw {
             engines: s
                 .engines
                 .iter()
-                .map(|e| RawEngine { name: e.name().to_owned(), template: e.template.as_str().to_owned(), enabled: e.enabled })
+                .map(|e| RawEngine {
+                    name: e.name().to_owned(),
+                    template: e.template.as_str().to_owned(),
+                    enabled: e.enabled,
+                })
                 .collect(),
             terminal: s.terminal.choice(),
             custom_command: s.terminal.custom_command().to_owned(),

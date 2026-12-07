@@ -36,7 +36,7 @@ fn is_domain(host: &str) -> bool {
 }
 
 /// Four parts of one to three digits, each at most 255.
-fn is_ipv4(host: &str) -> bool {
+pub(crate) fn is_ipv4(host: &str) -> bool {
     let parts: Vec<&str> = host.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| is_number(p, 3) && p.parse::<u8>().is_ok())
 }
