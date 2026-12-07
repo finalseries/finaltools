@@ -7,7 +7,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Profile, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW, KF_FLAG_DEFAULT,
+    FOLDERID_Profile, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW, KF_FLAG_DONT_VERIFY,
     SEE_MASK_CLASSNAME, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -26,10 +26,11 @@ pub(crate) fn kind(path: &Path) -> Option<Kind> {
     std::fs::metadata(path).ok().map(|m| if m.is_dir() { Kind::Folder } else { Kind::File })
 }
 
+/// A known folder's path, as recorded: not verified, so a redirected folder's host is not contacted to find it.
 fn known_folder(id: &windows::core::GUID) -> Option<String> {
     // SAFETY: the string comes from the shell and is freed once with the COM allocator.
     unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
