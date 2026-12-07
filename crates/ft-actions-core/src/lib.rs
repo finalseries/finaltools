@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod content;
+pub mod offer;
 pub mod recognize;
 pub mod registry;
 pub mod search;
