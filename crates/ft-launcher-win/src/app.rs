@@ -597,27 +597,60 @@ fn drain_mailboxes() {
     drain_history_ops();
 }
 
-/// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound. Launch and
-/// action outcomes (recent entries, learning) and new launcher settings go through the session, which only computes,
-/// and end in a save. Clipboard settings and the history's answers go through the clipboard engine, whose calls wait
-/// without a limit, and action settings save nothing of the launcher's: they are left. No focus is handed back.
-fn drain_for_save() {
+/// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound, until `until`.
+/// Launch and action outcomes (recent entries, learning) and new launcher settings go through the session, which only
+/// computes; of what it asks for, only the saves are applied ([`drain_effects`]): nothing is painted, no step is
+/// reported shown, no window is shown, hidden or moved, no notice, no hotkey registration, and no focus is handed
+/// back. Clipboard settings and the history's answers go through the clipboard engine, whose calls wait without a
+/// limit, and action settings save nothing of the launcher's: they are left. Once `until` passes, what is left waits
+/// and the flush gets what time remains, which may be none.
+fn drain_for_save(until: Instant) {
     let Some((outcomes, acted, settings)) = with(|a| (a.launched.drain(), a.acted.drain(), a.settings_link.take())) else { return };
-    for (ticket, outcome) in outcomes {
-        dispatch(Event::LaunchFinished { ticket, outcome });
-    }
-    for (ticket, outcome) in acted {
-        dispatch(Event::ActionFinished { ticket, outcome });
-    }
+    let mut events: Vec<Event> = outcomes.into_iter().map(|(ticket, outcome)| Event::LaunchFinished { ticket, outcome }).collect();
+    events.extend(acted.into_iter().map(|(ticket, outcome)| Event::ActionFinished { ticket, outcome }));
     if let Some(mut s) = settings {
         // A hotkey equal to the history's keeps the earlier one, as when the settings are applied (02's REQ-249).
         if with(|a| a.hotkeys.set_launcher(s.hotkey).is_err()).unwrap_or(false) {
             s.hotkey = with(|a| a.hotkeys.launcher()).unwrap_or(s.hotkey);
         }
-        if with(|a| *a.session.settings() != s).unwrap_or(false) {
-            dispatch(Event::SettingsChanged(s));
+        events.push(Event::SettingsChanged(s));
+    }
+    with(|a| {
+        let now = a.start.elapsed().as_millis() as u64;
+        let (saves, stopped) = drain_effects(&mut a.session, now, events, || Instant::now() >= until);
+        if stopped {
+            log("the Windows session ends; outcomes left unapplied at the deadline");
+        }
+        for e in saves {
+            match e {
+                Effect::SaveSettings => a.store.save_settings(a.session.settings()),
+                Effect::SaveUserData => a.store.save_user_data(a.session.user()),
+                _ => {}
+            }
+        }
+    });
+}
+
+/// What the end-of-session drain does with `events`: each goes to `session` in turn, `past` is asked before each,
+/// and once it says the deadline has passed the rest are left. Settings equal to the session's are not handed on.
+/// Of the effects, only `SaveSettings` and `SaveUserData` are kept, each once; nothing else, a paint among them, is
+/// applied. Returns the saves and whether the deadline stopped the drain. A panic in the session costs its event only.
+fn drain_effects(session: &mut Session, now: u64, events: Vec<Event>, mut past: impl FnMut() -> bool) -> (Vec<Effect>, bool) {
+    let mut saves = Vec::new();
+    for event in events {
+        if past() {
+            return (saves, true);
+        }
+        if matches!(&event, Event::SettingsChanged(s) if s == session.settings()) {
+            continue;
+        }
+        for e in guarded("session event", || session.handle(now, event)).unwrap_or_default() {
+            if matches!(e, Effect::SaveSettings | Effect::SaveUserData) && !saves.contains(&e) {
+                saves.push(e);
+            }
         }
     }
+    (saves, false)
 }
 
 /// An action's outcome. A failed one opened nothing, so the window in front at its summon gets the focus back
@@ -2863,7 +2896,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if wp.0 != 0 {
                 // One wait in all: the data, then the log, within the one limit; nothing before them waits.
                 let until = Instant::now() + FLUSH_WITHIN;
-                guarded("mailboxes", drain_for_save);
+                guarded("mailboxes", || drain_for_save(until));
                 let flusher = with(|a| a.store.flusher());
                 let written = flusher.is_some_and(|f: Flusher| f.flush(until.saturating_duration_since(Instant::now())));
                 log(&format!("the Windows session ends; data written: {written}"));
@@ -3357,5 +3390,69 @@ mod tests {
         let quoted = text.split(['「', '」']).nth(1).expect("a quoted name");
         assert_eq!(quoted.chars().count(), 61, "60 characters and the ellipsis: {text}");
         assert!(quoted.starts_with("用长长") && quoted.ends_with("长…"), "{text}");
+    }
+
+    /// A shown session, as at a summon, and two settings changes, each of which a shown window would be redrawn for.
+    fn shown_session() -> (Session, Vec<Event>) {
+        use ft_launcher_core::catalog::{CatalogBuilder, ScanOutcome, SOURCES};
+        use ft_launcher_core::placement::{Dpi, MonitorInfo, RectPx};
+        let b = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let monitors = vec![MonitorInfo { primary: true, bounds: b, work: RectPx { bottom: 1032, ..b }, dpi: Dpi(96) }];
+        let mut s = Session::with_actions(Default::default(), Default::default(), monitors, ActionSettings::default());
+        let mut catalog = CatalogBuilder::new();
+        for src in SOURCES {
+            catalog.apply(src, ScanOutcome::Ok(Vec::new()));
+        }
+        s.handle(1, Event::CatalogReady(Arc::new(catalog.build())));
+        s.handle(2, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        let changed = |limit: u16, show_recents: bool| {
+            let mut settings = s.settings().clone();
+            settings.recents_limit = limit;
+            settings.show_recents = show_recents;
+            Event::SettingsChanged(settings)
+        };
+        let events = vec![changed(3, !s.settings().show_recents), changed(4, s.settings().show_recents)];
+        (s, events)
+    }
+
+    /// Review B4: the end-of-session drain applies the saves only. The same events handed to the session as
+    /// `dispatch` hands them ask for more, a paint among it; the drain keeps none of it.
+    #[test]
+    fn the_end_of_session_drain_requests_no_paint() {
+        let (mut raw, events) = shown_session();
+        let asked: Vec<Effect> = events.iter().flat_map(|e| raw.handle(10, e.clone())).collect();
+        assert!(asked.iter().any(|e| !matches!(e, Effect::SaveSettings | Effect::SaveUserData)), "the events ask for more than saves: {asked:?}");
+        let (mut s, events) = shown_session();
+        let (saves, stopped) = drain_effects(&mut s, 10, events, || false);
+        assert_eq!(saves, vec![Effect::SaveSettings]);
+        assert!(!stopped);
+        assert_eq!(s.settings().recents_limit, 4, "every event applied");
+    }
+
+    /// Review B4: the deadline is asked before each event; once it has passed, the rest are left and the drain says
+    /// it stopped. Passed at the start, nothing is applied.
+    #[test]
+    fn the_end_of_session_drain_stops_at_the_deadline() {
+        let (mut s, events) = shown_session();
+        let before = s.settings().recents_limit;
+        let mut asked = 0;
+        let (saves, stopped) = drain_effects(&mut s, 10, events, || {
+            asked += 1;
+            asked > 1
+        });
+        assert!(stopped);
+        assert_eq!((saves, s.settings().recents_limit), (vec![Effect::SaveSettings], 3), "the first only");
+        let (mut s, events) = shown_session();
+        let (saves, stopped) = drain_effects(&mut s, 10, events, || true);
+        assert!(stopped && saves.is_empty());
+        assert_eq!(s.settings().recents_limit, before, "nothing applied");
+    }
+
+    /// Settings equal to the session's are not handed on: nothing to save.
+    #[test]
+    fn the_end_of_session_drain_skips_equal_settings() {
+        let (mut s, _) = shown_session();
+        let same = Event::SettingsChanged(s.settings().clone());
+        assert_eq!(drain_effects(&mut s, 10, vec![same], || false), (vec![], false));
     }
 }
