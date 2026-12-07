@@ -102,7 +102,8 @@ fn percent_encode(text: &str) -> String {
 /// One row of the engine list (REQ-321).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Engine {
-    pub name: String,
+    /// Never blank; only [`Engine::new`] sets it.
+    name: String,
     pub template: Template,
     pub enabled: bool,
 }
@@ -122,6 +123,10 @@ impl Engine {
         }
         let template = Template::parse(template).map_err(EngineError::Template)?;
         Ok(Engine { name: name.to_owned(), template, enabled })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 

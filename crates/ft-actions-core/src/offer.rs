@@ -108,7 +108,7 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
             (ContentKind::WebSearch, Selected::Text(text)) => {
                 out.extend(settings.engines.iter().filter(|e| e.enabled).filter_map(|e| {
                     Some(ContentAction::WebSearch {
-                        engine: e.name.clone(),
+                        engine: e.name().to_owned(),
                         host: e.template.host().to_owned(),
                         url: e.template.url_for(text)?,
                     })

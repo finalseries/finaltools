@@ -38,14 +38,14 @@ fn req_321_an_engine_needs_a_name_and_a_valid_template() {
     assert_eq!(Engine::new("  ", "https://x.com/?q={q}", true), Err(EngineError::EmptyName));
     assert_eq!(Engine::new("X", "x.com/?q={q}", true), Err(EngineError::Template(TemplateError::Scheme)));
     let engine = Engine::new("X", "https://x.com/?q={q}", false).unwrap();
-    assert_eq!((engine.name.as_str(), engine.template.as_str(), engine.enabled), ("X", "https://x.com/?q={q}", false));
+    assert_eq!((engine.name(), engine.template.as_str(), engine.enabled), ("X", "https://x.com/?q={q}", false));
 }
 
 #[test]
 fn req_322_the_default_list() {
     let engines: Vec<(String, String, bool)> = default_engines()
         .into_iter()
-        .map(|e| (e.name, e.template.as_str().to_owned(), e.enabled))
+        .map(|e| (e.name().to_owned(), e.template.as_str().to_owned(), e.enabled))
         .collect();
     let expected = [
         ("必应", "https://www.bing.com/search?q={q}"),

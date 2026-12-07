@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ft_actions_core::registry::{Builtin, ContentKind, Named};
 use ft_actions_core::search::{default_engines, Engine, EngineError, TemplateError};
-use ft_actions_core::settings::{decode, encode, ActionSettings, BringIn, LoadError, FILE};
+use ft_actions_core::settings::{decode, encode, ActionSettings, BringIn, LoadError, TerminalSetting, FILE};
 use ft_actions_core::terminal::{CommandError, Terminal};
 
 #[test]
@@ -13,8 +13,8 @@ fn spec_2_8_the_defaults() {
     let s = ActionSettings::default();
     assert_eq!(s.bring_in.limit(), Some(Duration::from_secs(3)));
     assert_eq!(s.engines, default_engines());
-    assert_eq!(s.terminal, Terminal::SystemDefault);
-    assert_eq!(s.custom_command, "");
+    assert_eq!(s.terminal.choice(), Terminal::SystemDefault);
+    assert_eq!(s.terminal.custom_command(), "");
     assert!(s.disabled.is_empty());
     assert_eq!(FILE, "actions.json");
 }
@@ -33,8 +33,7 @@ fn spec_2_8_every_setting_survives_the_file() {
             Engine::new("DuckDuckGo", "https://duckduckgo.com/?q={q}", true).unwrap(),
             Engine::new("必应", "https://www.bing.com/search?q={q}", false).unwrap(),
         ],
-        terminal: Terminal::Custom,
-        custom_command: r#""C:\Program Files\T\t.exe" --cwd "{path}""#.into(),
+        terminal: TerminalSetting::new(Terminal::Custom, r#""C:\Program Files\T\t.exe" --cwd "{path}""#).unwrap(),
         disabled: BTreeSet::from([Builtin::Named(Named::ShutDown), Builtin::Content(ContentKind::WebSearch)]),
     };
     assert_eq!(decode(&encode(&s)), Ok(s));
@@ -66,7 +65,11 @@ fn spec_2_8_a_setting_the_file_leaves_out_has_its_default() {
     let s = decode(r#"{ "v": 1, "data": { "bring_in_seconds": 10, "terminal": "powershell" } }"#).unwrap();
     assert_eq!(
         s,
-        ActionSettings { bring_in: BringIn::TenSeconds, terminal: Terminal::PowerShell, ..ActionSettings::default() }
+        ActionSettings {
+            bring_in: BringIn::TenSeconds,
+            terminal: TerminalSetting::new(Terminal::PowerShell, "").unwrap(),
+            ..ActionSettings::default()
+        }
     );
 }
 
@@ -124,7 +127,29 @@ fn req_321_333_a_value_that_is_refused_makes_the_file_unusable() {
 #[test]
 fn req_333_the_custom_command_is_checked_only_when_chosen() {
     let s = decode(r#"{ "v": 1, "data": { "terminal": "command-prompt", "custom_command": "wt.exe" } }"#).unwrap();
-    assert_eq!((s.terminal, s.custom_command.as_str()), (Terminal::CommandPrompt, "wt.exe"));
+    assert_eq!((s.terminal.choice(), s.terminal.custom_command()), (Terminal::CommandPrompt, "wt.exe"));
+}
+
+/// Spec 2.8: what `encode` writes, `decode` reads back. The custom terminal cannot be chosen with a command
+/// that would be refused, and a draft command is kept while another terminal is chosen.
+#[test]
+fn spec_2_8_settings_that_could_not_be_read_back_cannot_be_built() {
+    for (line, error) in [
+        ("", CommandError::Empty),
+        ("term.exe", CommandError::NoPlaceholder),
+        ("term.exe\n{path}", CommandError::LineBreak),
+        ("cmd /k cd {path}", CommandError::PathGivenToShell { preset: Terminal::CommandPrompt }),
+    ] {
+        assert_eq!(TerminalSetting::new(Terminal::Custom, line), Err(error), "{line:?}");
+    }
+    for choice in [Terminal::SystemDefault, Terminal::WindowsTerminal, Terminal::PowerShell, Terminal::CommandPrompt] {
+        for draft in ["", "term.exe", "cmd /k cd {path}"] {
+            let terminal = TerminalSetting::new(choice, draft).unwrap();
+            assert_eq!((terminal.choice(), terminal.custom_command()), (choice, draft));
+            let s = ActionSettings { terminal, ..ActionSettings::default() };
+            assert_eq!(decode(&encode(&s)), Ok(s));
+        }
+    }
 }
 
 #[test]

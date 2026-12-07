@@ -49,9 +49,7 @@ pub struct ActionSettings {
     pub bring_in: BringIn,
     /// 搜索引擎列表, in display order (REQ-321).
     pub engines: Vec<Engine>,
-    pub terminal: Terminal,
-    /// 自定义终端命令: kept while another terminal is chosen, checked only when [`Terminal::Custom`] is.
-    pub custom_command: String,
+    pub terminal: TerminalSetting,
     /// The built-in actions switched off; they appear nowhere (spec 2.8).
     pub disabled: BTreeSet<Builtin>,
 }
@@ -62,14 +60,40 @@ impl ActionSettings {
     }
 }
 
+/// 终端 with 自定义终端命令 (spec 2.8, REQ-333). The custom command is kept while another terminal is chosen,
+/// and is a command [`CustomCommand::parse`] accepts whenever [`Terminal::Custom`] is chosen, so the settings
+/// file can always be read back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalSetting {
+    choice: Terminal,
+    custom_command: String,
+}
+
+impl TerminalSetting {
+    /// Refused only when `choice` is [`Terminal::Custom`] and `custom_command` is not a valid command.
+    pub fn new(choice: Terminal, custom_command: &str) -> Result<TerminalSetting, CommandError> {
+        if choice == Terminal::Custom {
+            CustomCommand::parse(custom_command)?;
+        }
+        Ok(TerminalSetting { choice, custom_command: custom_command.to_owned() })
+    }
+
+    pub fn choice(&self) -> Terminal {
+        self.choice
+    }
+
+    pub fn custom_command(&self) -> &str {
+        &self.custom_command
+    }
+}
+
 impl Default for ActionSettings {
     /// The defaults of spec 2.8.
     fn default() -> ActionSettings {
         ActionSettings {
             bring_in: BringIn::ThreeSeconds,
             engines: default_engines(),
-            terminal: Terminal::SystemDefault,
-            custom_command: String::new(),
+            terminal: TerminalSetting::default(),
             disabled: BTreeSet::new(),
         }
     }
@@ -112,10 +136,10 @@ impl From<&ActionSettings> for Raw {
             engines: s
                 .engines
                 .iter()
-                .map(|e| RawEngine { name: e.name.clone(), template: e.template.as_str().to_owned(), enabled: e.enabled })
+                .map(|e| RawEngine { name: e.name().to_owned(), template: e.template.as_str().to_owned(), enabled: e.enabled })
                 .collect(),
-            terminal: s.terminal,
-            custom_command: s.custom_command.clone(),
+            terminal: s.terminal.choice(),
+            custom_command: s.terminal.custom_command().to_owned(),
             disabled: s.disabled.iter().map(|b| b.id().to_owned()).collect(),
         }
     }
@@ -142,7 +166,8 @@ pub enum LoadError {
     CustomCommand(CommandError),
 }
 
-/// The file's text for these settings.
+/// The file's text for these settings. [`decode`] reads it back: an engine and the terminal setting are
+/// checked when they are built.
 pub fn encode(s: &ActionSettings) -> String {
     serde_json::to_string_pretty(&Stored { v: FORMAT_VERSION, data: Raw::from(s) }).expect("plain data serializes")
 }
@@ -165,14 +190,11 @@ pub fn decode(text: &str) -> Result<ActionSettings, LoadError> {
         .enumerate()
         .map(|(index, e)| Engine::new(&e.name, &e.template, e.enabled).map_err(|error| LoadError::Engine { index, error }))
         .collect::<Result<Vec<_>, _>>()?;
-    if raw.terminal == Terminal::Custom {
-        CustomCommand::parse(&raw.custom_command).map_err(LoadError::CustomCommand)?;
-    }
+    let terminal = TerminalSetting::new(raw.terminal, &raw.custom_command).map_err(LoadError::CustomCommand)?;
     Ok(ActionSettings {
         bring_in,
         engines,
-        terminal: raw.terminal,
-        custom_command: raw.custom_command,
+        terminal,
         disabled: raw.disabled.iter().filter_map(|id| Builtin::from_id(id)).collect(),
     })
 }
