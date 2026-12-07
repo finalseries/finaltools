@@ -1836,7 +1836,7 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
         Failure::Unsupported => format!("无法{name}：这台电脑不支持{name}。"),
         Failure::Unsaved => format!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。"),
         Failure::DevelopmentBuild => {
-            format!("这份 FinalTools 是开发版本（位于构建文件夹中），不执行「{name}」等电源操作。请使用复制到其他文件夹或安装的版本。")
+            format!("这份 FinalTools 是开发版本（在构建文件夹中，或由 cargo 启动），不执行「{name}」等电源操作。请使用复制到单独文件夹或安装的版本。")
         }
         Failure::Missing | Failure::Refused => format!("无法执行「{name}」：系统拒绝了这个操作。"),
     }

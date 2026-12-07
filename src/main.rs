@@ -8,6 +8,19 @@ use ft_launcher_win::app::{run, Options};
 use ft_launcher_win::sources::SourceDirs;
 use ft_launcher_win::storage::default_data_dir;
 
+/// The second layer in front of the power calls; a `desktop-tests` build has no power calls to guard.
+#[cfg(not(feature = "desktop-tests"))]
+mod gate;
+/// The power calls: in a normal build of the program only, never in a test build (03's power wall).
+#[cfg(all(not(test), not(feature = "desktop-tests")))]
+mod power;
+
+/// The power calls handed to the launcher: a normal build hands over its own; a test build of this binary has none.
+#[cfg(all(not(test), not(feature = "desktop-tests")))]
+const POWER: Option<fn(ft_launcher_core::session::Power) -> ft_launcher_core::session::ActionOutcome> = Some(power::run);
+#[cfg(all(test, not(feature = "desktop-tests")))]
+const POWER: Option<fn(ft_launcher_core::session::Power) -> ft_launcher_core::session::ActionOutcome> = None;
+
 /// Test builds only: the allocator that counts what Rust code holds, for the memory probe.
 #[cfg(feature = "desktop-tests")]
 #[global_allocator]
@@ -65,6 +78,6 @@ fn main() {
         opts
     };
     #[cfg(not(feature = "desktop-tests"))]
-    let opts = Options::new(data_dir, sources);
+    let opts = Options { power: POWER, ..Options::new(data_dir, sources) };
     std::process::exit(run(opts));
 }
