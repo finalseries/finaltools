@@ -1254,6 +1254,11 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// The launcher's log as written so far (with `FT_TRACE_CLIPBOARD` set at its start, the paste's trace too).
+    pub fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
     /// The reported view; `None` when it cannot be read (yet).
     pub fn try_state(&self) -> Option<State> {
         std::fs::read_to_string(&self.state).ok().and_then(|t| parse(&t))

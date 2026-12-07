@@ -1999,6 +1999,81 @@ mod history_actions {
         assert_eq!(clipboard_text().as_deref(), Some(X));
     }
 
+    /// The paste's moment against a program that reads each clipboard change (REQ-280, REQ-283; the lost paste
+    /// found in 6c): a rival listener (`ft-probe rival <delay> <hold>`) opens the clipboard 60 ms after each
+    /// change. Held 100 ms, across the paste's 80 ms floor and letting go within the cap, every paste arrives,
+    /// its keys sent once the rival let go. Held 400 ms, past the floor plus the 200 ms cap, the keys go at the
+    /// cap, the editor's paste finds the clipboard held and inserts nothing, and the text stays on the clipboard
+    /// for a paste by hand, with no notice (REQ-283).
+    #[test]
+    fn the_paste_waits_for_a_rival_holding_the_clipboard_and_goes_at_the_cap() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let desk = Desk::new();
+        let setup = Setup::new("rival");
+        // The paste's trace, for this launcher only: it inherits the variable at its start.
+        std::env::set_var("FT_TRACE_CLIPBOARD", "1");
+        let l = start(&setup);
+        std::env::remove_var("FT_TRACE_CLIPBOARD");
+        copy_all(&["rival one", "rival two", "rival three"]);
+        rows_now(&l, "three rows", 3);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden before the rival listens");
+        let moments = |l: &Launcher| -> Vec<(String, f64)> {
+            l.log_text()
+                .lines()
+                .filter_map(|line| {
+                    let rest = &line[line.find("diag: paste moment ")? + "diag: paste moment ".len()..];
+                    let (moment, rest) = rest.split_once(" at +")?;
+                    Some((moment.to_string(), rest.split(' ').next()?.parse().ok()?))
+                })
+                .collect()
+        };
+        let take_second_row = |what: &str| -> String {
+            desk.focus_editor();
+            send_to(edit_of(desk.editor), 0x000C, 0);
+            let s = rows_now(&l, what, 3);
+            let want = s.hrows[1].text.clone();
+            press(VK_DOWN);
+            l.wait(what, |t| t.hselected == Some(1));
+            press(VK_RETURN);
+            l.wait_hidden(what);
+            want
+        };
+        {
+            let _rival = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["rival", "60", "100"]));
+            std::thread::sleep(Duration::from_millis(500));
+            for k in 0..5 {
+                let want = take_second_row(&format!("take {k} with the rival holding 100 ms"));
+                assert!(
+                    wait_until(WAIT, || desk.editor_text() == want),
+                    "take {k}: the paste arrives despite the rival; the editor has {:?}; moments {:?}",
+                    desk.editor_text(),
+                    moments(&l)
+                );
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            let m = moments(&l);
+            assert_eq!(m.len(), 5, "one paste moment per take: {m:?}");
+            for (moment, at) in &m {
+                // The rival opens about 60 ms after the change and holds 100 ms: the keys wait for it to let go.
+                assert!(moment == "Send" && *at >= 150.0 && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
+            }
+        }
+        {
+            let _rival = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(["rival", "60", "400"]));
+            std::thread::sleep(Duration::from_millis(500));
+            let want = take_second_row("a take with the rival holding 400 ms");
+            assert!(wait_until(WAIT, || moments(&l).len() == 6), "the sixth paste moment: {:?}", moments(&l));
+            let (moment, at) = moments(&l)[5].clone();
+            assert!(moment == "SendAtCap" && (279.0..330.0).contains(&at), "the keys go at the cap: {moment} at +{at} ms");
+            std::thread::sleep(Duration::from_millis(1_000));
+            assert_eq!(desk.editor_text(), "", "the editor's paste found the clipboard held");
+            assert_eq!(clipboard_text().as_deref(), Some(want.as_str()), "the text stays on the clipboard (REQ-283)");
+            assert!(!l.notice_shown(), "no notice: the program cannot know the paste was refused (REQ-283)");
+        }
+    }
+
     /// CP-02 (REQ-279): copy only (its key, Shift+Enter): E1 unchanged and in front; the clipboard holds X.
     #[test]
     fn cp_02_copy_only_puts_x_on_the_clipboard_and_pastes_nothing() {
