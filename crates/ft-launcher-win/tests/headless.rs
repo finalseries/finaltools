@@ -609,25 +609,54 @@ fn a_flush_after_a_stop_that_lost_a_save_fails() {
     }
 }
 
-/// Review 4: a flush forces the data files to disk once nothing waits, so a file it cannot force fails it; an
-/// ordinary save does no such thing.
+fn set_read_only(file: &Path, on: bool) {
+    let mut perms = std::fs::metadata(file).unwrap().permissions();
+    perms.set_readonly(on);
+    std::fs::set_permissions(file, perms).unwrap();
+}
+
+/// Review 4 and B6: a flush forces to disk the files this run wrote since they were last forced. A written file that
+/// cannot be forced fails it, until it can be; once forced, the same file read-only no longer matters.
 #[test]
-fn a_flush_forces_the_data_files_to_disk() {
+fn a_flush_forces_what_this_run_wrote() {
     let t = Temp::new("flush-sync");
     let store = Store::open(&t.0).unwrap();
-    store.save_settings(&Settings::default());
-    store.save_user_data(&UserData::default());
-    assert!(store.flush(Duration::from_secs(2)));
     let file = t.0.join(USER_DATA_FILE);
-    let set_read_only = |on: bool| {
-        let mut perms = std::fs::metadata(&file).unwrap().permissions();
-        perms.set_readonly(on);
-        std::fs::set_permissions(&file, perms).unwrap();
-    };
-    set_read_only(true);
-    assert!(!store.flush(Duration::from_secs(2)), "a file that cannot be opened to force it fails the flush");
-    set_read_only(false);
+    store.save_user_data(&UserData::default());
+    let start = Instant::now();
+    while !file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "written");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    set_read_only(&file, true);
+    assert!(!store.flush(Duration::from_secs(2)), "a file this run wrote that cannot be forced fails the flush");
+    set_read_only(&file, false);
+    assert!(store.flush(Duration::from_secs(2)), "forced now");
+    set_read_only(&file, true);
+    assert!(store.flush(Duration::from_secs(2)), "nothing written since: nothing to force");
+    set_read_only(&file, false);
+}
+
+/// Review B6: a data file that was only loaded, read-only or not, never fails a flush: a clean store opens nothing.
+#[test]
+fn a_clean_store_with_a_read_only_data_file_flushes() {
+    let t = Temp::new("flush-clean");
+    {
+        let first = Store::open(&t.0).unwrap();
+        first.save_user_data(&UserData::default());
+        first.save_settings(&Settings::default());
+        assert!(first.flush(Duration::from_secs(2)));
+    }
+    for name in [USER_DATA_FILE, SETTINGS_FILE] {
+        set_read_only(&t.0.join(name), true);
+    }
+    let store = Store::open(&t.0).unwrap();
+    let _ = store.load_user_data();
+    let _ = store.load_settings();
     assert!(store.flush(Duration::from_secs(2)));
+    for name in [USER_DATA_FILE, SETTINGS_FILE] {
+        set_read_only(&t.0.join(name), false);
+    }
 }
 
 /// A write that keeps failing makes the flush give up when its time is out, not before, not long after.

@@ -97,6 +97,9 @@ const HOTKEY_ID: i32 = 1;
 const HISTORY_HOTKEY_ID: i32 = 2;
 const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
+/// On the launcher window: paint a confirm step again that no frame has shown yet.
+const STEP_PAINT_TIMER: usize = 2;
+const STEP_PAINT_MS: u32 = 100;
 const NOTICE_MS: u32 = 8000;
 /// Where the input box sits inside the input row, in DIP.
 const EDIT_LEFT: u32 = 16;
@@ -199,6 +202,8 @@ struct App {
     icons: HashMap<(EntryKey, u32), Option<Arc<Vec<u8>>>>,
     icons_asked: HashSet<(EntryKey, u32)>,
     renderer: Option<Renderer>,
+    /// The confirm step whose shown report was posted: reported once, after a frame that drew it.
+    reported_step: Option<u64>,
     palette: Palette,
     edit_brush: HBRUSH,
     font: HFONT,
@@ -415,6 +420,7 @@ pub fn run(opts: Options) -> i32 {
         icons: HashMap::new(),
         icons_asked: HashSet::new(),
         renderer: Renderer::new().map_err(|e| log(&format!("renderer: {e}"))).ok(),
+        reported_step: None,
         palette,
         // SAFETY: a brush owned by the app and deleted when replaced.
         edit_brush: unsafe { CreateSolidBrush(palette.background.colorref()) },
@@ -589,6 +595,29 @@ fn drain_mailboxes() {
         apply_action_settings(s);
     }
     drain_history_ops();
+}
+
+/// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound. Launch and
+/// action outcomes (recent entries, learning) and new launcher settings go through the session, which only computes,
+/// and end in a save. Clipboard settings and the history's answers go through the clipboard engine, whose calls wait
+/// without a limit, and action settings save nothing of the launcher's: they are left. No focus is handed back.
+fn drain_for_save() {
+    let Some((outcomes, acted, settings)) = with(|a| (a.launched.drain(), a.acted.drain(), a.settings_link.take())) else { return };
+    for (ticket, outcome) in outcomes {
+        dispatch(Event::LaunchFinished { ticket, outcome });
+    }
+    for (ticket, outcome) in acted {
+        dispatch(Event::ActionFinished { ticket, outcome });
+    }
+    if let Some(mut s) = settings {
+        // A hotkey equal to the history's keeps the earlier one, as when the settings are applied (02's REQ-249).
+        if with(|a| a.hotkeys.set_launcher(s.hotkey).is_err()).unwrap_or(false) {
+            s.hotkey = with(|a| a.hotkeys.launcher()).unwrap_or(s.hotkey);
+        }
+        if with(|a| *a.session.settings() != s).unwrap_or(false) {
+            dispatch(Event::SettingsChanged(s));
+        }
+    }
 }
 
 /// An action's outcome. A failed one opened nothing, so the window in front at its summon gets the focus back
@@ -794,20 +823,46 @@ fn dispatch(event: Event) {
     write_test_state();
 }
 
-/// A confirm step that opened is painted now, before any more input is taken, and composed on the screen; then the
-/// window reports it shown. The report is posted, so it is taken before input already queued, and its message time
-/// is the shown moment: input made before it was made against the old results (03's REQ-311).
+/// A confirm step that opened and has not been reported shown is painted now, before any more input is taken. The
+/// paint reports it ([`report_shown`]) only when its frame was drawn and composed; until then it is painted again
+/// every [`STEP_PAINT_MS`], and a step never drawn can never be chosen (03's REQ-311).
 fn show_step() {
-    let Some(step) = with(|a| a.session.confirm_unshown()).flatten() else { return };
+    let Some(step) = with(|a| a.session.confirm_unshown().filter(|s| a.reported_step != Some(*s))).flatten() else { return };
     let hwnd = handles().hwnd;
-    // SAFETY: painting our own window, waiting for the compositor, and posting to our own window.
+    // SAFETY: painting our own window synchronously.
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = UpdateWindow(hwnd);
-        let _ = DwmFlush();
-        if PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)).is_err() {
-            log("confirm step shown; its message could not be posted");
+    }
+    if with(|a| a.reported_step).flatten() != Some(step) {
+        // SAFETY: a timer on our own window.
+        unsafe {
+            SetTimer(Some(hwnd), STEP_PAINT_TIMER, STEP_PAINT_MS, None);
         }
+    }
+}
+
+/// Which step a frame reports shown: the unshown step it drew, once the whole frame was drawn and composed on the
+/// screen, and only once.
+fn step_to_report(drew: Option<u64>, frame_drawn: bool, composed: bool, reported: Option<u64>) -> Option<u64> {
+    drew.filter(|s| frame_drawn && composed && reported != Some(*s))
+}
+
+/// After a paint: `drew` is the unshown step the frame drew, if any, and `frame_drawn` whether the frame succeeded.
+/// The report is posted, so it is taken before input already queued, and its message time is the shown moment:
+/// input made before it was made against the old results. A post that fails is tried again by the next paint.
+fn report_shown(hwnd: HWND, drew: Option<u64>, frame_drawn: bool) {
+    if drew.is_none() || !frame_drawn {
+        return;
+    }
+    // SAFETY: waiting for the compositor to put the frame on the screen.
+    let composed = unsafe { DwmFlush() }.is_ok();
+    let Some(step) = step_to_report(drew, frame_drawn, composed, with(|a| a.reported_step).flatten()) else { return };
+    // SAFETY: posting to our own window.
+    if unsafe { PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)) }.is_ok() {
+        with(|a| a.reported_step = Some(step));
+    } else {
+        log("confirm step drawn; its shown message could not be posted");
     }
 }
 
@@ -2421,24 +2476,25 @@ fn client_y(lp: LPARAM) -> i32 {
     ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
-fn paint(hwnd: HWND) {
+/// Paints the window: the unshown confirm step the frame drew, if any, and whether the whole frame was drawn.
+fn paint(hwnd: HWND) -> (Option<u64>, bool) {
     // SAFETY: plain query.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     if history_shown() {
-        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return };
+        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return (None, false) };
         if let Some(mut r) = renderer {
             if let Some(s) = &scene {
                 r.paint_history(hwnd, s);
             }
             with(|a| a.renderer = Some(r));
         }
-        return;
+        return (None, false);
     }
-    let Some((scene, renderer)) = with(|a| (scene(a, dpi), a.renderer.take())) else { return };
-    if let Some(mut r) = renderer {
-        r.paint(hwnd, &scene);
-        with(|a| a.renderer = Some(r));
-    }
+    let Some((scene, renderer, step)) = with(|a| (scene(a, dpi), a.renderer.take(), a.session.confirm_unshown())) else { return (None, false) };
+    let Some(mut r) = renderer else { return (step, false) };
+    let drawn = r.paint(hwnd, &scene);
+    with(|a| a.renderer = Some(r));
+    (step, drawn)
 }
 
 fn drain_indexer() {
@@ -2728,11 +2784,21 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: the paint cycle of our window.
-            unsafe {
+            let (drew, drawn) = unsafe {
                 BeginPaint(hwnd, &mut ps);
-                paint(hwnd);
+                let painted = paint(hwnd);
                 let _ = EndPaint(hwnd, &ps);
+                painted
+            };
+            report_shown(hwnd, drew, drawn);
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == STEP_PAINT_TIMER => {
+            // SAFETY: our own timer.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), STEP_PAINT_TIMER);
             }
+            show_step();
             Some(LRESULT(0))
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
@@ -2795,9 +2861,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // It ends: the process may be stopped once this returns, so what waits is written now.
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                // One wait in all: the data, then the log, within the one limit.
+                // One wait in all: the data, then the log, within the one limit; nothing before them waits.
                 let until = Instant::now() + FLUSH_WITHIN;
-                guarded("mailboxes", drain_mailboxes);
+                guarded("mailboxes", drain_for_save);
                 let flusher = with(|a| a.store.flusher());
                 let written = flusher.is_some_and(|f: Flusher| f.flush(until.saturating_duration_since(Instant::now())));
                 log(&format!("the Windows session ends; data written: {written}"));
@@ -3106,6 +3172,18 @@ mod tests {
         for n in [Named::SignOut, Named::Restart, Named::ShutDown] {
             assert_eq!(run_logged(n, false), (ActionOutcome::Failed(Failure::Unsaved), vec![Asked::Flush]), "{n:?}");
         }
+    }
+
+    /// Review B2: a step is reported shown only after a frame that drew it was drawn whole and composed, and only
+    /// once; a failed frame reports nothing, so the step stays unshown and cannot be chosen.
+    #[test]
+    fn only_a_drawn_frame_reports_the_step_shown() {
+        assert_eq!(step_to_report(Some(4), true, true, None), Some(4), "drawn and composed");
+        assert_eq!(step_to_report(Some(4), true, true, Some(3)), Some(4), "an earlier step was reported");
+        assert_eq!(step_to_report(Some(4), false, true, None), None, "the frame failed");
+        assert_eq!(step_to_report(Some(4), true, false, None), None, "not composed");
+        assert_eq!(step_to_report(Some(4), true, true, Some(4)), None, "reported already");
+        assert_eq!(step_to_report(None, true, true, None), None, "no step drawn");
     }
 
     /// The step's lines come from the one rule that decides whether it fits.

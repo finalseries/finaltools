@@ -180,31 +180,34 @@ impl Renderer {
         Ok(t)
     }
 
-    /// Paints the whole client area. A lost target is dropped and made again on the next paint.
-    pub fn paint(&mut self, hwnd: HWND, scene: &Scene) {
-        self.frame(hwnd, scene.dpi as f32, |r, t, width, height| r.draw(t, scene, width, height));
+    /// Paints the whole client area; whether the whole frame was drawn. A lost target is dropped and made again on
+    /// the next paint.
+    pub fn paint(&mut self, hwnd: HWND, scene: &Scene) -> bool {
+        self.frame(hwnd, scene.dpi as f32, |r, t, width, height| r.draw(t, scene, width, height))
     }
 
-    /// One frame over the whole client area at `dpi`: `draw` gets the target and the size in DIP.
-    fn frame(&mut self, hwnd: HWND, dpi: f32, draw: impl FnOnce(&Self, &ID2D1HwndRenderTarget, f32, f32) -> Result<()>) {
+    /// One frame over the whole client area at `dpi`: `draw` gets the target and the size in DIP. Whether the frame
+    /// was drawn: the target was there, every drawing step succeeded, and the draw ended without error.
+    fn frame(&mut self, hwnd: HWND, dpi: f32, draw: impl FnOnce(&Self, &ID2D1HwndRenderTarget, f32, f32) -> Result<()>) -> bool {
         let mut rc = RECT::default();
         // SAFETY: plain query on our window.
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
         let size = D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 };
-        let Ok(t) = self.target(hwnd, size, dpi) else { return };
+        let Ok(t) = self.target(hwnd, size, dpi) else { return false };
         let width = size.width as f32 * 96.0 / dpi;
         let height = size.height as f32 * 96.0 / dpi;
         // SAFETY: drawing calls between BeginDraw and EndDraw on a target we own.
-        let ended = unsafe {
+        let (drawn, ended) = unsafe {
             t.BeginDraw();
-            let _ = draw(self, &t, width, height);
-            t.EndDraw(None, None)
+            let drawn = draw(self, &t, width, height);
+            (drawn, t.EndDraw(None, None))
         };
         if ended.is_err() {
             self.target = None;
         }
+        drawn.is_ok() && ended.is_ok()
     }
 
     fn draw(&self, t: &ID2D1HwndRenderTarget, scene: &Scene, width: f32, height: f32) -> Result<()> {
@@ -399,7 +402,7 @@ const THUMB_GAP: f32 = 8.0;
 impl Renderer {
     /// Paints the history mode: the whole client area.
     pub fn paint_history(&mut self, hwnd: HWND, scene: &HistoryScene) {
-        self.frame(hwnd, scene.dpi as f32, |r, t, width, height| r.draw_history(t, scene, width, height));
+        let _ = self.frame(hwnd, scene.dpi as f32, |r, t, width, height| r.draw_history(t, scene, width, height));
     }
 
     /// At a hide from the history mode: the render target and the Direct2D factory are let go and a new factory is
