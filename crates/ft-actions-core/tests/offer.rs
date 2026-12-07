@@ -256,7 +256,7 @@ fn req_323_one_action_per_enabled_engine_in_list_order() {
         engines: vec![
             Engine::new("B", "https://b.example/?q={q}", true).unwrap(),
             Engine::new("Off", "https://off.example/?q={q}", false).unwrap(),
-            Engine::new("A", "https://{q}.a.example/", true).unwrap(),
+            Engine::new("A", "https://a.example/find/{q}", true).unwrap(),
         ],
         ..ActionSettings::default()
     };
@@ -265,10 +265,15 @@ fn req_323_one_action_per_enabled_engine_in_list_order() {
         after,
         [
             ContentAction::WebSearch { engine: "B".into(), host: "b.example".into(), url: "https://b.example/?q=x%20y".into() },
-            ContentAction::WebSearch { engine: "A".into(), host: "".into(), url: "https://x%20y.a.example/".into() },
+            ContentAction::WebSearch { engine: "A".into(), host: "a.example".into(), url: "https://a.example/find/x%20y".into() },
         ]
     );
     assert_eq!(after[1].display(), "用A搜索");
+
+    // REQ-324: `..` would leave A's path, so only B searches it.
+    let Offer::Query { after, .. } = offer(&cx(None, "..", None), &settings) else { panic!() };
+    let engines: Vec<String> = after.iter().map(|a| a.display().into_owned()).collect();
+    assert_eq!(engines, ["用B搜索"]);
 }
 
 #[test]

@@ -82,7 +82,7 @@ fn decode(value: &str) -> String {
 #[test]
 fn k11_the_query_value_is_exactly_the_text() {
     let bing = Template::parse("https://www.bing.com/search?q={q}").unwrap();
-    let url = bing.url_for("a&b #1 中文");
+    let url = bing.url_for("a&b #1 中文").unwrap();
     assert_eq!(url, "https://www.bing.com/search?q=a%26b%20%231%20%E4%B8%AD%E6%96%87");
     assert_eq!(query_value(&url, "q"), ["a&b #1 中文"]);
     assert_eq!(url.matches('&').count() + url.matches('#').count(), 0, "no other parameter or fragment");
@@ -109,7 +109,7 @@ fn req_324_every_special_character_is_only_searched_for() {
         ("q={q}", "q%3D%7Bq%7D"),
     ];
     for (text, encoded) in cases {
-        let url = baidu.url_for(text);
+        let url = baidu.url_for(text).unwrap();
         assert_eq!(url, format!("https://www.baidu.com/s?wd={encoded}"), "{text:?}");
         assert_eq!(query_value(&url, "wd"), [text], "{text:?}");
     }
@@ -118,7 +118,48 @@ fn req_324_every_special_character_is_only_searched_for() {
 #[test]
 fn req_324_the_text_fills_the_placeholder_wherever_it_sits() {
     let wiki = Template::parse("https://en.wikipedia.org/wiki/Special:Search/{q}").unwrap();
-    assert_eq!(wiki.url_for("a/b?c"), "https://en.wikipedia.org/wiki/Special:Search/a%2Fb%3Fc");
+    assert_eq!(wiki.url_for("a/b?c").unwrap(), "https://en.wikipedia.org/wiki/Special:Search/a%2Fb%3Fc");
     let tail = Template::parse("https://example.com/s?q={q}&lang=zh").unwrap();
-    assert_eq!(tail.url_for("x&lang=en"), "https://example.com/s?q=x%26lang%3Den&lang=zh");
+    assert_eq!(tail.url_for("x&lang=en").unwrap(), "https://example.com/s?q=x%26lang%3Den&lang=zh");
+}
+
+/// SAFE-302: the search text must not choose where the address goes, so `{q}` may not sit in the host part.
+#[test]
+fn req_321_a_placeholder_in_the_host_part_is_refused() {
+    for text in [
+        "https://{q}.a.example/",
+        "https://a{q}/s",
+        "https://{q}",
+        "http://a.example:{q}/",
+        "https://user{q}@a.example/",
+    ] {
+        assert_eq!(Template::parse(text), Err(TemplateError::PlaceholderInAuthority), "{text:?}");
+    }
+}
+
+/// REQ-324: a path segment that is exactly `.` or `..` would be dropped or climb a level once the address
+/// is normalized, losing the search text and a fixed segment, so that engine offers nothing for that text.
+#[test]
+fn req_324_a_dot_segment_in_the_path_gives_no_address() {
+    let cases = [
+        ("https://x/find/{q}/view", "..", None),
+        ("https://x/find/{q}/view", ".", None),
+        ("https://x/find/{q}", "..", None),
+        ("https://x/find/{q}?lang=zh", "..", None),
+        ("https://x/find/{q}#top", ".", None),
+        ("https://x/a/.{q}/b", ".", None),
+        ("https://x/a/%2E{q}/b", ".", None),
+        ("https://x/find/{q}/view", "...", Some("https://x/find/.../view")),
+        ("https://x/find/{q}/view", "a..", Some("https://x/find/a../view")),
+        ("https://x/find/{q}/view", "../x", Some("https://x/find/..%2Fx/view")),
+        ("https://x/find/{q}/view", "%2E%2E", Some("https://x/find/%252E%252E/view")),
+        ("https://x/find/v{q}/view", "..", Some("https://x/find/v../view")),
+        // In the query or the fragment a dot is only text.
+        ("https://x/s?q={q}", "..", Some("https://x/s?q=..")),
+        ("https://x/s/view?q={q}", ".", Some("https://x/s/view?q=.")),
+        ("https://x/s#{q}", "..", Some("https://x/s#..")),
+    ];
+    for (template, text, url) in cases {
+        assert_eq!(Template::parse(template).unwrap().url_for(text).as_deref(), url, "{template} {text:?}");
+    }
 }

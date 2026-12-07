@@ -7,9 +7,16 @@ pub const SEARCH_TEXT_LIMIT: usize = 2_000;
 /// The query placeholder of a template.
 pub const PLACEHOLDER: &str = "{q}";
 
-/// An address template that starts with `http://` or `https://` (any case) and holds exactly one `{q}`.
+/// An address template that starts with `http://` or `https://` (any case) and holds exactly one `{q}`, after
+/// the host part.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Template(String);
+pub struct Template {
+    text: String,
+    /// Where `{q}` starts.
+    at: usize,
+    /// `{q}` sits in the path, not the query or the fragment.
+    in_path: bool,
+}
 
 /// Why a template was refused (REQ-321).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,43 +25,66 @@ pub enum TemplateError {
     Scheme,
     NoPlaceholder,
     ManyPlaceholders,
+    /// `{q}` sits in the host part (user, host or port): the text would choose where the address goes
+    /// (SAFE-302).
+    PlaceholderInAuthority,
 }
 
 impl Template {
     pub fn parse(text: &str) -> Result<Template, TemplateError> {
-        let scheme_ok = ["http://", "https://"]
-            .iter()
-            .any(|s| text.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)));
-        if !scheme_ok {
-            return Err(TemplateError::Scheme);
+        let scheme = ["http://", "https://"]
+            .into_iter()
+            .find(|s| text.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)))
+            .ok_or(TemplateError::Scheme)?;
+        let at = match text.matches(PLACEHOLDER).count() {
+            0 => return Err(TemplateError::NoPlaceholder),
+            1 => text.find(PLACEHOLDER).unwrap_or_default(),
+            _ => return Err(TemplateError::ManyPlaceholders),
+        };
+        let authority_end = authority_end(text, scheme.len());
+        if at < authority_end {
+            return Err(TemplateError::PlaceholderInAuthority);
         }
-        match text.matches(PLACEHOLDER).count() {
-            0 => Err(TemplateError::NoPlaceholder),
-            1 => Ok(Template(text.to_owned())),
-            _ => Err(TemplateError::ManyPlaceholders),
-        }
+        let in_path = !text[authority_end..at].contains(['?', '#']);
+        Ok(Template { text: text.to_owned(), at, in_path })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 
     /// REQ-324: the address with the text, UTF-8 percent-encoded, in place of `{q}`. Every byte but the
     /// unreserved ones of RFC 3986 is encoded, so the text can change no part of the address but its own.
-    pub fn url_for(&self, text: &str) -> String {
-        self.0.replacen(PLACEHOLDER, &percent_encode(text), 1)
+    ///
+    /// `None` when `{q}` is in the path and its segment would be exactly `.` or `..` (`%2E` counts as a dot):
+    /// normalizing the address would drop that segment or climb out of it, so this engine offers no search
+    /// for that text.
+    pub fn url_for(&self, text: &str) -> Option<String> {
+        let (before, after) = (&self.text[..self.at], &self.text[self.at + PLACEHOLDER.len()..]);
+        let encoded = percent_encode(text);
+        if self.in_path {
+            let start = before.rfind('/').map_or(0, |i| i + 1);
+            let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            let segment = format!("{}{encoded}{}", &before[start..], &after[..end]);
+            if matches!(segment.replace("%2E", ".").replace("%2e", ".").as_str(), "." | "..") {
+                return None;
+            }
+        }
+        Some(format!("{before}{encoded}{after}"))
     }
 
-    /// The host as written, such as `www.bing.com`; empty when the placeholder sits in it.
+    /// The host as written, such as `www.bing.com`.
     pub fn host(&self) -> &str {
-        let after_scheme = self.0.split_once("://").map_or("", |(_, rest)| rest);
-        let host = after_scheme.split(['/', '?', '#', ':']).next().unwrap_or_default();
-        if host.contains(PLACEHOLDER) {
-            ""
-        } else {
-            host
-        }
+        let start = self.text.find("://").map_or(0, |i| i + 3);
+        let authority = &self.text[start..authority_end(&self.text, start)];
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        host.split(':').next().unwrap_or_default()
     }
+}
+
+/// Where the host part that starts at `start` ends: at the first `/`, `?` or `#`.
+fn authority_end(text: &str, start: usize) -> usize {
+    text[start..].find(['/', '?', '#']).map_or(text.len(), |i| start + i)
 }
 
 fn percent_encode(text: &str) -> String {

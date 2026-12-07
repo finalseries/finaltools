@@ -106,10 +106,12 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
                 out.push(ContentAction::GoToPath { text: text.to_owned(), form });
             }
             (ContentKind::WebSearch, Selected::Text(text)) => {
-                out.extend(settings.engines.iter().filter(|e| e.enabled).map(|e| ContentAction::WebSearch {
-                    engine: e.name.clone(),
-                    host: e.template.host().to_owned(),
-                    url: e.template.url_for(text),
+                out.extend(settings.engines.iter().filter(|e| e.enabled).filter_map(|e| {
+                    Some(ContentAction::WebSearch {
+                        engine: e.name.clone(),
+                        host: e.template.host().to_owned(),
+                        url: e.template.url_for(text)?,
+                    })
                 }));
             }
             (ContentKind::CopyPath, Selected::Files(files)) => {
