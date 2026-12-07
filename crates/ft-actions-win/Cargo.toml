@@ -1,0 +1,27 @@
+[package]
+name = "ft-actions-win"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Every operating-system effect of a built-in action, behind one interface that tests replace."
+
+[features]
+# Test builds: nothing is handed to a browser or to a separate Explorer process; `Recorder` keeps what would have
+# been. `Shell` and the real calls behind those two do not exist in such a build.
+desktop-tests = []
+
+[dependencies]
+ft-actions-core = { path = "../ft-actions-core", version = "0.0.0" }
+
+[dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]

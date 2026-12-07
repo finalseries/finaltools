@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-actions-win"
+version = "0.0.0"
+dependencies = [
+ "ft-actions-core",
+ "windows",
+]
+
+[[package]]
 name = "ft-clip-core"
 version = "0.0.0"
 dependencies = [
