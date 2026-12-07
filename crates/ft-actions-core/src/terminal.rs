@@ -55,6 +55,9 @@ pub enum CommandError {
     NoPlaceholder,
     /// `{path}` in the program: the program run would depend on the folder (SAFE-302).
     PlaceholderInProgram,
+    /// `{path}` where a shell reads it as code: the folder could run a command (SAFE-302, K-26). `preset` is
+    /// the built-in choice that starts that shell in the folder.
+    PathGivenToShell { preset: Terminal },
 }
 
 /// A custom command line split into its program and arguments, with `{path}` in at least one argument.
@@ -78,6 +81,7 @@ impl CustomCommand {
         if !args.iter().any(|a| a.contains(PATH_PLACEHOLDER)) {
             return Err(CommandError::NoPlaceholder);
         }
+        refuse_path_given_to_shell(&program, &args)?;
         Ok(CustomCommand { program, args })
     }
 
@@ -88,6 +92,71 @@ impl CustomCommand {
         let value = if is_windows_terminal(&self.program) { dir.replace(';', r"\;") } else { dir.to_owned() };
         let args = self.args.iter().map(|a| a.replace(PATH_PLACEHOLDER, &value)).collect();
         Launch { program: self.program.clone(), args, dir: dir.to_owned() }
+    }
+}
+
+/// Keeping the folder one argument does not keep it data when the program reading that argument is a shell
+/// that runs it. From the first word whose file name is `cmd`, `powershell` or `pwsh` (any case, `.exe` or
+/// not) to the end of the line, the program itself included, `{path}` is refused.
+///
+/// One exception: the whole value of pwsh's `-WorkingDirectory`, `-wd` or `-wo` (`about_pwsh`), while pwsh
+/// is the only shell so far and its own options still run. Those options end at a word that is not one of
+/// pwsh's documented switches or options with a value, so `-Command`, `-File`, a script name, or a name pwsh
+/// might take as an abbreviation ends them, and whatever follows is code or a script's argument.
+fn refuse_path_given_to_shell(program: &str, args: &[String]) -> Result<(), CommandError> {
+    const SWITCHES: &[&str] = &[
+        "-Interactive", "-i", "-Login", "-l", "-MTA", "-NoExit", "-noe", "-NoLogo", "-nol", "-NonInteractive",
+        "-noni", "-NoProfile", "-nop", "-NoProfileLoadTime", "-SSHServerMode", "-sshs", "-STA",
+    ];
+    const WITH_VALUE: &[&str] = &[
+        "-ConfigurationFile", "-ConfigurationName", "-config", "-CustomPipeName", "-ExecutionPolicy", "-ex",
+        "-ep", "-InputFormat", "-inp", "-if", "-OutputFormat", "-o", "-of", "-SettingsFile", "-settings",
+        "-WindowStyle", "-w",
+    ];
+    const WORKING_DIRECTORY: &[&str] = &["-WorkingDirectory", "-wd", "-wo"];
+    let is = |word: &str, list: &[&str]| list.iter().any(|w| w.eq_ignore_ascii_case(word));
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Next {
+        /// Not inside pwsh's own options.
+        Code,
+        Option,
+        Value,
+        WorkingDirectory,
+    }
+    let mut shell = None;
+    let mut next = Next::Code;
+    for word in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+        if let Some(preset) = shell {
+            if word.contains(PATH_PLACEHOLDER) && !(next == Next::WorkingDirectory && word == PATH_PLACEHOLDER) {
+                return Err(CommandError::PathGivenToShell { preset });
+            }
+        }
+        if let Some((preset, is_pwsh)) = shell_of(word) {
+            next = if is_pwsh && shell.is_none() { Next::Option } else { Next::Code };
+            shell = Some(preset);
+            continue;
+        }
+        next = match next {
+            Next::Code => Next::Code,
+            Next::Value | Next::WorkingDirectory => Next::Option,
+            Next::Option if is(word, SWITCHES) => Next::Option,
+            Next::Option if is(word, WITH_VALUE) => Next::Value,
+            Next::Option if is(word, WORKING_DIRECTORY) => Next::WorkingDirectory,
+            Next::Option => Next::Code,
+        };
+    }
+    Ok(())
+}
+
+/// The preset for the shell a word names, and whether it is pwsh.
+fn shell_of(word: &str) -> Option<(Terminal, bool)> {
+    let name = word.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "cmd" => Some((Terminal::CommandPrompt, false)),
+        "powershell" => Some((Terminal::PowerShell, false)),
+        "pwsh" => Some((Terminal::PowerShell, true)),
+        _ => None,
     }
 }
 
