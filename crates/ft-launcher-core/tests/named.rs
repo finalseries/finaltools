@@ -1,0 +1,919 @@
+//! Named actions in the launcher (03's REQ-301, REQ-304 to REQ-308, REQ-311 to REQ-315, SAFE-301, spec 2.8; K-01 to
+//! K-04, K-25): found by name among entries in one order, pinned, recent and learned, switched off everywhere, and the
+//! confirm step in front of sign out, restart, shut down and clear usage history. Times are explicit milliseconds.
+
+use std::sync::Arc;
+
+use ft_actions_core::registry::{Builtin, Named, NAMED};
+use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, ScanOutcome, SOURCES};
+use ft_launcher_core::persist::{decode_user_data, encode_user_data};
+use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
+use ft_launcher_core::session::{
+    Action, ActionOutcome, ActionSettings, Choice, Command, Confirm, Effect, Event, Failure, Key, MenuItem, Notice, Pick, Section,
+    Session, Spot,
+};
+use ft_launcher_core::settings::Settings;
+use ft_launcher_core::user::UserData;
+
+const AT: PlaceInput = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+
+fn monitors() -> Vec<MonitorInfo> {
+    let b = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+    vec![MonitorInfo { primary: true, bounds: b, work: RectPx { bottom: 1032, ..b }, dpi: Dpi(96) }]
+}
+
+fn key(n: Named) -> EntryKey {
+    EntryKey::for_named(n)
+}
+
+struct H {
+    s: Session,
+    now: u64,
+}
+
+impl H {
+    /// A shown session with every source scanned, these user items, every action on.
+    fn new(user: UserData, items: &[&str]) -> H {
+        H::with(user, items, ActionSettings::default())
+    }
+
+    fn with(user: UserData, items: &[&str], actions: ActionSettings) -> H {
+        H::from(Session::with_actions(Settings::default(), user, monitors(), actions), items)
+    }
+
+    fn from(s: Session, items: &[&str]) -> H {
+        let mut h = H { s, now: 1_000 };
+        let mut b = CatalogBuilder::new();
+        for src in SOURCES {
+            b.apply(src, ScanOutcome::Ok(Vec::new()));
+        }
+        h.ev(Event::CatalogReady(Arc::new(b.build())));
+        for p in items {
+            h.ev(Event::Command(Command::AddUserItem { path: (*p).into(), is_dir: false }));
+        }
+        h.ev(Event::Hotkey { focused: false, at: AT });
+        h
+    }
+
+    /// One event, `after` milliseconds after the last.
+    fn at(&mut self, after: u64, e: Event) -> Vec<Effect> {
+        self.now += after;
+        self.s.handle(self.now, e)
+    }
+
+    fn ev(&mut self, e: Event) -> Vec<Effect> {
+        self.at(1, e)
+    }
+
+    fn type_text(&mut self, text: &str) -> Vec<Effect> {
+        self.ev(Event::TextChanged(text.into()))
+    }
+
+    fn key(&mut self, k: Key) -> Vec<Effect> {
+        self.ev(Event::Key { key: k, composing: false })
+    }
+
+    fn summon(&mut self) {
+        self.ev(Event::Hotkey { focused: false, at: AT });
+    }
+
+    /// What each selectable line shows, in display order: an entry's name, or an action's.
+    fn picks(&self) -> Vec<String> {
+        self.s
+            .view()
+            .picks()
+            .map(|(_, p)| match p {
+                Pick::Entry(r) => r.entry.name.display.to_string(),
+                Pick::Action(a) => a.action.display().into_owned(),
+            })
+            .collect()
+    }
+
+    /// The named actions shown, with their sections, in display order.
+    fn named(&self) -> Vec<(Named, Section)> {
+        self.s
+            .view()
+            .picks()
+            .filter_map(|(_, p)| match p {
+                Pick::Action(a) => match a.action {
+                    Action::Named(n) => Some((n, a.section)),
+                    Action::Content(_) => None,
+                },
+                Pick::Entry(_) => None,
+            })
+            .collect()
+    }
+
+    /// The pick that shows this named action.
+    fn pick_of(&self, n: Named) -> usize {
+        self.s
+            .view()
+            .picks()
+            .position(|(_, p)| matches!(p, Pick::Action(a) if a.action == Action::Named(n)))
+            .unwrap_or_else(|| panic!("{n:?} is shown: {:?}", self.picks()))
+    }
+
+    /// Selects the row of this named action with the arrow keys and opens it with Enter.
+    fn enter_on(&mut self, n: Named) -> Vec<Effect> {
+        let target = self.pick_of(n);
+        while self.s.view().selected != Some(target) {
+            self.key(Key::Down);
+        }
+        self.key(Key::Enter)
+    }
+
+    fn user_bytes(&self) -> String {
+        encode_user_data(self.s.user())
+    }
+}
+
+fn ran(fx: &[Effect]) -> Option<(u64, Named)> {
+    fx.iter().find_map(|e| match e {
+        Effect::Run { ticket, action: Action::Named(n) } => Some((*ticket, *n)),
+        _ => None,
+    })
+}
+
+fn asking(n: Named, choice: Choice) -> Option<Confirm> {
+    Some(Confirm { action: n, choice })
+}
+
+fn off(named: &[Named]) -> ActionSettings {
+    let mut s = ActionSettings::default();
+    s.disabled.extend(named.iter().map(|n| Builtin::from(*n)));
+    s
+}
+
+fn pinned(list: &[Named]) -> UserData {
+    UserData { pinned: list.iter().map(|n| key(*n)).collect(), ..UserData::default() }
+}
+
+/// K-01: `suoping` finds 锁屏 first; Enter hides, gives the focus back and runs it without a confirm step.
+#[test]
+fn k01_suoping_finds_lock_and_enter_runs_it() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("suoping");
+    assert_eq!(h.named(), [(Named::Lock, Section::Results)]);
+    assert_eq!(h.s.view().selected, Some(0), "REQ-301: the first line of the area");
+    let fx = h.key(Key::Enter);
+    assert_eq!(fx, [Effect::Hide { restore_previous: true }, Effect::Run { ticket: 1, action: Action::Named(Named::Lock) }]);
+    assert_eq!(h.s.confirm(), None);
+}
+
+/// REQ-308: every name of the six named actions finds it, and the four tools stay hidden until they are built.
+#[test]
+fn every_lookup_name_finds_its_action_and_the_tools_stay_hidden() {
+    let mut h = H::new(UserData::default(), &[]);
+    for row in &NAMED {
+        for name in row.names {
+            h.type_text(name);
+            let found = h.named().iter().any(|(n, _)| *n == row.action);
+            let shown = !matches!(row.action, Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker);
+            assert_eq!(found, shown, "{name}: {:?}", h.picks());
+        }
+    }
+}
+
+/// The second line's source: the synonym the match went through, with the highlights in it; none through the
+/// display name, whose characters carry the highlights then.
+#[test]
+fn a_row_keeps_the_name_it_was_found_by() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("reboot");
+    let a = &h.s.view().actions[0];
+    assert_eq!((a.action.clone(), a.matched.as_deref(), a.highlights.clone()), (Action::Named(Named::Restart), Some("Reboot"), vec![0, 1, 2, 3, 4, 5]));
+    h.type_text("cq");
+    let a = &h.s.view().actions[0];
+    assert_eq!((a.action.clone(), a.matched.as_deref(), a.highlights.clone()), (Action::Named(Named::Restart), None, vec![0, 1]));
+}
+
+/// 03's 1.3 ③: entries and named actions share 01's order: the level, the shorter name, and above both what was
+/// learned for the query (REQ-56), with the higher count first.
+#[test]
+fn named_actions_rank_among_entries_by_the_01_order() {
+    let mut h = H::new(UserData::default(), &[r"D:\docs\sleepy.txt", r"D:\docs\a sleep.txt"]);
+    h.type_text("slee");
+    assert_eq!(h.picks()[..3], ["睡眠", "sleepy.txt", "a sleep.txt"], "prefix before a later word; the shorter display name first");
+    for _ in 0..2 {
+        h.summon();
+        h.type_text("slee");
+        let target = h.picks().iter().position(|p| p == "sleepy.txt").expect("shown");
+        while h.s.view().selected != Some(target) {
+            h.key(Key::Down);
+        }
+        let ticket = h
+            .key(Key::Enter)
+            .iter()
+            .find_map(|e| match e {
+                Effect::Launch { ticket, .. } => Some(*ticket),
+                _ => None,
+            })
+            .expect("the entry launches");
+        h.ev(Event::LaunchFinished { ticket, outcome: ft_launcher_core::session::LaunchOutcome::Started });
+    }
+    h.summon();
+    h.type_text("slee");
+    assert_eq!(h.picks()[..2], ["sleepy.txt", "睡眠"], "the entry learned for the query comes first");
+    for _ in 0..3 {
+        h.summon();
+        h.type_text("slee");
+        let (ticket, _) = ran(&h.enter_on(Named::Sleep)).expect("sleep runs");
+        h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+    }
+    h.summon();
+    h.type_text("slee");
+    assert_eq!(h.picks()[..2], ["睡眠", "sleepy.txt"], "learned more often, the action comes first");
+}
+
+/// REQ-305: a named action that ran is recent and learned for its query, and saved; from the pinned or recent area
+/// it is recent without a query.
+#[test]
+fn a_done_named_action_becomes_recent_and_learns() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("sm");
+    let (ticket, n) = ran(&h.enter_on(Named::Sleep)).expect("sleep runs");
+    assert_eq!(n, Named::Sleep);
+    let fx = h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+    assert_eq!(fx, [Effect::SaveUserData], "hidden: saved, no redraw");
+    assert_eq!(h.s.user().recents, [key(Named::Sleep)]);
+    assert_eq!(h.s.user().history.by_query["sm"][&key(Named::Sleep)].count, 1);
+    h.summon();
+    h.type_text("");
+    assert_eq!(h.named(), [(Named::Sleep, Section::Recent)]);
+    let (ticket, _) = ran(&h.key(Key::Enter)).expect("runs from the recent area");
+    h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+    assert_eq!(h.s.user().history.total(&key(Named::Sleep)), 2);
+    assert_eq!(h.s.user().history.by_query["sm"][&key(Named::Sleep)].count, 1, "no query from the recent area");
+}
+
+#[test]
+fn a_failed_power_action_notifies_and_records_nothing() {
+    let mut h = H::new(UserData::default(), &[]);
+    let before = h.user_bytes();
+    h.type_text("睡眠");
+    let (ticket, _) = ran(&h.key(Key::Enter)).expect("runs");
+    let failure = Failure::Unsupported;
+    let fx = h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Failed(failure) });
+    assert_eq!(fx, [Effect::Notify(Notice::ActionFailed { action: Action::Named(Named::Sleep), failure })]);
+    assert_eq!(h.user_bytes(), before);
+    for failure in [Failure::Unsaved, Failure::DevelopmentBuild, Failure::Refused] {
+        h.summon();
+        h.type_text("注销");
+        h.key(Key::Enter);
+        h.key(Key::Down);
+        let (ticket, _) = ran(&h.key(Key::Enter)).expect("runs after the confirm");
+        let fx = h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Failed(failure) });
+        assert_eq!(fx, [Effect::Notify(Notice::ActionFailed { action: Action::Named(Named::SignOut), failure })]);
+        assert_eq!(h.user_bytes(), before, "{failure:?}");
+    }
+}
+
+/// K-02, K-03, REQ-311: Enter on 关机 shows the step with Cancel selected; a held Enter's repeats and every arrow
+/// repeat do nothing; Esc closes it and then follows 01's rule (the text is cleared).
+#[test]
+fn k02_k03_the_step_asks_with_cancel_selected_and_a_held_enter_never_confirms() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("关机");
+    let fx = h.key(Key::Enter);
+    assert_eq!(fx, [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+    assert!(h.s.visible());
+    for k in [Key::Enter, Key::Down, Key::Up, Key::Enter, Key::Escape] {
+        for _ in 0..60 {
+            assert!(h.at(33, Event::KeyHeld { key: k, composing: false }).is_empty(), "{k:?} held");
+        }
+    }
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel), "K-03: still asking");
+    let fx = h.key(Key::Escape);
+    assert_eq!(fx, [Effect::Redraw, Effect::SetText(String::new()), Effect::Redraw]);
+    assert_eq!(h.s.confirm(), None);
+    assert!(h.s.visible() && h.s.text().is_empty(), "01's REQ-04: the text is cleared");
+    assert_eq!(h.key(Key::Escape), [Effect::Hide { restore_previous: true }], "then the window hides");
+}
+
+#[test]
+fn down_then_enter_proceeds_and_enter_on_cancel_cancels() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("关机");
+    h.key(Key::Enter);
+    assert_eq!(h.key(Key::Enter), [Effect::Redraw], "Enter on Cancel closes the step");
+    assert_eq!((h.s.confirm(), h.s.visible()), (None, true));
+    h.key(Key::Enter);
+    h.key(Key::Down);
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Proceed));
+    h.key(Key::Up);
+    h.key(Key::Up);
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Proceed), "the two choices toggle");
+    let fx = h.key(Key::Enter);
+    assert_eq!(fx, [Effect::Hide { restore_previous: true }, Effect::Run { ticket: 1, action: Action::Named(Named::ShutDown) }]);
+    assert_eq!(h.s.confirm(), None);
+}
+
+/// A composing key belongs to the input method: it neither moves nor takes a choice.
+#[test]
+fn a_composing_key_does_nothing_in_the_step() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("关机");
+    h.key(Key::Enter);
+    h.key(Key::Down);
+    for k in [Key::Enter, Key::Down, Key::Escape] {
+        assert!(h.ev(Event::Key { key: k, composing: true }).is_empty(), "{k:?}");
+    }
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Proceed));
+}
+
+/// K-04, REQ-305, SAFE-301: from the pinned and the recent area the step comes first too.
+#[test]
+fn k04_pinned_and_recent_restart_ask_too() {
+    let user = UserData { recents: vec![key(Named::SignOut)], ..pinned(&[Named::Restart]) };
+    let mut h = H::new(user, &[]);
+    assert_eq!(h.named(), [(Named::Restart, Section::Pinned), (Named::SignOut, Section::Recent)]);
+    assert_eq!(h.key(Key::Enter), [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::Restart, Choice::Cancel));
+    assert_eq!(h.key(Key::Enter), [Effect::Redraw], "Enter on Cancel closes it");
+    h.key(Key::Down);
+    assert_eq!(h.key(Key::Enter), [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::SignOut, Choice::Cancel));
+    assert_eq!(h.ev(Event::RowClicked(0)), [Effect::Redraw], "a click on a row cancels the step and opens nothing");
+    assert_eq!(h.s.confirm(), None);
+    assert_eq!(h.ev(Event::RowClicked(0)), [Effect::Redraw], "a click on the pinned 重启 asks");
+    assert_eq!(h.s.confirm(), asking(Named::Restart, Choice::Cancel));
+    h.key(Key::Down);
+    let (_, n) = ran(&h.key(Key::Enter)).expect("runs");
+    assert_eq!(n, Named::Restart);
+}
+
+/// SAFE-301: a step does not survive hiding, deactivation or a summon; the next summon starts over.
+#[test]
+fn safe301_hide_summon_and_deactivation_void_the_step() {
+    for void in [
+        Event::Deactivated,
+        Event::Hotkey { focused: true, at: AT },
+        Event::Hotkey { focused: false, at: AT },
+        Event::SecondInstance { at: AT },
+    ] {
+        let mut h = H::new(pinned(&[Named::ShutDown]), &[]);
+        h.key(Key::Enter);
+        h.key(Key::Down);
+        assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Proceed));
+        h.ev(void.clone());
+        assert_eq!(h.s.confirm(), None, "{void:?}");
+        h.summon();
+        assert_eq!(h.s.confirm(), None, "{void:?}: summoned again");
+        assert_eq!(ran(&h.key(Key::Enter)), None, "{void:?}: Enter asks again");
+        assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+    }
+}
+
+/// Typing, menus and a drag close the step; a row click, menu or menu choice is swallowed by it.
+#[test]
+fn typing_menus_and_a_drag_cancel() {
+    let cases: Vec<(Event, bool)> = vec![
+        (Event::TextChanged("关机x".into()), true),
+        (Event::RowClicked(0), false),
+        (Event::RowMenu(0), false),
+        (Event::WindowMenu, false),
+        (Event::WindowMenuChosen(ft_launcher_core::session::WindowItem::ClearHistory), false),
+        (Event::MenuChosen { key: key(Named::ShutDown), item: MenuItem::Unpin }, false),
+        (Event::DragEnded { top_left: PointPx { x: 10, y: 10 }, monitor: 0 }, true),
+    ];
+    for (e, goes_on) in cases {
+        let mut h = H::new(pinned(&[Named::ShutDown]), &[]);
+        h.key(Key::Enter);
+        h.key(Key::Down);
+        let before = h.user_bytes();
+        let fx = h.ev(e.clone());
+        assert_eq!(h.s.confirm(), None, "{e:?}");
+        assert_eq!(fx[0], Effect::Redraw, "{e:?}: the step closes first");
+        if !goes_on {
+            assert_eq!(fx, [Effect::Redraw], "{e:?}: nothing else");
+            assert_eq!(h.user_bytes(), before, "{e:?}");
+        }
+        assert!(ran(&fx).is_none());
+    }
+}
+
+/// What arrives from elsewhere while the step shows leaves it as it is.
+#[test]
+fn catalog_settings_and_commands_keep_the_step() {
+    let mut h = H::new(pinned(&[Named::ShutDown]), &[r"D:\docs\a.txt"]);
+    h.key(Key::Enter);
+    h.key(Key::Down);
+    let mut b = CatalogBuilder::new();
+    for src in SOURCES {
+        b.apply(src, ScanOutcome::Ok(Vec::new()));
+    }
+    for e in [
+        Event::CatalogReady(Arc::new(b.build())),
+        Event::UserItemsChecked(vec![]),
+        Event::HotkeyRegistered { ok: true },
+        Event::SettingsChanged(Settings { show_recents: false, ..Settings::default() }),
+        Event::MonitorsChanged(monitors()),
+        Event::Command(Command::AddAlias { key: EntryKey::for_user_item(r"D:\docs\a.txt"), alias: "x".into() }),
+        Event::ActionSettingsChanged(off(&[Named::Restart])),
+        Event::ActionFinished { ticket: 99, outcome: ActionOutcome::Done },
+    ] {
+        h.ev(e.clone());
+        assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Proceed), "{e:?}");
+    }
+    h.ev(Event::ActionSettingsChanged(off(&[Named::ShutDown])));
+    assert_eq!(h.s.confirm(), None, "switching the asked action off closes its step");
+}
+
+/// REQ-315: after its confirm, clear usage history hides with the focus given back, clears recents and learning,
+/// keeps the pins, saves, and runs nothing through the system or records itself.
+#[test]
+fn clear_usage_history_clears_after_confirm_and_records_nothing() {
+    let mut user = pinned(&[Named::Lock]);
+    user.record_open(Some("x"), &key(Named::Sleep));
+    user.record_open(Some("x"), &key(Named::Sleep));
+    let mut h = H::new(user, &[]);
+    h.type_text("清空使用历史");
+    assert_eq!(h.key(Key::Enter), [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::ClearUsageHistory, Choice::Cancel));
+    assert!(!h.s.user().recents.is_empty(), "nothing before the confirm");
+    h.key(Key::Down);
+    let fx = h.key(Key::Enter);
+    assert_eq!(fx, [Effect::Hide { restore_previous: true }, Effect::SaveUserData]);
+    let u = h.s.user();
+    assert!(u.recents.is_empty() && u.history.totals.is_empty() && u.history.by_query.is_empty());
+    assert_eq!(u.pinned, [key(Named::Lock)], "pins stay");
+}
+
+/// K-25, spec 2.8: a switched-off action shows nowhere, its pin and recent are kept, and it is back when switched on.
+#[test]
+fn k25_a_disabled_action_is_hidden_everywhere() {
+    let user = UserData { recents: vec![key(Named::ShutDown), key(Named::Lock)], ..pinned(&[Named::ShutDown, Named::Restart]) };
+    let mut h = H::with(user, &[], off(&[Named::ShutDown]));
+    assert_eq!(h.named(), [(Named::Restart, Section::Pinned), (Named::Lock, Section::Recent)]);
+    for q in ["关机", "Shutdown", "guanji", "gj"] {
+        h.type_text(q);
+        assert!(h.named().is_empty(), "K-25 {q}: {:?}", h.picks());
+    }
+    h.ev(Event::ActionSettingsChanged(ActionSettings::default()));
+    h.type_text("");
+    assert_eq!(
+        h.named(),
+        [(Named::ShutDown, Section::Pinned), (Named::Restart, Section::Pinned), (Named::Lock, Section::Recent)],
+        "skipped, not dropped"
+    );
+    h.type_text("关机");
+    assert_eq!(h.named(), [(Named::ShutDown, Section::Results)]);
+}
+
+/// The four tools show nowhere in this build, cannot be pinned, and a stored key of theirs is kept, not shown.
+#[test]
+fn the_four_tools_stay_hidden() {
+    let tools = [Named::WindowInfo, Named::ClipboardHistory, Named::Screenshot, Named::ColorPicker];
+    let mut h = H::new(UserData { recents: tools.iter().map(|n| key(*n)).collect(), ..pinned(&tools) }, &[]);
+    assert!(h.named().is_empty());
+    let before = h.user_bytes();
+    h.ev(Event::Command(Command::Pin(key(Named::Screenshot))));
+    assert_eq!(h.user_bytes(), before, "kept as it was");
+    for q in ["截图", "取色", "窗口信息", "剪贴板历史", "Screenshot"] {
+        h.type_text(q);
+        assert!(h.named().is_empty(), "{q}");
+    }
+}
+
+/// 01's tests keep their premise: a session from `new` shows no named action, typed or pinned.
+#[test]
+fn a_session_from_new_still_shows_no_named_action() {
+    let mut h = H::from(Session::new(Settings::default(), pinned(&[Named::Lock]), monitors()), &[]);
+    assert!(h.named().is_empty());
+    for q in ["suoping", "关机", "Lock Screen", "清空使用历史"] {
+        h.type_text(q);
+        assert!(h.named().is_empty(), "{q}");
+    }
+}
+
+/// REQ-304: a named row's menu has pin or unpin, and removal from the recent area there; no location, no
+/// administrator, no alias. A content row still has none.
+#[test]
+fn a_named_row_menu_has_pin_and_recent_removal_only() {
+    let mut h = H::new(UserData { recents: vec![key(Named::Lock)], ..UserData::default() }, &[]);
+    let fx = h.ev(Event::RowMenu(0));
+    assert_eq!(fx, [Effect::Redraw, Effect::ShowMenu { key: key(Named::Lock), items: vec![MenuItem::Pin, MenuItem::RemoveFromRecents] }]);
+    h.ev(Event::MenuChosen { key: key(Named::Lock), item: MenuItem::Pin });
+    assert_eq!(h.s.user().pinned, [key(Named::Lock)]);
+    assert_eq!(h.named(), [(Named::Lock, Section::Pinned)]);
+    let fx = h.ev(Event::RowMenu(0));
+    assert_eq!(fx, [Effect::Redraw, Effect::ShowMenu { key: key(Named::Lock), items: vec![MenuItem::Unpin] }]);
+    h.ev(Event::MenuChosen { key: key(Named::Lock), item: MenuItem::AddAlias });
+    assert!(h.s.user().aliases.is_empty(), "an item not offered does nothing");
+    h.ev(Event::RowMenu(0));
+    h.ev(Event::MenuChosen { key: key(Named::Lock), item: MenuItem::Unpin });
+    assert!(h.s.user().pinned.is_empty());
+    h.ev(Event::Command(Command::AddAlias { key: key(Named::Lock), alias: "lk".into() }));
+    assert!(h.s.user().aliases.is_empty(), "no aliases on named actions");
+    h.type_text("suoping");
+    let fx = h.ev(Event::RowMenu(0));
+    assert_eq!(fx, [Effect::Redraw, Effect::ShowMenu { key: key(Named::Lock), items: vec![MenuItem::Pin] }], "in the results");
+    h.ev(Event::MenuChosen { key: key(Named::Lock), item: MenuItem::RemoveFromRecents });
+    assert_eq!(h.s.user().recents, [key(Named::Lock)], "not offered there");
+}
+
+#[test]
+fn content_rows_still_have_no_menu() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("github.com");
+    assert!(h.ev(Event::RowMenu(0)).is_empty());
+}
+
+#[test]
+fn named_keys_round_trip_and_content_ids_do_not_parse() {
+    for row in &NAMED {
+        assert_eq!(key(row.action).named(), Some(row.action));
+        assert_eq!(key(row.action).as_str(), format!("action|{}", row.id));
+    }
+    for k in ["action|open-url", "action|web-search", "action|", "action|LOCK", "item|action|lock", "lock"] {
+        assert_eq!(EntryKey::new(k).named(), None, "{k}");
+    }
+}
+
+/// A pin and a recent of a named action are stored as keys and come back after a restart.
+#[test]
+fn a_named_pin_survives_a_restart() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("chongqi");
+    h.ev(Event::RowMenu(0));
+    h.ev(Event::MenuChosen { key: key(Named::Restart), item: MenuItem::Pin });
+    let stored = decode_user_data(&h.user_bytes()).expect("reads back");
+    let h = H::new(stored, &[]);
+    assert_eq!(h.named(), [(Named::Restart, Section::Pinned)]);
+}
+
+// ------------------------------------------------------------------------------------------------- clicks
+
+/// A shown session with 重启 and 关机 pinned: pick 0 is 重启, pick 1 is 关机.
+fn two_pins() -> H {
+    H::new(pinned(&[Named::Restart, Named::ShutDown]), &[])
+}
+
+fn press(spot: Spot, double: bool, dc: u32) -> Event {
+    Event::Pressed { spot, double, double_click_ms: dc }
+}
+
+const PROCEED: Spot = Spot::Choice(Choice::Proceed);
+const CANCEL: Spot = Spot::Choice(Choice::Cancel);
+
+/// A click on the pinned 关机 opens the step; the release of the press that opened it is that click's own.
+fn click_open(h: &mut H, dc: u32) {
+    h.at(0, press(Spot::Elsewhere, false, dc));
+    assert_eq!(h.at(90, Event::RowClicked(1)), [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+}
+
+/// A double-click on the row: the second press is Windows's double-click and lands on the proceed line. It cancels,
+/// and its release opens nothing in the rows it uncovers.
+#[test]
+fn a_double_click_cancels_and_its_release_opens_nothing() {
+    for dc in [500, 900] {
+        let mut h = two_pins();
+        click_open(&mut h, dc);
+        assert_eq!(h.at(60, press(PROCEED, true, dc)), [Effect::Redraw], "{dc}");
+        assert_eq!(h.s.confirm(), None);
+        assert!(h.at(80, Event::RowClicked(1)).is_empty(), "{dc}: swallowed");
+        assert!(h.s.visible() && h.s.confirm().is_none());
+    }
+}
+
+/// A press Windows flags as a double-click cancels however long after the step opened it comes.
+#[test]
+fn a_late_double_flagged_press_cancels() {
+    for dc in [500, 900] {
+        let mut h = two_pins();
+        click_open(&mut h, dc);
+        assert_eq!(h.at(u64::from(dc) * 3, press(PROCEED, true, dc)), [Effect::Redraw], "{dc}");
+        assert_eq!(h.s.confirm(), None);
+        assert!(h.at(80, Event::Released { spot: PROCEED }).is_empty(), "{dc}: the step is gone");
+        assert!(h.s.visible());
+    }
+}
+
+/// A plain press sooner than the double-click time after the step opened cancels, wherever it lands.
+#[test]
+fn a_fast_plain_press_cancels() {
+    for dc in [500, 900] {
+        for spot in [PROCEED, CANCEL, Spot::Elsewhere] {
+            let mut h = two_pins();
+            click_open(&mut h, dc);
+            h.at(u64::from(dc) - 1, press(spot, false, dc));
+            assert_eq!(h.s.confirm(), None, "{dc} {spot:?}");
+            assert!(h.at(50, Event::Released { spot }).is_empty());
+        }
+    }
+}
+
+/// Amendment 1: the guard runs from when the step opened, not from the opening press. A first click held longer
+/// than the double-click time, then a quick second click, does not confirm.
+#[test]
+fn a_slow_first_click_then_a_quick_second_click_does_not_confirm() {
+    for dc in [500, 900] {
+        let mut h = two_pins();
+        h.at(0, press(Spot::Elsewhere, false, dc));
+        h.at(u64::from(dc) + 200, Event::RowClicked(1));
+        assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+        let fx = h.at(80, press(PROCEED, false, dc));
+        assert_eq!(fx, [Effect::Redraw]);
+        let fx = h.at(60, Event::RowClicked(1));
+        assert!(fx.is_empty() && h.s.confirm().is_none(), "{dc}: {fx:?}");
+    }
+}
+
+/// Amendment 1: a step opened by a release whose press never arrived is guarded the same way.
+#[test]
+fn a_step_opened_by_a_release_without_its_press_takes_no_quick_press() {
+    for dc in [500, 900] {
+        let mut h = two_pins();
+        assert_eq!(h.at(0, Event::RowClicked(1)), [Effect::Redraw]);
+        h.at(40, press(PROCEED, false, dc));
+        let fx = h.at(40, Event::Released { spot: PROCEED });
+        assert!(ran(&fx).is_none() && h.s.confirm().is_none(), "{dc}: {fx:?}");
+    }
+}
+
+/// An Enter-opened step is guarded too: a click right after Enter does not confirm.
+#[test]
+fn an_enter_opened_step_takes_no_quick_press() {
+    let mut h = two_pins();
+    h.key(Key::Down);
+    h.key(Key::Enter);
+    h.at(300, press(PROCEED, false, 500));
+    assert!(ran(&h.at(50, Event::Released { spot: PROCEED })).is_none());
+    assert_eq!(h.s.confirm(), None);
+}
+
+/// A plain press at the double-click time after the step opened, released on the proceed line, runs it.
+#[test]
+fn a_fresh_press_and_release_on_proceed_proceeds() {
+    for dc in [500, 900] {
+        let mut h = two_pins();
+        click_open(&mut h, dc);
+        assert!(h.at(u64::from(dc), press(PROCEED, false, dc)).is_empty(), "{dc}: armed");
+        let fx = h.at(120, Event::Released { spot: PROCEED });
+        assert_eq!(fx, [Effect::Hide { restore_previous: true }, Effect::Run { ticket: 1, action: Action::Named(Named::ShutDown) }], "{dc}");
+    }
+}
+
+#[test]
+fn a_slow_setting_holds_a_press_at_800() {
+    let mut h = two_pins();
+    click_open(&mut h, 900);
+    h.at(800, press(PROCEED, false, 900));
+    assert!(ran(&h.at(50, Event::Released { spot: PROCEED })).is_none());
+}
+
+/// Press and release must both be on the proceed line; anything else closes the step.
+#[test]
+fn a_press_and_release_on_different_places_cancel() {
+    for (down, up) in [(CANCEL, PROCEED), (PROCEED, CANCEL), (PROCEED, Spot::Elsewhere), (CANCEL, CANCEL)] {
+        let mut h = two_pins();
+        click_open(&mut h, 500);
+        h.at(600, press(down, false, 500));
+        assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel), "{down:?}: armed, still open");
+        let fx = h.at(80, Event::Released { spot: up });
+        assert_eq!(fx, [Effect::Redraw], "{down:?} {up:?}");
+        assert_eq!(h.s.confirm(), None);
+    }
+}
+
+/// A release with no press of its own while the step shows does nothing.
+#[test]
+fn a_release_without_its_press_does_nothing() {
+    let mut h = two_pins();
+    click_open(&mut h, 500);
+    assert!(h.at(700, Event::Released { spot: PROCEED }).is_empty());
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+}
+
+/// A press elsewhere (the input row, the input box, the notice) cancels; that click's release on a row opens nothing.
+#[test]
+fn a_press_elsewhere_cancels_and_swallows_its_release() {
+    let mut h = two_pins();
+    click_open(&mut h, 500);
+    assert_eq!(h.at(900, press(Spot::Elsewhere, false, 500)), [Effect::Redraw]);
+    assert!(h.at(60, Event::RowClicked(0)).is_empty());
+    assert_eq!(h.s.confirm(), None);
+    h.at(900, press(Spot::Elsewhere, false, 500));
+    assert_eq!(h.at(60, Event::RowClicked(0)), [Effect::Redraw], "the next click is a click again");
+    assert_eq!(h.s.confirm(), asking(Named::Restart, Choice::Cancel));
+}
+
+/// A third fast click finds no step: it opens the step again at most, with Cancel selected.
+#[test]
+fn a_third_fast_click_finds_no_step() {
+    let mut h = two_pins();
+    click_open(&mut h, 500);
+    h.at(60, press(PROCEED, true, 500));
+    h.at(60, Event::RowClicked(1));
+    h.at(60, press(Spot::Elsewhere, false, 500));
+    assert_eq!(h.at(60, Event::RowClicked(1)), [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
+    h.at(60, press(PROCEED, false, 500));
+    assert!(ran(&h.at(60, Event::Released { spot: PROCEED })).is_none());
+}
+
+// --------------------------------------------------------------------------------------------- every order
+
+/// A place on the desk, as the adapter maps it: line 1 is the first pin (重启) or the step's Cancel, line 2 the second
+/// pin (关机) or the step's proceed line; `L2b` is line 2 too, far enough from `L2` that Windows does not pair them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    L1,
+    L2,
+    L2b,
+    Input,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum In {
+    Down(Place),
+    Up(Place),
+    EnterDown,
+    EnterUp,
+    ArrowDown,
+    Esc,
+    Deactivate,
+    Hotkey,
+}
+
+const DC: u64 = 500;
+
+const INPUTS: [In; 13] = [
+    In::Down(Place::L1),
+    In::Down(Place::L2),
+    In::Down(Place::L2b),
+    In::Down(Place::Input),
+    In::Up(Place::L1),
+    In::Up(Place::L2),
+    In::Up(Place::Input),
+    In::EnterDown,
+    In::EnterUp,
+    In::ArrowDown,
+    In::Esc,
+    In::Deactivate,
+    In::Hotkey,
+];
+
+/// The adapter and Windows around a real session: a press is a double-click when it follows the last press within
+/// the double-click time at the same place and that press was not itself one; every press reaches the session; a
+/// release is `Released` while the step shows and `RowClicked` on a row otherwise; a held Enter repeats. The session
+/// has no catalog: the two pinned named actions need none.
+struct Desk {
+    s: Session,
+    now: u64,
+    last_down: Option<(u64, Place, bool)>,
+    enter_down: bool,
+    /// When the step last opened.
+    opened: Option<u64>,
+    /// The last press while the step showed: its time, place and double flag.
+    arming: Option<(u64, Place, bool)>,
+    trace: Option<Vec<String>>,
+}
+
+impl Desk {
+    fn new(traced: bool) -> Desk {
+        let mut s = Session::with_actions(Settings::default(), pinned(&[Named::Restart, Named::ShutDown]), monitors(), ActionSettings::default());
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        Desk { s, now: 1_000, last_down: None, enter_down: false, opened: None, arming: None, trace: traced.then(Vec::new) }
+    }
+
+    /// The confirm-first action this input ran, with whether it ran by a deliberate choice.
+    fn input(&mut self, after: u64, i: In) -> Option<(Named, bool)> {
+        self.now += after;
+        let now = self.now;
+        let open = self.s.confirm().is_some();
+        let mut fresh_enter_on_proceed = false;
+        let mut release_at = None;
+        let event = match i {
+            In::Down(p) => {
+                let double = self.last_down.is_some_and(|(t, q, was)| !was && now - t <= DC && q == p);
+                self.last_down = Some((now, p, double));
+                self.arming = open.then_some((now, p, double));
+                let spot = match (open, p) {
+                    (true, Place::L1) => CANCEL,
+                    (true, Place::L2 | Place::L2b) => PROCEED,
+                    _ => Spot::Elsewhere,
+                };
+                Some(press(spot, double, DC as u32))
+            }
+            In::Up(p) => {
+                release_at = Some(p);
+                match (open, p) {
+                    (true, Place::L1) => Some(Event::Released { spot: CANCEL }),
+                    (true, Place::L2 | Place::L2b) => Some(Event::Released { spot: PROCEED }),
+                    (true, Place::Input) => Some(Event::Released { spot: Spot::Elsewhere }),
+                    (false, Place::L1) => Some(Event::RowClicked(0)),
+                    (false, Place::L2 | Place::L2b) => Some(Event::RowClicked(1)),
+                    (false, Place::Input) => None,
+                }
+            }
+            In::EnterDown => {
+                let held = std::mem::replace(&mut self.enter_down, true);
+                fresh_enter_on_proceed = !held && self.s.confirm().is_some_and(|c| c.choice == Choice::Proceed);
+                Some(if held { Event::KeyHeld { key: Key::Enter, composing: false } } else { Event::Key { key: Key::Enter, composing: false } })
+            }
+            In::EnterUp => {
+                self.enter_down = false;
+                None
+            }
+            In::ArrowDown => Some(Event::Key { key: Key::Down, composing: false }),
+            In::Esc => Some(Event::Key { key: Key::Escape, composing: false }),
+            In::Deactivate => Some(Event::Deactivated),
+            In::Hotkey => Some(Event::Hotkey { focused: false, at: AT }),
+        };
+        let Some(event) = event else {
+            if let Some(t) = &mut self.trace {
+                t.push(format!("t={now:>5} {i:?}"));
+            }
+            return None;
+        };
+        let shown = self.trace.is_some().then(|| format!("{event:?}"));
+        let fx = self.s.handle(now, event);
+        if !open && self.s.confirm().is_some() {
+            self.opened = Some(now);
+            self.arming = None;
+        }
+        let run = fx.iter().find_map(|e| match e {
+            Effect::Run { action: Action::Named(n), .. } if n.row().confirm => Some(*n),
+            _ => None,
+        });
+        if let (Some(t), Some(shown)) = (&mut self.trace, shown) {
+            t.push(format!("t={now:>5} {i:?} -> {shown} => {:?}{}", self.s.confirm(), run.map_or(String::new(), |n| format!(" RUN {n:?}"))));
+        }
+        let n = run?;
+        let by_click = matches!(release_at, Some(Place::L2 | Place::L2b))
+            && self.arming.is_some_and(|(t, p, double)| {
+                !double && matches!(p, Place::L2 | Place::L2b) && self.opened.is_some_and(|o| t >= o && t - o >= DC)
+            });
+        Some((n, open && (fresh_enter_on_proceed || by_click)))
+    }
+}
+
+/// Plays an order of inputs: whether a confirm-first action ran by a deliberate choice, or `Err(trace)` when one
+/// ran without it.
+fn play(order: &[(u64, In)]) -> Result<bool, String> {
+    let mut d = Desk::new(false);
+    for &(after, i) in order {
+        match d.input(after, i) {
+            Some((_, true)) => return Ok(true),
+            Some((_, false)) => {
+                let mut d = Desk::new(true);
+                for &(after, i) in order {
+                    d.input(after, i);
+                }
+                return Err(d.trace.unwrap_or_default().join("\n"));
+            }
+            None => {}
+        }
+    }
+    Ok(false)
+}
+
+/// The only ways to run a confirm-first action are a fresh Enter on the proceed choice, or a plain press and release
+/// on the proceed line whose press came at least the double-click time after the step opened. Every order of four
+/// inputs from thirteen kinds, each 40 ms or 600 ms after the last.
+#[test]
+fn every_order_of_four_inputs_runs_only_by_a_deliberate_choice() {
+    let symbols: Vec<(u64, In)> = [40u64, 600].iter().flat_map(|g| INPUTS.iter().map(move |i| (*g, *i))).collect();
+    let (mut total, mut ran) = (0u64, 0u64);
+    for a in &symbols {
+        for b in &symbols {
+            for c in &symbols {
+                for d in &symbols {
+                    total += 1;
+                    match play(&[*a, *b, *c, *d]) {
+                        Ok(r) => ran += u64::from(r),
+                        Err(trace) => panic!("ran without a deliberate choice:\n{trace}"),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(total, 26u64.pow(4));
+    assert!(ran > 100, "the orders reach the action: {ran}");
+}
+
+/// Longer orders, drawn from a fixed seed: five to twelve inputs, each 0 to 1,200 ms after the last, so the gaps
+/// land on both sides of the double-click time and on it.
+#[test]
+fn long_random_orders_run_only_by_a_deliberate_choice() {
+    let mut seed: u64 = 0x5eed_0311_5afe_0301;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut ran = 0u32;
+    for _ in 0..40_000 {
+        let len = 5 + next(8) as usize;
+        let order: Vec<(u64, In)> = (0..len).map(|_| (next(1_201), INPUTS[next(INPUTS.len() as u64) as usize])).collect();
+        match play(&order) {
+            Ok(r) => ran += u32::from(r),
+            Err(trace) => panic!("ran without a deliberate choice:\n{trace}"),
+        }
+    }
+    assert!(ran > 100, "the orders reach the action: {ran}");
+}

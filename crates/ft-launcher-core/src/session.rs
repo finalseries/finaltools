@@ -3,20 +3,20 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome};
+pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome, Power};
 pub use ft_actions_core::settings::ActionSettings;
 pub use ft_common::summon::SummonGate;
 
 use ft_actions_core::content::Context;
 use ft_actions_core::offer::{offer, Offer};
-use ft_actions_core::registry::{Builtin, ContentKind, CONTENT, NAMED};
+use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
-use crate::search::{search, SearchSet};
+use crate::search::{ranked, search, search_named, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use crate::text::Query;
 use crate::user::UserData;
@@ -58,14 +58,38 @@ pub struct Row {
     pub highlights: Vec<u32>,
 }
 
-/// An action shown in the result area (03's REQ-304). Never pinned, recent or learned (03's REQ-305): nothing
-/// turns it into an [`EntryKey`].
+/// An action shown in the result area (03's REQ-304). Only a named action can be pinned, recent or learned
+/// (03's REQ-305): [`EntryKey::for_named`] takes a [`Named`], and no content action converts to one.
 #[derive(Clone, Debug)]
 pub struct ActionRow {
     pub action: Action,
     pub section: Section,
-    /// Character indices to mark in the name.
+    /// Character indices to mark in `matched` when it is set, else in the name.
     pub highlights: Vec<u32>,
+    /// The lookup name a named action was found by, when it is not its display name.
+    pub matched: Option<Box<str>>,
+}
+
+/// The confirm step of a named action that asks first (03's REQ-311), as it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    pub action: Named,
+    /// The choice Enter takes: Cancel when the step opens.
+    pub choice: Choice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Cancel,
+    Proceed,
+}
+
+/// Where a press or release landed while the confirm step shows: inside the drawn rectangle of a choice, or anywhere
+/// else (the prompt line, the input row, the input box, the notice, outside the window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Choice(Choice),
+    Elsewhere,
 }
 
 /// What a selectable line shows: an entry or an action.
@@ -218,8 +242,15 @@ pub enum Event {
     SecondInstance { at: PlaceInput },
     HotkeyRegistered { ok: bool },
     TextChanged(String),
-    /// `composing` is set while an input method holds uncommitted text (REQ-54).
+    /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54).
     Key { key: Key, composing: bool },
+    /// An auto-repeat of a held key: it never confirms or opens a confirm step (03's REQ-311).
+    KeyHeld { key: Key, composing: bool },
+    /// A left-button press in any window of the launcher. `double`: Windows reported it as the second press of a
+    /// double-click. `double_click_ms`: the system's double-click time at that press.
+    Pressed { spot: Spot, double: bool, double_click_ms: u32 },
+    /// A left-button release while the confirm step shows; it replaces `RowClicked` then.
+    Released { spot: Spot },
     /// A click on pick `n`.
     RowClicked(usize),
     /// The item menu of pick `n`; an action has none.
@@ -285,6 +316,23 @@ struct Pending {
     learns: bool,
 }
 
+/// Run and not finished: the action and the query a success is learned for.
+struct Running {
+    action: Action,
+    query: Option<Box<str>>,
+}
+
+/// The confirm step while it shows.
+#[derive(Clone)]
+struct Asking {
+    shown: Confirm,
+    /// When the step opened: a press sooner than the double-click time after it cancels.
+    opened_at: u64,
+    /// The choice a plain press landed on; its release on the same choice takes it.
+    armed: Option<Choice>,
+    query: Option<Box<str>>,
+}
+
 pub struct Session {
     settings: Settings,
     user: UserData,
@@ -300,10 +348,21 @@ pub struct Session {
     view: View,
     pending: BTreeMap<u64, Pending>,
     /// Actions run and not finished, by ticket.
-    running: BTreeMap<u64, Action>,
+    running: BTreeMap<u64, Running>,
     next_ticket: u64,
     menu: Option<OpenMenu>,
     actions: ActionSettings,
+    /// The named actions this build runs, with their lookup names.
+    named: Vec<Arc<NamedItem>>,
+    asking: Option<Asking>,
+    /// A press cancelled the confirm step: the click's release opens nothing.
+    swallow_release: bool,
+}
+
+/// The named actions a session can find, with their lookup names indexed once per process: they never change.
+fn named_items() -> &'static [Arc<NamedItem>] {
+    static ITEMS: OnceLock<Vec<Arc<NamedItem>>> = OnceLock::new();
+    ITEMS.get_or_init(|| NAMED.iter().filter(|r| route(r.action).is_some()).map(|r| Arc::new(NamedItem::new(r.action))).collect())
 }
 
 impl Session {
@@ -335,6 +394,9 @@ impl Session {
             next_ticket: 1,
             menu: None,
             actions,
+            named: named_items().to_vec(),
+            asking: None,
+            swallow_release: false,
         }
     }
 
@@ -362,10 +424,29 @@ impl Session {
     pub fn action_settings(&self) -> &ActionSettings {
         &self.actions
     }
+    /// The confirm step while it shows (03's REQ-311).
+    pub fn confirm(&self) -> Option<Confirm> {
+        self.asking.as_ref().map(|a| a.shown)
+    }
 
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
+        if self.asking.is_some() {
+            match to_confirm(&event) {
+                ToConfirm::Acts => {
+                    self.in_step(now_ms, event, &mut out);
+                    return out;
+                }
+                ToConfirm::Keeps => {}
+                ToConfirm::Cancels { swallowed } => {
+                    self.close_step(&mut out);
+                    if swallowed {
+                        return out;
+                    }
+                }
+            }
+        }
         match event {
             Event::Hotkey { focused, at } => {
                 if self.visible && focused {
@@ -389,6 +470,15 @@ impl Session {
                     self.key(now_ms, key, &mut out);
                 }
             }
+            // A held Enter opens nothing after its first press (03's REQ-311); the other keys repeat as before.
+            Event::KeyHeld { key, composing } => {
+                if self.visible && !composing && key != Key::Enter {
+                    self.key(now_ms, key, &mut out);
+                }
+            }
+            Event::Pressed { .. } => self.swallow_release = false,
+            Event::Released { .. } => {}
+            Event::RowClicked(_) if std::mem::take(&mut self.swallow_release) => {}
             Event::RowClicked(n) => {
                 if self.visible && n < self.view.pick_count() {
                     self.view.selected = Some(n);
@@ -396,11 +486,22 @@ impl Session {
                 }
             }
             Event::RowMenu(n) => {
-                // An action has no item menu (the operator's decision 7.2 for 03).
-                if let (true, Some(Pick::Entry(row))) = (self.visible, self.view.pick(n)) {
-                    let items = self.menu_items(row);
-                    let key = row.entry.key.clone();
-                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query: self.row_query(row.section) });
+                // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,
+                // unpin and removal from the recent area only (03's REQ-304).
+                let shown = match (self.visible, self.view.pick(n)) {
+                    (true, Some(Pick::Entry(row))) => Some((row.entry.key.clone(), self.menu_items(row), self.row_query(row.section))),
+                    (true, Some(Pick::Action(ActionRow { action: Action::Named(a), section, .. }))) => {
+                        let key = EntryKey::for_named(*a);
+                        let mut items = vec![if self.user.pinned.contains(&key) { MenuItem::Unpin } else { MenuItem::Pin }];
+                        if *section == Section::Recent {
+                            items.push(MenuItem::RemoveFromRecents);
+                        }
+                        Some((key, items, None))
+                    }
+                    _ => None,
+                };
+                if let Some((key, items, query)) = shown {
+                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query });
                     self.view.selected = Some(n);
                     out.push(Effect::Redraw);
                     out.push(Effect::ShowMenu { key, items });
@@ -474,13 +575,26 @@ impl Session {
                 }
             }
             Event::ActionFinished { ticket, outcome } => {
-                // Nothing is recorded either way (03's REQ-305, REQ-307).
-                if let (Some(action), ActionOutcome::Failed(failure)) = (self.running.remove(&ticket), outcome) {
-                    out.push(Effect::Notify(Notice::ActionFailed { action, failure }));
+                // A named action that ran becomes recent and is learned; a content action is not (03's REQ-305). A
+                // failure records nothing (03's REQ-307).
+                if let Some(r) = self.running.remove(&ticket) {
+                    match (r.action, outcome) {
+                        (Action::Named(n), ActionOutcome::Done) => {
+                            self.user.record_open(r.query.as_deref(), &EntryKey::for_named(n));
+                            out.push(Effect::SaveUserData);
+                            self.refresh(&mut out);
+                        }
+                        (Action::Content(_), ActionOutcome::Done) => {}
+                        (action, ActionOutcome::Failed(failure)) => out.push(Effect::Notify(Notice::ActionFailed { action, failure })),
+                    }
                 }
             }
             Event::ActionSettingsChanged(actions) => {
                 self.actions = actions;
+                // A step for an action switched off goes with it (spec 2.8).
+                if self.asking.as_ref().is_some_and(|a| !self.actions.enabled(a.shown.action)) {
+                    self.close_step(&mut out);
+                }
                 self.refresh(&mut out);
             }
             Event::SettingsChanged(settings) => {
@@ -530,6 +644,9 @@ impl Session {
     }
 
     fn summon(&mut self, now: u64, at: PlaceInput, out: &mut Vec<Effect>) {
+        // A confirm step does not survive a summon (03's SAFE-301).
+        self.asking = None;
+        self.swallow_release = false;
         if self.visible {
             if let Some(placement) = self.placement {
                 out.push(Effect::Show { placement, text: self.text.clone() });
@@ -561,6 +678,9 @@ impl Session {
     fn hide(&mut self, now: u64, restore_previous: bool, out: &mut Vec<Effect>) {
         self.visible = false;
         self.menu = None;
+        // Hiding cancels the confirm step (03's REQ-311, SAFE-301).
+        self.asking = None;
+        self.swallow_release = false;
         self.hidden_at = Some(now);
         out.push(Effect::Hide { restore_previous });
     }
@@ -610,15 +730,101 @@ impl Session {
                 self.launch(now, entry, query, OpenHow::Open, out);
             }
             Some(Pick::Action(a)) => {
-                let action = a.action.clone();
-                let ticket = self.next_ticket;
-                self.next_ticket += 1;
-                self.running.insert(ticket, action.clone());
-                // Hidden first, as for a launch, so a window the action opens keeps the foreground (03's REQ-306).
-                self.hide(now, !action.opens_window(), out);
-                out.push(Effect::Run { ticket, action });
+                let (action, query) = (a.action.clone(), self.row_query(a.section));
+                match action {
+                    // From every place a row can be run, pinned and recent included (03's REQ-305, SAFE-301).
+                    Action::Named(n) if n.row().confirm => {
+                        self.asking = Some(Asking { shown: Confirm { action: n, choice: Choice::Cancel }, opened_at: now, armed: None, query });
+                        out.push(Effect::Redraw);
+                    }
+                    Action::Named(n) => self.run_named(now, n, query, out),
+                    Action::Content(_) => self.run(now, action, None, out),
+                }
             }
             None => {}
+        }
+    }
+
+    /// Hidden first, as for a launch, so a window the action opens keeps the foreground (03's REQ-306).
+    fn run(&mut self, now: u64, action: Action, query: Option<Box<str>>, out: &mut Vec<Effect>) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.running.insert(ticket, Running { action: action.clone(), query });
+        self.hide(now, !action.opens_window(), out);
+        out.push(Effect::Run { ticket, action });
+    }
+
+    fn run_named(&mut self, now: u64, n: Named, query: Option<Box<str>>, out: &mut Vec<Effect>) {
+        match route(n) {
+            Some(Route::System) => self.run(now, Action::Named(n), query, out),
+            // 03's REQ-315: REQ-58's effect, pins kept; nothing is recorded into the history just cleared.
+            Some(Route::ClearUsageHistory) => {
+                self.hide(now, true, out);
+                self.user.clear_history();
+                out.push(Effect::SaveUserData);
+            }
+            None => {}
+        }
+    }
+
+    /// An event the confirm step acts on (03's REQ-311). Only a fresh Enter on the proceed choice, or a plain press
+    /// and release on it whose press came at least the double-click time after the step opened, runs the action.
+    fn in_step(&mut self, now: u64, event: Event, out: &mut Vec<Effect>) {
+        let Some(ask) = self.asking.as_mut() else { return };
+        match event {
+            Event::Key { key, composing: false } => match (key, ask.shown.choice) {
+                (Key::Up | Key::Down, c) => {
+                    ask.shown.choice = if c == Choice::Cancel { Choice::Proceed } else { Choice::Cancel };
+                    out.push(Effect::Redraw);
+                }
+                (Key::Enter, Choice::Cancel) => self.close_step(out),
+                (Key::Enter, Choice::Proceed) => self.proceed(now, out),
+                // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
+                (Key::Escape, _) => {
+                    self.close_step(out);
+                    self.key(now, Key::Escape, out);
+                }
+            },
+            Event::Pressed { spot, double, double_click_ms } => {
+                let early = now.saturating_sub(ask.opened_at) < u64::from(double_click_ms);
+                match spot {
+                    Spot::Choice(c) if !double && !early => {
+                        ask.armed = Some(c);
+                        self.swallow_release = false;
+                    }
+                    _ => {
+                        self.close_step(out);
+                        self.swallow_release = true;
+                    }
+                }
+            }
+            Event::Released { spot } => match ask.armed.take() {
+                None => {}
+                Some(Choice::Proceed) if spot == Spot::Choice(Choice::Proceed) => self.proceed(now, out),
+                Some(_) => self.close_step(out),
+            },
+            // A composing key belongs to the input method; a held key never acts in the step.
+            _ => {}
+        }
+    }
+
+    fn close_step(&mut self, out: &mut Vec<Effect>) {
+        if self.asking.take().is_some() {
+            out.push(Effect::Redraw);
+        }
+    }
+
+    fn proceed(&mut self, now: u64, out: &mut Vec<Effect>) {
+        if let Some(ask) = self.asking.take() {
+            self.run_named(now, ask.shown.action, ask.query, out);
+        }
+    }
+
+    /// What a key names now: an entry, or a named action this build runs. Neither when it names nothing.
+    fn resolve(&self, key: &EntryKey) -> Option<Target> {
+        match key.named() {
+            Some(n) => route(n).map(|_| Target::Named),
+            None => self.set.get(key).map(|i| Target::Entry(i.entry.clone())),
         }
     }
 
@@ -668,9 +874,22 @@ impl Session {
         if menu.key != key || !menu.items.contains(&item) {
             return;
         }
-        let Some(entry) = self.set.get(&key).map(|i| i.entry.clone()) else {
-            self.menu = None;
-            return;
+        let entry = match self.resolve(&key) {
+            Some(Target::Entry(entry)) => entry,
+            Some(Target::Named) => {
+                match item {
+                    MenuItem::Pin => self.command(Command::Pin(key), out),
+                    MenuItem::Unpin => self.command(Command::Unpin(key), out),
+                    MenuItem::RemoveFromRecents => self.command(Command::RemoveRecent(key), out),
+                    _ => {}
+                }
+                self.menu = None;
+                return;
+            }
+            None => {
+                self.menu = None;
+                return;
+            }
         };
         match item {
             MenuItem::OpenLocation => self.launch(now, entry, None, OpenHow::OpenLocation, out),
@@ -718,7 +937,7 @@ impl Session {
             Command::RemoveAlias { key, alias } => set_changed = self.user.remove_alias(&key, &alias),
             Command::ClearHistory => self.user.clear_history(),
             Command::Pin(key) => {
-                if !exists(self, &key) {
+                if self.resolve(&key).is_none() {
                     return;
                 }
                 self.user.pin(&key);
@@ -763,9 +982,25 @@ impl Session {
         match Query::parse(&self.text) {
             Some(q) => {
                 let hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
-                for h in hits {
-                    view.lines.push(Line::Row(view.rows.len()));
-                    view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
+                // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
+                let on: Vec<Arc<NamedItem>> = self.named.iter().filter(|i| self.actions.enabled(i.action)).cloned().collect();
+                let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
+                for r in ranked(hits, named) {
+                    match r {
+                        Ranked::Entry(h) => {
+                            view.lines.push(Line::Row(view.rows.len()));
+                            view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
+                        }
+                        Ranked::Named(h) => {
+                            view.lines.push(Line::Action(view.actions.len()));
+                            view.actions.push(ActionRow {
+                                action: Action::Named(h.item.action),
+                                section: Section::Results,
+                                highlights: h.m.highlights,
+                                matched: h.matched,
+                            });
+                        }
+                    }
                 }
                 // 03's REQ-301: the recognized actions, then the web searches. With nothing attached and no front
                 // window, nothing joins the name search.
@@ -774,7 +1009,7 @@ impl Session {
                     for c in after {
                         let section = if c.kind() == ContentKind::WebSearch { Section::WebSearch } else { Section::Recognized };
                         view.lines.push(Line::Action(view.actions.len()));
-                        view.actions.push(ActionRow { action: Action::Content(c), section, highlights: Vec::new() });
+                        view.actions.push(ActionRow { action: Action::Content(c), section, highlights: Vec::new(), matched: None });
                     }
                 }
                 if view.pick_count() == 0 {
@@ -782,18 +1017,26 @@ impl Session {
                 }
             }
             None => {
-                let (pinned, recent) = empty_areas(&self.set, &self.user, &self.settings);
+                let (pinned, recent) = empty_areas(&self.set, &self.user, &self.settings, &self.actions);
                 for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
                     if list.is_empty() {
                         continue;
                     }
                     view.lines.push(Line::Header(section));
-                    for entry in list {
-                        view.lines.push(Line::Row(view.rows.len()));
-                        view.rows.push(Row { entry, section, alias: None, highlights: Vec::new() });
+                    for z in list {
+                        match z {
+                            Zoned::Entry(entry) => {
+                                view.lines.push(Line::Row(view.rows.len()));
+                                view.rows.push(Row { entry, section, alias: None, highlights: Vec::new() });
+                            }
+                            Zoned::Named(n) => {
+                                view.lines.push(Line::Action(view.actions.len()));
+                                view.actions.push(ActionRow { action: Action::Named(n), section, highlights: Vec::new(), matched: None });
+                            }
+                        }
                     }
                 }
-                if view.rows.is_empty() {
+                if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::Guide { loading }));
                 }
             }
@@ -802,15 +1045,26 @@ impl Session {
     }
 }
 
+/// What a pinned or recent key shows as.
+#[derive(Clone, Debug)]
+pub enum Zoned {
+    Entry(Arc<Entry>),
+    Named(Named),
+}
+
 /// The pinned area in its order and the recent area most recent first, each cut to its limit; recent leaves
-/// out pinned entries (REQ-61 to REQ-66). Keys with no entry right now are skipped, not dropped.
-pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings) -> (Vec<Arc<Entry>>, Vec<Arc<Entry>>) {
+/// out pinned keys (REQ-61 to REQ-66). Keys with nothing to show right now are skipped, not dropped: an entry that
+/// is not there, or a named action switched off (03's spec 2.8, K-25) or not run by this build.
+pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings, actions: &ActionSettings) -> (Vec<Zoned>, Vec<Zoned>) {
     // While "search local apps" is off, entries from the REQ-20 sources are not shown in either area; their
     // pins and recents stay recorded, so turning the setting on shows them again in the same order (the
     // code owner's answer of 2026-12-04). The display limits apply to what is shown.
-    let resolve = |k: &EntryKey| set.get(k).map(|i| i.entry.clone()).filter(|e| settings.search_local_apps || !e.is_system());
-    let pinned: Vec<Arc<Entry>> = user.pinned.iter().filter_map(resolve).take(settings.pinned_limit as usize).collect();
-    let recent: Vec<Arc<Entry>> = if settings.show_recents {
+    let resolve = |k: &EntryKey| match k.named() {
+        Some(n) => (route(n).is_some() && actions.enabled(n)).then_some(Zoned::Named(n)),
+        None => set.get(k).map(|i| i.entry.clone()).filter(|e| settings.search_local_apps || !e.is_system()).map(Zoned::Entry),
+    };
+    let pinned: Vec<Zoned> = user.pinned.iter().filter_map(resolve).take(settings.pinned_limit as usize).collect();
+    let recent: Vec<Zoned> = if settings.show_recents {
         user.recents
             .iter()
             .filter(|k| !user.pinned.contains(k))
@@ -821,6 +1075,60 @@ pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings) -> (Ve
         Vec::new()
     };
     (pinned, recent)
+}
+
+/// What a key names now.
+enum Target {
+    Entry(Arc<Entry>),
+    Named,
+}
+
+/// How a named action runs. `None`: not in this build (the four tools come later); such an action shows nowhere.
+#[derive(Clone, Copy)]
+enum Route {
+    /// Through the system's power calls (03's REQ-312 to REQ-314).
+    System,
+    /// In the session itself (03's REQ-315).
+    ClearUsageHistory,
+}
+
+fn route(n: Named) -> Option<Route> {
+    match n {
+        Named::Lock | Named::Sleep | Named::SignOut | Named::Restart | Named::ShutDown => Some(Route::System),
+        Named::ClearUsageHistory => Some(Route::ClearUsageHistory),
+        Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker => None,
+    }
+}
+
+/// What the confirm step does with an event (03's REQ-311, SAFE-301), one place for every kind.
+enum ToConfirm {
+    /// The step handles it.
+    Acts,
+    /// It goes on as usual and the step stays.
+    Keeps,
+    /// The step closes first; a `swallowed` event then does nothing else.
+    Cancels { swallowed: bool },
+}
+
+fn to_confirm(e: &Event) -> ToConfirm {
+    match e {
+        Event::Key { .. } | Event::KeyHeld { .. } | Event::Pressed { .. } | Event::Released { .. } => ToConfirm::Acts,
+        Event::CatalogReady(_)
+        | Event::UserItemsChecked(_)
+        | Event::LaunchFinished { .. }
+        | Event::ActionFinished { .. }
+        | Event::HotkeyRegistered { .. }
+        | Event::SettingsChanged(_)
+        | Event::MonitorsChanged(_)
+        | Event::Command(_)
+        | Event::ActionSettingsChanged(_) => ToConfirm::Keeps,
+        Event::Hotkey { .. } | Event::SecondInstance { .. } | Event::TextChanged(_) | Event::Deactivated | Event::DragEnded { .. } => {
+            ToConfirm::Cancels { swallowed: false }
+        }
+        Event::RowClicked(_) | Event::RowMenu(_) | Event::MenuChosen { .. } | Event::WindowMenu | Event::WindowMenuChosen(_) => {
+            ToConfirm::Cancels { swallowed: true }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
