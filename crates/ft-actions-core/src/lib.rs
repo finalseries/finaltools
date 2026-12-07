@@ -12,3 +12,9 @@ pub mod registry;
 pub mod search;
 pub mod settings;
 pub mod terminal;
+
+/// Whether `text` is one line (REQ-316, REQ-318, REQ-333): it holds none of LF, VT, FF, CR, NEL, LINE
+/// SEPARATOR and PARAGRAPH SEPARATOR.
+pub(crate) fn is_one_line(text: &str) -> bool {
+    !text.contains(['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+}

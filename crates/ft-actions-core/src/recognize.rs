@@ -1,10 +1,12 @@
 //! Text recognizers (REQ-310, REQ-316 to REQ-318): they trim the text first and look at nothing but the text.
 
+use crate::is_one_line;
+
 /// The address REQ-317 opens when the text is one of the two forms of REQ-316: the text itself when it starts
 /// with `http://` or `https://` (any case), otherwise the text after `https://`.
 pub fn recognize_url(text: &str) -> Option<String> {
     let text = text.trim();
-    if text.chars().any(char::is_whitespace) {
+    if !is_one_line(text) || text.chars().any(char::is_whitespace) {
         return None;
     }
     for scheme in ["http://", "https://"] {
@@ -63,7 +65,7 @@ pub enum PathForm {
 
 pub fn recognize_path(text: &str) -> Option<PathForm> {
     let text = text.trim();
-    if text.contains(['\n', '\r']) {
+    if !is_one_line(text) {
         return None;
     }
     let b = text.as_bytes();

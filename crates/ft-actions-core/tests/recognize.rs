@@ -182,3 +182,16 @@ fn req_320_no_text_is_both_a_url_and_a_path() {
         );
     }
 }
+
+/// REQ-316 and REQ-318 ask for one line. Every character that ends a line splits it, Unicode's included.
+#[test]
+fn req_316_318_a_line_break_of_any_kind_is_not_one_line() {
+    for brk in ['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+        for text in ["D:/a{}b", r"\h\s{}x", "~/a{}b", "%A%{}b"] {
+            let text = text.replace("{}", &brk.to_string());
+            assert_eq!(recognize_path(&text), None, "{text:?}");
+        }
+        let url = format!("example.com/a{brk}b");
+        assert_eq!(recognize_url(&url), None, "{url:?}");
+    }
+}
