@@ -68,6 +68,8 @@ dependencies = [
 name = "ft-launcher-win"
 version = "0.0.0"
 dependencies = [
+ "ft-actions-core",
+ "ft-actions-win",
  "ft-clip-core",
  "ft-clip-win",
  "ft-common",

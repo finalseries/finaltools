@@ -1,6 +1,6 @@
 //! Changes that reach the running launcher from outside its window (REQ-60, 02's REQ-297): new settings, the
 //! launcher's or the clipboard history's, from a settings module in this process or from their files in the data
-//! folder, and launch outcomes from the launch threads. Each is kept in a shared mailbox and announced with a posted message; when posting fails, the
+//! folder, 03's action settings from `actions.json`, and the outcomes of launches and actions from their threads. Each is kept in a shared mailbox and announced with a posted message; when posting fails, the
 //! mailbox is still drained on the next message the window thread handles.
 
 use std::collections::VecDeque;
@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use ft_actions_core::action::Outcome as ActionOutcome;
+use ft_actions_core::settings::{self as actions, ActionSettings};
 use ft_clip_core::settings::{self as clip, ClipSettings};
 use ft_launcher_core::persist::{decode_settings, SETTINGS_FILE};
 use ft_launcher_core::session::LaunchOutcome;
@@ -25,6 +27,8 @@ use crate::util::{guarded, log};
 pub const WM_SETTINGS: u32 = WM_APP + 5;
 /// Posted to the launcher window when new clipboard history settings wait in its `ClipSettingsLink`.
 pub const WM_CLIP_SETTINGS: u32 = WM_APP + 8;
+/// Posted to the launcher window when new action settings wait in its `ActionSettingsLink`.
+pub const WM_ACTION_SETTINGS: u32 = WM_APP + 11;
 
 struct LinkState<T> {
     hwnd: isize,
@@ -41,6 +45,8 @@ pub struct Link<T>(Arc<Mutex<LinkState<T>>>);
 pub type SettingsLink = Link<Settings>;
 /// The clipboard history's settings (02's REQ-297).
 pub type ClipSettingsLink = Link<ClipSettings>;
+/// 03's settings (spec 2.8): 04-preferences calls this one.
+pub type ActionSettingsLink = Link<ActionSettings>;
 
 impl<T> Clone for Link<T> {
     fn clone(&self) -> Self {
@@ -87,7 +93,8 @@ impl<T> Link<T> {
         }
     }
 
-    pub(crate) fn take(&self) -> Option<T> {
+    /// The settings waiting to be applied; the launcher takes them itself when announced.
+    pub fn take(&self) -> Option<T> {
         self.0.lock().ok().and_then(|mut s| s.pending.take())
     }
 }
@@ -100,21 +107,37 @@ fn post(hwnd: isize, msg: u32) -> bool {
     unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
-/// Launch outcomes waiting for the window thread, in the order they finished.
-#[derive(Clone, Default)]
-pub struct LaunchMailbox(Arc<Mutex<VecDeque<(u64, LaunchOutcome)>>>);
+/// Outcomes waiting for the window thread, by ticket, in the order they finished.
+pub struct Mailbox<T>(Arc<Mutex<VecDeque<(u64, T)>>>);
 
-impl LaunchMailbox {
+/// Launch outcomes.
+pub type LaunchMailbox = Mailbox<LaunchOutcome>;
+/// Action outcomes.
+pub type ActionMailbox = Mailbox<ActionOutcome>;
+
+impl<T> Clone for Mailbox<T> {
+    fn clone(&self) -> Self {
+        Mailbox(self.0.clone())
+    }
+}
+
+impl<T> Default for Mailbox<T> {
+    fn default() -> Self {
+        Mailbox(Arc::new(Mutex::new(VecDeque::new())))
+    }
+}
+
+impl<T> Mailbox<T> {
     /// Queues an outcome and announces it with `msg`; returns whether the announcement was posted. The outcome
     /// stays queued either way.
-    pub fn deliver(&self, hwnd: isize, msg: u32, ticket: u64, outcome: LaunchOutcome) -> bool {
+    pub fn deliver(&self, hwnd: isize, msg: u32, ticket: u64, outcome: T) -> bool {
         if let Ok(mut q) = self.0.lock() {
             q.push_back((ticket, outcome));
         }
         post(hwnd, msg)
     }
 
-    pub fn drain(&self) -> Vec<(u64, LaunchOutcome)> {
+    pub fn drain(&self) -> Vec<(u64, T)> {
         self.0.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
     }
 }
@@ -161,6 +184,11 @@ impl SettingsFileWatch {
     /// Watches `clipboard.json`, the clipboard history's settings (02's REQ-297).
     pub fn start_clip(dir: &Path, link: ClipSettingsLink) -> Option<SettingsFileWatch> {
         Self::watch(dir, clip::FILE, "clipboard settings", move |t| clip::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
+    }
+
+    /// Watches `actions.json`, 03's settings (spec 2.8).
+    pub fn start_actions(dir: &Path, link: ActionSettingsLink) -> Option<SettingsFileWatch> {
+        Self::watch(dir, actions::FILE, "action settings", move |t| actions::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
     }
 
     fn watch(
