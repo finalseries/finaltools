@@ -58,6 +58,7 @@ dependencies = [
 name = "ft-launcher-core"
 version = "0.0.0"
 dependencies = [
+ "ft-actions-core",
  "ft-common",
  "serde",
  "serde_json",

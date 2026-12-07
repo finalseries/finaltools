@@ -21,7 +21,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_METRICS, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -31,6 +31,9 @@ use crate::theme::{Palette, Rgb};
 
 /// The font of every text the launcher draws, and of its input box.
 pub const FONT: PCWSTR = w!("Microsoft YaHei UI");
+/// The glyphs of action rows: the system's icon font on Windows 10 and 11.
+const GLYPH_FONT: PCWSTR = w!("Segoe MDL2 Assets");
+const GLYPH_DIP: f32 = 20.0;
 pub const NAME_DIP: f32 = 15.0;
 const SMALL_DIP: f32 = 12.0;
 /// The preview pane's text (S6, design.md section 8).
@@ -61,6 +64,13 @@ pub enum SceneLine {
         icon: Option<Arc<Vec<u8>>>,
         icon_px: u32,
     },
+    /// An action (03's REQ-304): a monochrome glyph where an entry has its icon, the name, and its target under it.
+    Action {
+        selected: bool,
+        name: Marked,
+        second: Option<Marked>,
+        glyph: char,
+    },
     Status(String),
 }
 
@@ -79,6 +89,8 @@ pub struct Renderer {
     small: IDWriteTextFormat,
     /// The preview pane's text: wrapped, from the top.
     body: IDWriteTextFormat,
+    /// An action row's glyph, centred in the icon's place.
+    glyph: IDWriteTextFormat,
     target: Option<ID2D1HwndRenderTarget>,
 }
 
@@ -135,7 +147,10 @@ impl Renderer {
             let body = dwrite.CreateTextFormat(FONT, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, BODY_DIP, w!(""))?;
             body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-            Ok(Renderer { d2d, dwrite, name, small, body, target: None })
+            let glyph = dwrite.CreateTextFormat(GLYPH_FONT, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, GLYPH_DIP, w!(""))?;
+            glyph.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            glyph.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            Ok(Renderer { d2d, dwrite, name, small, body, glyph, target: None })
         }
     }
 
@@ -231,6 +246,20 @@ impl Renderer {
                         self.text(t, &name_text, &name.marks, &self.name, name_box, fg, mark, DWRITE_FONT_WEIGHT_BOLD)?;
                         if let Some(s) = second {
                             let sec = if *selected { p.selected_text } else { p.secondary };
+                            self.text(t, &s.text, &s.marks, &self.small, rect(TEXT_LEFT, top + 24.0, right, bottom - 3.0), sec, mark, DWRITE_FONT_WEIGHT_BOLD)?;
+                        }
+                    }
+                    SceneLine::Action { selected, name, second, glyph } => {
+                        let (fg, mark, sec) = if *selected { (p.selected_text, p.selected_text, p.selected_text) } else { (p.text, p.mark, p.secondary) };
+                        if *selected {
+                            t.FillRectangle(&rect(0.0, top, width, bottom), &brush(p.selected_background)?);
+                        }
+                        let icon_rect = rect(MARGIN, top + 6.0, MARGIN + ICON_DIP as f32, top + 6.0 + ICON_DIP as f32);
+                        self.text(t, &glyph.to_string(), &[], &self.glyph, icon_rect, sec, sec, DWRITE_FONT_WEIGHT_NORMAL)?;
+                        let right = width - MARGIN;
+                        let name_box = if second.is_some() { rect(TEXT_LEFT, top + 3.0, right, top + 24.0) } else { rect(TEXT_LEFT, top, right, bottom) };
+                        self.text(t, &name.text, &name.marks, &self.name, name_box, fg, mark, DWRITE_FONT_WEIGHT_BOLD)?;
+                        if let Some(s) = second {
                             self.text(t, &s.text, &s.marks, &self.small, rect(TEXT_LEFT, top + 24.0, right, bottom - 3.0), sec, mark, DWRITE_FONT_WEIGHT_BOLD)?;
                         }
                     }
