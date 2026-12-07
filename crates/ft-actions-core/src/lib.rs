@@ -5,6 +5,8 @@
 //! [`registry::NAMED`]; only [`registry::Named`] can be pinned, recent or learned (REQ-305).
 #![forbid(unsafe_code)]
 
+pub mod content;
 pub mod recognize;
+pub mod registry;
 pub mod search;
 pub mod terminal;
