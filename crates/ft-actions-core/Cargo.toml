@@ -1,0 +1,12 @@
+[package]
+name = "ft-actions-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Built-in actions and content awareness with no operating-system calls: the action table, content rules, recognizers, web search and terminal commands."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
