@@ -1764,7 +1764,7 @@ fn action_failed_text(action: &Action, failure: Failure) -> String {
         (ContentAction::GoToPath(p), Failure::Missing) => format!("无法前往「{}」：路径不存在，或没有访问权限。", clipped(p.text())),
         (ContentAction::GoToPath(p), Failure::Refused) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
         (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
-        (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", c.display()),
+        (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
         (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => format!("无法执行「{}」。", c.display()),
     }
 }
@@ -2766,5 +2766,23 @@ mod tests {
             assert!(!is_showing(&surface::Event::Summon { mode }), "{mode:?} summon");
         }
         assert!(!is_showing(&surface::Event::StepEnded));
+    }
+
+    /// A configured engine's name is the user's text too: the failure notice clips it as it clips an address.
+    #[test]
+    fn a_web_search_failure_clips_the_engine_name() {
+        use ft_actions_core::content::Context;
+        use ft_actions_core::offer::{offer, Offer};
+        let search = |name: &str| {
+            let json = format!(r#"{{ "v": 1, "data": {{ "engines": [ {{ "name": "{name}", "template": "https://example.com/?q={{q}}", "enabled": true }} ] }} }}"#);
+            let settings = ft_actions_core::settings::decode(&json).expect("valid settings");
+            let Offer::Query { after, .. } = offer(&Context { attached: None, typed: "abc", window: None }, &settings) else { panic!("a query") };
+            Action::Content(after.into_iter().next().expect("one web search"))
+        };
+        assert_eq!(action_failed_text(&search("必应"), Failure::Refused), "无法打开「用必应搜索」：系统没有可用的默认浏览器，或拒绝了打开。");
+        let text = action_failed_text(&search(&"长".repeat(100)), Failure::Refused);
+        let quoted = text.split(['「', '」']).nth(1).expect("a quoted name");
+        assert_eq!(quoted.chars().count(), 61, "60 characters and the ellipsis: {text}");
+        assert!(quoted.starts_with("用长长") && quoted.ends_with("长…"), "{text}");
     }
 }
