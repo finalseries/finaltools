@@ -221,6 +221,10 @@ impl Flusher {
     /// are forced to disk, out of the system's cache; with none, nothing is opened. An error forcing one of them, or
     /// the deadline (fixed at the start) passing before they are forced, is a failed flush. A save that a stopped
     /// writer could not write fails every flush after it.
+    ///
+    /// The folder is not forced: forcing the renamed file is what the operator's decision asked for, sign out,
+    /// restart and shut down then go through Windows' orderly shutdown, and a folder cannot be forced on every file
+    /// system and share. Nothing optional sits between the files' result and the answer.
     pub fn flush(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         let shared = &self.0;
@@ -260,7 +264,7 @@ fn on_disk(shared: &Arc<Shared>, names: Vec<&'static str>, deadline: Instant) ->
     let (done, outcome) = mpsc::channel();
     let helper = shared.clone();
     let spawned = std::thread::Builder::new().name("sync".into()).spawn(move || {
-        let forced = guarded("sync", || sync_files(&helper.dir, &names, sync_folder)).unwrap_or_else(|| Err(io::Error::other("the sync panicked")));
+        let forced = guarded("sync", || sync_files(&helper.dir, &names)).unwrap_or_else(|| Err(io::Error::other("the sync panicked")));
         let finished = Instant::now();
         helper.syncing.store(false, Ordering::Release);
         let _ = done.send((forced, finished));
@@ -294,27 +298,12 @@ fn in_time(forced: io::Result<()>, finished: Instant, deadline: Instant) -> bool
     }
 }
 
-/// Forces each of `names`, which this run wrote, to disk: an error is a failed force. Then the folder, through
-/// `folder`, at best effort: forcing the renamed file itself is what the operator's decision asks for, sign out,
-/// restart and shut down then go through the system's own orderly shutdown, and a folder cannot be opened for
-/// writing, or forced, on every file system and share. A folder error is logged by its kind only.
-fn sync_files(dir: &Path, names: &[&'static str], folder: fn(&Path) -> io::Result<()>) -> io::Result<()> {
+/// Forces each of `names`, which this run wrote, to disk, and nothing else: an error on any is a failed force.
+fn sync_files(dir: &Path, names: &[&'static str]) -> io::Result<()> {
     for name in names {
         std::fs::OpenOptions::new().write(true).open(dir.join(name))?.sync_all()?;
     }
-    if !names.is_empty() {
-        if let Err(e) = folder(dir) {
-            log(&format!("data folder not forced to disk: {:?}", e.kind()));
-        }
-    }
     Ok(())
-}
-
-/// Forces the folder's entries, the names the replaces changed, to disk.
-fn sync_folder(dir: &Path) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir)?.sync_all()
 }
 
 /// Writes one file; a protected file is set aside first.
@@ -460,18 +449,19 @@ mod tests {
     #[test]
     fn nothing_written_forces_nothing() {
         let dir = std::env::temp_dir().join("ft-no-such-data-folder");
-        assert!(sync_files(&dir, &[], |_| Err(io::Error::other("opened"))).is_ok());
+        assert!(sync_files(&dir, &[]).is_ok());
         assert!(Flusher(store(false)).flush(Duration::from_secs(1)), "a clean store flushes at once");
     }
 
-    /// Review B6: a folder that cannot be forced alone does not fail the force; a written file that cannot be does.
+    /// Only the files named are forced, strictly: a written file forces; one that is gone fails the force. The folder
+    /// is never opened: a folder that does not exist does not matter when no file is named in it.
     #[test]
-    fn a_folder_error_alone_is_best_effort() {
-        let dir = std::env::temp_dir().join(format!("ft-sync-folder-{}", std::process::id()));
+    fn only_the_written_files_are_forced_strictly() {
+        let dir = std::env::temp_dir().join(format!("ft-sync-files-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(USER_DATA_FILE), "{}").unwrap();
-        assert!(sync_files(&dir, &[USER_DATA_FILE], |_| Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_ok());
-        assert!(sync_files(&dir, &[USER_DATA_FILE, SETTINGS_FILE], |_| Ok(())).is_err(), "a written file that is gone");
+        assert!(sync_files(&dir, &[USER_DATA_FILE]).is_ok());
+        assert!(sync_files(&dir, &[USER_DATA_FILE, SETTINGS_FILE]).is_err(), "a written file that is gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
