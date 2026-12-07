@@ -178,8 +178,8 @@ struct App {
     hidden_origin: Option<HWND>,
     /// For each action that runs, the window in front at its summon: a failure gives it the focus back (REQ-306).
     running: HashMap<u64, Summoner>,
-    /// How many times the launcher has been shown.
-    shows: u64,
+    /// How many times the surface has been shown, in either mode.
+    showings: u64,
     /// Test builds only: what the actions handed on instead of opening it.
     #[cfg(feature = "desktop-tests")]
     recorder: ft_actions_win::Recorder,
@@ -223,10 +223,10 @@ struct App {
     dialog_open: Option<String>,
 }
 
-/// The window in front when the launcher was summoned for an action, and at which show.
+/// The window in front when the launcher was summoned for an action, and the showing it was summoned at.
 struct Summoner {
     window: HWND,
-    shows: u64,
+    showings: u64,
 }
 
 thread_local! {
@@ -393,7 +393,7 @@ pub fn run(opts: Options) -> i32 {
         acted: ActionMailbox::default(),
         hidden_origin: None,
         running: HashMap::new(),
-        shows: 0,
+        showings: 0,
         #[cfg(feature = "desktop-tests")]
         recorder,
         indexer,
@@ -527,17 +527,34 @@ fn drain_mailboxes() {
 }
 
 /// An action's outcome. A failed one opened nothing, so the window in front at its summon gets the focus back
-/// (REQ-306), unless it is gone or the launcher has been shown since. The log has the ticket and the outcome only:
-/// an address, a search text or a path is the user's.
+/// (REQ-306) when [`gives_focus_back`] says so. The log has the ticket and the outcome only: an address, a search
+/// text or a path is the user's.
 fn action_finished(ticket: u64, outcome: ActionOutcome) {
     log(&format!("action {ticket}: {outcome:?}"));
-    let summoner = with(|a| a.running.remove(&ticket).filter(|s| s.shows == a.shows && a.surface.shown().is_none())).flatten();
-    if let (ActionOutcome::Failed(_), Some(s)) = (outcome, summoner) {
-        // SAFETY: plain query, then handing the foreground to a window that still exists.
-        let back = unsafe { IsWindow(Some(s.window)).as_bool() && SetForegroundWindow(s.window).as_bool() };
-        trace(|| format!("action {ticket} failed: {} given the foreground {back}", describe(s.window)));
+    let found = with(|a| a.running.remove(&ticket).map(|s| (s, a.showings, a.surface.shown().is_none()))).flatten();
+    if let (ActionOutcome::Failed(_), Some((s, showings, hidden))) = (outcome, found) {
+        // SAFETY: a plain query on a window handle.
+        let exists = unsafe { IsWindow(Some(s.window)).as_bool() };
+        if gives_focus_back(s.showings, showings, hidden, exists) {
+            // SAFETY: handing the foreground to a window that exists.
+            let back = unsafe { SetForegroundWindow(s.window).as_bool() };
+            trace(|| format!("action {ticket} failed: {} given the foreground {back}", describe(s.window)));
+        }
     }
     dispatch(Event::ActionFinished { ticket, outcome });
+}
+
+/// Whether a failed action gives the focus back to the window in front at its summon (amendment 4): only when the
+/// surface has not been shown since the action started (`started` against `now`, counted by [`is_showing`]), it is
+/// hidden, and the window still exists. Any showing since, of the launcher or the history, means the user has moved
+/// on.
+fn gives_focus_back(started: u64, now: u64, hidden: bool, window_exists: bool) -> bool {
+    started == now && hidden && window_exists
+}
+
+/// Whether a surface event is a showing; each one cancels the focus restore of the actions started before it.
+fn is_showing(event: &surface::Event<HWND>) -> bool {
+    matches!(event, surface::Event::Shown { .. })
 }
 
 /// 03's settings, from the link or `actions.json`, applied without a restart (spec 2.8).
@@ -714,7 +731,13 @@ fn dispatch(event: Event) {
 /// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
 /// places the window; only `Hotkey` and `Summon` hand one on.
 fn surface_step(event: surface::Event<HWND>, at: Option<PlaceInput>) {
-    let effects = with(|a| a.surface.handle(event)).unwrap_or_default();
+    let effects = with(|a| {
+        if is_showing(&event) {
+            a.showings += 1;
+        }
+        a.surface.handle(event)
+    })
+    .unwrap_or_default();
     for e in effects {
         apply_surface(e, at);
     }
@@ -801,7 +824,6 @@ fn apply(effect: Effect) {
     let h = handles();
     match effect {
         Effect::Show { placement, text } => {
-            with(|a| a.shows += 1);
             surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: foreground() }, None);
             set_text(&text);
             place(placement);
@@ -878,7 +900,7 @@ fn apply(effect: Effect) {
             let hwnd = h.hwnd.0 as isize;
             let Some((mailbox, system)) = with(|a| {
                 if let Some(window) = a.hidden_origin.take() {
-                    a.running.insert(ticket, Summoner { window, shows: a.shows });
+                    a.running.insert(ticket, Summoner { window, showings: a.showings });
                 }
                 (a.acted.clone(), a.system.clone())
             }) else {
@@ -2719,3 +2741,30 @@ fn write_test_state() {
 
 #[cfg(not(feature = "desktop-tests"))]
 fn write_test_state() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Amendment 4's guards, one at a time: each alone keeps the focus where it is.
+    #[test]
+    fn a_failed_action_gives_the_focus_back_only_when_every_guard_holds() {
+        assert!(gives_focus_back(3, 3, true, true), "nothing shown since, hidden, the window exists");
+        assert!(!gives_focus_back(3, 4, true, true), "the surface was shown since");
+        assert!(!gives_focus_back(3, 3, false, true), "the surface shows now");
+        assert!(!gives_focus_back(3, 3, true, false), "the window is gone");
+    }
+
+    /// Finding 3: a showing of the history counts as one of the launcher does, so an action that started before
+    /// either gives no focus back once it has hidden again. Hiding and the hotkey count for nothing.
+    #[test]
+    fn every_showing_of_the_surface_counts_in_either_mode() {
+        for mode in [Mode::Launcher, Mode::History] {
+            assert!(is_showing(&surface::Event::Shown { mode, foreground: Foreground::None }), "{mode:?} shown");
+            assert!(!is_showing(&surface::Event::Hidden { mode, restore: true }), "{mode:?} hidden");
+            assert!(!is_showing(&surface::Event::Hotkey { mode, focused: false, allowed: true }), "{mode:?} hotkey");
+            assert!(!is_showing(&surface::Event::Summon { mode }), "{mode:?} summon");
+        }
+        assert!(!is_showing(&surface::Event::StepEnded));
+    }
+}
