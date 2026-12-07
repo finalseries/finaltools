@@ -1127,6 +1127,15 @@ impl Setup {
         l.wait("the catalog scanned", |s| s.all_scanned);
         l
     }
+
+    /// [`Setup::start`], then, before any input, proof that this is a desktop-tests build: only such a build writes
+    /// its state, and it names itself in it. A normal build, which holds the power calls, never gets the input.
+    pub fn start_test_build(&self) -> Launcher {
+        let l = self.start();
+        let s = l.state();
+        assert_eq!(s.build.as_deref(), Some("desktop-tests"), "not a desktop-tests build: no input is sent");
+        l
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1181,6 +1190,14 @@ pub struct State {
     pub opened: Vec<String>,
     /// 03: every network path the test build was handed instead of Explorer, oldest first.
     pub explorer: Vec<String>,
+    /// 03: `desktop-tests` when a desktop-tests build wrote this state; a normal build writes none.
+    pub build: Option<String>,
+    /// 03: the confirm step while it shows: the action's id and the selected choice (`cancel` or `proceed`).
+    pub confirm: Option<(String, String)>,
+    /// 03: every power action the test build recorded instead of running it, by id, oldest first.
+    pub ran: Vec<String>,
+    /// 03: the kind of every line of the view in order (`header`, `status`, `row` or `action`), from the first.
+    pub lines: Vec<String>,
 }
 
 /// One action line as the state file reports it.
@@ -1221,6 +1238,9 @@ fn parse(text: &str) -> Option<State> {
     let mut complete = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
+        if matches!(f[0], "header" | "status" | "row" | "action") {
+            s.lines.push(f[0].to_string());
+        }
         match f[0] {
             "text" => s.text = f.get(1).unwrap_or(&"").to_string(),
             "rect" => {
@@ -1268,6 +1288,9 @@ fn parse(text: &str) -> Option<State> {
             "pick" => s.pick = f.get(2).and_then(|i| Some((f[1].to_string(), i.parse().ok()?))),
             "opened" => s.opened.push(f[1..].join("	")),
             "explorer" => s.explorer.push(f[1..].join("	")),
+            "build" => s.build = f.get(1).map(|x| x.to_string()),
+            "confirm" => s.confirm = f.get(2).map(|c| (f[1].to_string(), c.to_string())),
+            "ran" => s.ran.push(f[1..].join("\t")),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -1667,6 +1690,25 @@ pub fn copy_picture(width: u32, height: u32, seed: u8) {
 /// Lets the test drive one window of another process: a file manager window it opened on its own folder.
 pub fn allow_window(h: HWND) {
     ALLOWED_WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(h.0 as isize);
+}
+
+/// Holds a key down for `long`, as a keyboard does: a key-down every 33 ms while held (each a repeat, the key
+/// already down), then one key-up.
+pub fn hold(vk: VIRTUAL_KEY, long: Duration) {
+    let end = Instant::now() + long;
+    send_keys(&[key_input(vk, false)]);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(33));
+        send_keys(&[key_input(vk, false)]);
+    }
+    send_keys(&[key_input(vk, true)]);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+/// The system's double-click time.
+pub fn double_click_time() -> Duration {
+    // SAFETY: plain query.
+    Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
 }
 
 /// Two left clicks at a client point, inside the double-click time.
