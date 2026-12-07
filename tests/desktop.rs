@@ -3249,11 +3249,12 @@ mod named_actions {
     #[test]
     fn k01_suoping_locks_and_gives_the_focus_back() {
         let _one = serial();
-        let desk = Desk::new();
         let mut setup = Setup::new("k01");
         // Summoned again, the window shows the recent area, not the last text.
         setup.settings.input_retention = InputRetention::Immediately;
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
         l.summon();
         let s = l.search("suoping");
         assert_eq!(named(&s).first(), Some(&("Results", "lock")), "K-01: {:?}", s.actions);
@@ -3273,9 +3274,10 @@ mod named_actions {
     #[test]
     fn k02_shut_down_asks_and_escape_cancels() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("k02");
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         l.summon();
         l.search("关机");
         press(VK_RETURN);
@@ -3293,9 +3295,10 @@ mod named_actions {
     #[test]
     fn k03_a_held_enter_stays_at_the_confirm() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("k03");
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         l.summon();
         l.search("关机");
         hold(VK_RETURN, Duration::from_secs(2));
@@ -3312,10 +3315,11 @@ mod named_actions {
     #[test]
     fn k04_a_pinned_restart_asks_from_the_pinned_area() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("k04");
         setup.write_user_data(&pinned(&["restart"]));
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         let s = l.summon();
         assert_eq!(named(&s), [("Pinned", "restart")], "K-04");
         assert_eq!(s.pick, Some(("action".to_string(), 0)));
@@ -3336,9 +3340,10 @@ mod named_actions {
     #[test]
     fn k05_sign_out_runs_only_after_confirm_with_state_on_disk() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("k05");
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         l.summon();
         let s = l.search("注销");
         assert_eq!(named(&s).first(), Some(&("Results", "sign-out")));
@@ -3357,17 +3362,20 @@ mod named_actions {
         assert!(disk.contains("action|sign-out"), "K-05: the pin is on disk when the action runs: {disk}");
     }
 
-    /// K-25: with 关机 switched off it is gone from the results, the pinned area and the recent area alike.
+    /// K-25: with 关机 switched off it is gone from the results, the pinned area and the recent area alike. A pinned
+    /// entry stays out of the recent area, so 关机 starts recent, then is pinned by its menu.
     #[test]
     fn k25_a_switched_off_shut_down_is_hidden_everywhere() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("k25");
-        setup.write_user_data(&pinned(&["shut-down", "restart"]));
+        let recent = |ids: &[&str]| -> Vec<EntryKey> { ids.iter().map(|id| EntryKey::new(format!("action|{id}"))).collect() };
+        setup.write_user_data(&UserData { recents: recent(&["shut-down", "lock"]), ..pinned(&["restart"]) });
         setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": ["shut-down"] } }"#);
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         let s = l.summon();
-        assert_eq!(named(&s), [("Pinned", "restart")], "K-25: not pinned any more on screen");
+        assert_eq!(named(&s), [("Pinned", "restart"), ("Recent", "lock")], "K-25: not recent any more on screen");
         for q in ["关机", "Shutdown", "guanji"] {
             l.clear();
             let s = l.search(q);
@@ -3375,7 +3383,15 @@ mod named_actions {
         }
         setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": [] } }"#);
         l.clear();
-        l.wait_shown("switched on again, the pin is back", |s| named(s) == [("Pinned", "shut-down"), ("Pinned", "restart")]);
+        l.wait_shown("switched on again, it is recent again", |s| named(s).contains(&("Recent", "shut-down")));
+        let s = l.search("关机");
+        assert_eq!(named(&s).first(), Some(&("Results", "shut-down")));
+        assert_eq!(l.choose("固定"), ["固定"], "a named row's menu");
+        l.wait_shown("pinned", |s| s.menu.is_none());
+        l.clear();
+        l.wait_shown("pinned, not recent", |s| named(s).contains(&("Pinned", "shut-down")) && !named(s).contains(&("Recent", "shut-down")));
+        setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": ["shut-down"] } }"#);
+        l.wait_shown("K-25: not pinned any more on screen", |s| named(s) == [("Pinned", "restart"), ("Recent", "lock")]);
         assert!(l.state().ran.is_empty());
     }
 
@@ -3383,11 +3399,12 @@ mod named_actions {
     #[test]
     fn clear_usage_history_confirms_then_clears() {
         let _one = serial();
-        let _desk = Desk::new();
         let mut setup = Setup::new("clear-usage");
         setup.settings.input_retention = InputRetention::Immediately;
         setup.write_user_data(&pinned(&["restart"]));
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         l.summon();
         l.search("锁屏");
         press(VK_RETURN);
@@ -3411,10 +3428,11 @@ mod named_actions {
     #[test]
     fn safe301_a_confirm_is_void_after_hide_and_summon() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("safe301");
         setup.write_user_data(&pinned(&["restart"]));
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         l.summon();
         press(VK_RETURN);
         l.wait_shown("the step", |s| s.confirm.is_some());
@@ -3437,10 +3455,11 @@ mod named_actions {
     #[test]
     fn clicks_never_slip_through() {
         let _one = serial();
-        let _desk = Desk::new();
         let setup = Setup::new("clicks");
         setup.write_user_data(&pinned(&["restart", "shut-down"]));
         let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
         let s = l.summon();
         assert_eq!(named(&s), [("Pinned", "restart"), ("Pinned", "shut-down")]);
         let (x, y) = line_point(&l, line_of(&s, "shut-down"));
