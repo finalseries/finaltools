@@ -1921,6 +1921,26 @@ impl Drop for Explorer {
     }
 }
 
+/// The file manager windows the program opens on one of the test's folders. When this is dropped, even by a panic,
+/// every one opened there since it was made is closed, as [`Explorer`] does for the window it opens itself. Made
+/// after the test's `Setup`, so it drops first and the windows are gone before the folder is removed.
+pub struct OpenedOn {
+    pub before: Vec<HWND>,
+    folder: PathBuf,
+}
+
+impl OpenedOn {
+    pub fn new(folder: &Path) -> OpenedOn {
+        OpenedOn { before: folder_windows().into_iter().map(|w| w.hwnd).collect(), folder: folder.to_path_buf() }
+    }
+}
+
+impl Drop for OpenedOn {
+    fn drop(&mut self) {
+        close_new_folder_windows(&self.before, &self.folder);
+    }
+}
+
 impl Launcher {
     /// Opens the history's item menu from the keyboard and chooses the entry whose label starts with `name`;
     /// returns the menu's labels as the state file gives them (a label's key after two spaces).

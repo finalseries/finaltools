@@ -3090,7 +3090,8 @@ mod actions {
     }
 
     /// K-09: a folder opens in the file manager; a file opens its folder with the file selected. On the test's own
-    /// folder, since `D:` may not exist on the desk; every file manager window the test opened there is closed.
+    /// folder, since `D:` may not exist on the desk; every file manager window the test opened there is closed, also
+    /// when an assertion fails midway.
     #[test]
     fn k09_go_to_path_opens_a_folder_and_selects_a_file() {
         let _one = serial();
@@ -3099,7 +3100,8 @@ mod actions {
         let folder = setup.root.dir("资料");
         let file = folder.join("周报.txt");
         std::fs::write(&file, b"K-09").unwrap();
-        let before = file_manager_windows();
+        let opened_here = OpenedOn::new(&folder);
+        let before = &opened_here.before;
         let l = setup.start();
         l.summon();
         let s = l.search(&folder.display().to_string());
@@ -3108,7 +3110,7 @@ mod actions {
         l.wait_hidden("K-09: Enter hides the window");
         let mut seen = Vec::new();
         let opened = wait_until(Duration::from_secs(10), || {
-            seen = new_folder_windows(&before, &folder);
+            seen = new_folder_windows(before, &folder);
             !seen.is_empty()
         });
         let mut selected = false;
@@ -3119,11 +3121,10 @@ mod actions {
             press(VK_RETURN);
             l.wait_hidden("K-09: Enter hides the window");
             selected = wait_until(Duration::from_secs(10), || {
-                seen = new_folder_windows(&before, &folder);
+                seen = new_folder_windows(before, &folder);
                 seen.iter().any(|w| w.selected.len() == 1 && same_path(&w.selected[0], &file))
             });
         }
-        close_new_folder_windows(&before, &folder);
         assert!(opened, "K-09: the folder opens in the file manager");
         assert!(selected, "K-09: the file's folder opens with the file selected; got {seen:?}");
         assert!(!l.notice_shown(), "no failure");
