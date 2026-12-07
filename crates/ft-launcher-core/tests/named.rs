@@ -880,16 +880,16 @@ fn the_message_clock_wraps() {
 /// whatever ended it.
 #[test]
 fn a_step_that_ends_under_a_held_button_takes_its_release() {
-    let ends: [(&str, fn() -> Event); 3] = [
-        ("switched off", || Event::ActionSettingsChanged(off(&[Named::ShutDown]))),
-        ("deactivated", || Event::Deactivated),
-        ("hotkey", || Event::Hotkey { focused: true, at: AT }),
+    let ends = [
+        ("switched off", Event::ActionSettingsChanged(off(&[Named::ShutDown]))),
+        ("deactivated", Event::Deactivated),
+        ("hotkey", Event::Hotkey { focused: true, at: AT }),
     ];
     for (what, end) in ends {
         let mut h = two_pins();
         click_open(&mut h, 500);
         assert!(h.at(600, press(PROCEED, false, 500)).is_empty(), "{what}: armed");
-        h.at(100, end());
+        h.at(100, end);
         assert_eq!(h.s.confirm(), None, "{what}");
         if !h.s.visible() {
             h.summon();
