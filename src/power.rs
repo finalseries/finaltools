@@ -86,7 +86,12 @@ fn exit(flags: EXIT_WINDOWS_FLAGS) -> ActionOutcome {
 
 /// Runs `f` with the shutdown privilege enabled, then puts the privilege back as it was. The privilege must already
 /// be in the process's token: nothing is elevated, and without it the action is refused.
+/// The token is the whole process's: one action thread at a time enables, uses and puts back the privilege, so one
+/// that finishes never takes it from another still using it.
 fn with_shutdown_privilege(f: impl FnOnce() -> ActionOutcome) -> ActionOutcome {
+    static PRIVILEGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A thread that panicked while holding it left the privilege as it was; the section is still one at a time.
+    let _one_at_a_time = PRIVILEGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut token = HANDLE::default();
     // SAFETY: this process's own token, written to a local handle closed below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) }.is_err() {
