@@ -202,10 +202,11 @@ impl SettingsFileWatch {
         let watch = OwnedWatch::new(dir, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME)?;
         let file: PathBuf = dir.join(name);
         let inner = stop.clone();
+        // Taken before the thread starts: a change made as soon as this returns is then always a change.
+        let mut seen = stamp(&file);
         let thread = std::thread::Builder::new()
             .name(format!("{what} watch").replace(' ', "-"))
             .spawn(move || {
-                let mut seen = stamp(&file);
                 loop {
                     let handles = [inner.0, watch.handle()];
                     // SAFETY: both handles stay open while this thread runs.
