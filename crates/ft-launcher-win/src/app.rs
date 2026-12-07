@@ -54,7 +54,7 @@ use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
 use crate::live::{
-    ActionMailbox, ActionSettingsLink, ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink, WM_ACTION_SETTINGS,
+    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink, WM_ACTION_SETTINGS,
     WM_CLIP_SETTINGS, WM_SETTINGS,
 };
 use crate::launch::launch;
@@ -335,6 +335,7 @@ pub fn run(opts: Options) -> i32 {
     let settings = store.load_settings();
     let user = store.load_user_data();
     let clip_settings = store.load_clip_settings();
+    let actions_read = Baseline::of(&opts.data_dir.join(ft_actions_core::settings::FILE));
     let action_settings = store.load_action_settings();
     #[cfg(feature = "desktop-tests")]
     if let Some(cut) = opts.work_area {
@@ -364,7 +365,7 @@ pub fn run(opts: Options) -> i32 {
         log("the settings file cannot be watched; settings changes reach this launcher through its link only");
     }
     let clip_watch = SettingsFileWatch::start_clip(&opts.data_dir, opts.clip_settings.clone());
-    let actions_watch = SettingsFileWatch::start_actions(&opts.data_dir, opts.actions.clone());
+    let actions_watch = SettingsFileWatch::start_actions(&opts.data_dir, opts.actions.clone(), actions_read);
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
     #[cfg(feature = "desktop-tests")]
     let recorder = ft_actions_win::Recorder::default();

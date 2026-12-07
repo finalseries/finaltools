@@ -175,26 +175,39 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((m.modified().ok()?, m.len()))
 }
 
+/// What a settings file was when the launcher read it at start. A watch started from it applies any change saved
+/// since, even one saved before the watch began (spec 2.8).
+#[derive(Clone, Copy, Debug)]
+pub struct Baseline(Option<(SystemTime, u64)>);
+
+impl Baseline {
+    /// Taken right before the file is read, so a change saved during the read counts as a change.
+    pub fn of(path: &Path) -> Baseline {
+        Baseline(stamp(path))
+    }
+}
+
 impl SettingsFileWatch {
     /// Watches `settings.json`, the launcher's settings.
     pub fn start(dir: &Path, link: SettingsLink) -> Option<SettingsFileWatch> {
-        Self::watch(dir, SETTINGS_FILE, "settings", move |t| decode_settings(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
+        Self::watch(dir, SETTINGS_FILE, "settings", None, move |t| decode_settings(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
     }
 
     /// Watches `clipboard.json`, the clipboard history's settings (02's REQ-297).
     pub fn start_clip(dir: &Path, link: ClipSettingsLink) -> Option<SettingsFileWatch> {
-        Self::watch(dir, clip::FILE, "clipboard settings", move |t| clip::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
+        Self::watch(dir, clip::FILE, "clipboard settings", None, move |t| clip::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
     }
 
-    /// Watches `actions.json`, 03's settings (spec 2.8).
-    pub fn start_actions(dir: &Path, link: ActionSettingsLink) -> Option<SettingsFileWatch> {
-        Self::watch(dir, actions::FILE, "action settings", move |t| actions::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
+    /// Watches `actions.json`, 03's settings (spec 2.8), from what was read at start: an edit saved since applies.
+    pub fn start_actions(dir: &Path, link: ActionSettingsLink, read: Baseline) -> Option<SettingsFileWatch> {
+        Self::watch(dir, actions::FILE, "action settings", Some(read), move |t| actions::decode(t).map(|s| link.apply(s)).map_err(|e| format!("{e:?}")))
     }
 
     fn watch(
         dir: &Path,
         name: &'static str,
         what: &'static str,
+        read: Option<Baseline>,
         apply: impl Fn(&str) -> Result<(), String> + Send + 'static,
     ) -> Option<SettingsFileWatch> {
         // SAFETY: an unnamed manual-reset event, owned by `StopEvent`.
@@ -202,26 +215,33 @@ impl SettingsFileWatch {
         let watch = OwnedWatch::new(dir, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME)?;
         let file: PathBuf = dir.join(name);
         let inner = stop.clone();
-        // Taken before the thread starts: a change made as soon as this returns is then always a change.
-        let mut seen = stamp(&file);
+        // With no baseline, the file as it is now; taken before the thread starts, so a change made as soon as this
+        // returns is always a change.
+        let from_read = read.is_some();
+        let mut seen = read.map_or_else(|| stamp(&file), |b| b.0);
         let thread = std::thread::Builder::new()
             .name(format!("{what} watch").replace(' ', "-"))
             .spawn(move || {
+                // A change saved after the baseline but before the folder was watched sent no notification.
+                let mut unseen = from_read && stamp(&file) != seen;
                 loop {
-                    let handles = [inner.0, watch.handle()];
-                    // SAFETY: both handles stay open while this thread runs.
-                    let r = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
-                    if r != WAIT_OBJECT_0 && r.0 != WAIT_OBJECT_0.0 + 1 {
-                        log(&format!("{what} watch: waiting failed; the file is no longer watched"));
-                        return;
+                    if !unseen {
+                        let handles = [inner.0, watch.handle()];
+                        // SAFETY: both handles stay open while this thread runs.
+                        let r = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
+                        if r != WAIT_OBJECT_0 && r.0 != WAIT_OBJECT_0.0 + 1 {
+                            log(&format!("{what} watch: waiting failed; the file is no longer watched"));
+                            return;
+                        }
+                        if r == WAIT_OBJECT_0 {
+                            return;
+                        }
+                        if !watch.rearm() {
+                            log(&format!("{what} watch: the data folder can no longer be watched"));
+                            return;
+                        }
                     }
-                    if r == WAIT_OBJECT_0 {
-                        return;
-                    }
-                    if !watch.rearm() {
-                        log(&format!("{what} watch: the data folder can no longer be watched"));
-                        return;
-                    }
+                    unseen = false;
                     // SAFETY: waiting on our own event; returns early when stopping.
                     if unsafe { WaitForSingleObject(inner.0, SETTLE.as_millis() as u32) } == WAIT_OBJECT_0 {
                         return;
