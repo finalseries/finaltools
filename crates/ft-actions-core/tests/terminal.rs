@@ -154,3 +154,13 @@ fn joining_quotes_only_what_needs_it() {
     }
     assert_eq!(join_command_line(r"C:\Program Files\t.exe", &[]), r#""C:\Program Files\t.exe""#);
 }
+
+/// REQ-333: the custom command is one line. A line break anywhere refuses it.
+#[test]
+fn req_333_a_custom_command_with_a_line_break_is_refused() {
+    for brk in ['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+        for line in [format!("term.exe --cwd{brk}{{path}}"), format!("term.exe {{path}}{brk}"), format!("{brk}term.exe {{path}}")] {
+            assert_eq!(CustomCommand::parse(&line), Err(CommandError::LineBreak), "{line:?}");
+        }
+    }
+}

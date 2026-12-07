@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::is_one_line;
+
 /// The 终端 setting (spec 2.8).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Terminal {
@@ -45,6 +47,8 @@ pub const PATH_PLACEHOLDER: &str = "{path}";
 /// Why a custom command was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandError {
+    /// A line break: the command is one line (REQ-333).
+    LineBreak,
     /// No program: nothing but white space, or an empty quoted program.
     Empty,
     /// No argument holds `{path}`.
@@ -62,6 +66,9 @@ pub struct CustomCommand {
 
 impl CustomCommand {
     pub fn parse(line: &str) -> Result<CustomCommand, CommandError> {
+        if !is_one_line(line) {
+            return Err(CommandError::LineBreak);
+        }
         let mut words = split_command_line(line).into_iter();
         let program = words.next().filter(|p| !p.is_empty()).ok_or(CommandError::Empty)?;
         if program.contains(PATH_PLACEHOLDER) {
