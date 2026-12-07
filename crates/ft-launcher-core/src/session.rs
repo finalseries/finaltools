@@ -218,6 +218,9 @@ pub enum Notice {
     LaunchFailed { name: String },
     /// 03's REQ-307.
     ActionFailed { action: Action, failure: Failure },
+    /// The window has no room for the whole confirm step of this action, so it neither asked nor ran (03's REQ-311;
+    /// the operator's decision on PR 3's review).
+    NoRoomToConfirm(Named),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,13 +245,19 @@ pub enum Event {
     SecondInstance { at: PlaceInput },
     HotkeyRegistered { ok: bool },
     TextChanged(String),
-    /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54).
+    /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54). Its time is
+    /// unknown: inside a confirm step it does nothing.
     Key { key: Key, composing: bool },
-    /// An auto-repeat of a held key: it never confirms or opens a confirm step (03's REQ-311).
-    KeyHeld { key: Key, composing: bool },
+    /// A key as the window got it: `held` when it repeats a key already down, which never confirms or opens a
+    /// confirm step; `made` when it was made, on the message clock (milliseconds, wrapping) (03's REQ-311).
+    KeyMade { key: Key, composing: bool, held: bool, made: u32 },
     /// A left-button press in any window of the launcher. `double`: Windows reported it as the second press of a
-    /// double-click. `double_click_ms`: the system's double-click time at that press.
-    Pressed { spot: Spot, double: bool, double_click_ms: u32 },
+    /// double-click. `double_click_ms`: the system's double-click time at that press. `made`: when it was made, on the
+    /// message clock.
+    Pressed { spot: Spot, double: bool, double_click_ms: u32, made: u32 },
+    /// Confirm step `step` ([`Session::confirm_unshown`]) is on the screen since `at`, on the message clock: input
+    /// made before then was made against what showed before, and never chooses.
+    StepShown { step: u64, at: u32 },
     /// A left-button release while the confirm step shows; it replaces `RowClicked` then.
     Released { spot: Spot },
     /// A click on pick `n`.
@@ -326,10 +335,15 @@ struct Running {
 #[derive(Clone)]
 struct Asking {
     shown: Confirm,
-    /// When the step opened: a press sooner than the double-click time after it cancels.
-    opened_at: u64,
+    /// Which step this is, counting from one per session.
+    step: u64,
+    /// When the step was on the screen, on the message clock; `None` until the window says so. Input made before it
+    /// does not choose, and a press sooner than the double-click time after it cancels.
+    shown_at: Option<u32>,
     /// The choice a plain press landed on; its release on the same choice takes it.
     armed: Option<Choice>,
+    /// A button went down during the step and has not come up: if the step ends first, its release does nothing.
+    held: bool,
     query: Option<Box<str>>,
 }
 
@@ -355,8 +369,11 @@ pub struct Session {
     /// The named actions this build runs, with their lookup names.
     named: Vec<Arc<NamedItem>>,
     asking: Option<Asking>,
-    /// A press cancelled the confirm step: the click's release opens nothing.
+    /// A press cancelled the confirm step, or the step ended while a button that went down during it was down: that
+    /// click's release opens nothing.
     swallow_release: bool,
+    /// The last confirm step's number.
+    steps: u64,
 }
 
 /// The named actions a session can find, with their lookup names indexed once per process: they never change.
@@ -397,6 +414,7 @@ impl Session {
             named: named_items().to_vec(),
             asking: None,
             swallow_release: false,
+            steps: 0,
         }
     }
 
@@ -427,6 +445,12 @@ impl Session {
     /// The confirm step while it shows (03's REQ-311).
     pub fn confirm(&self) -> Option<Confirm> {
         self.asking.as_ref().map(|a| a.shown)
+    }
+
+    /// The confirm step open and not yet reported on the screen, by its number: the window paints it before it takes
+    /// any more input, then reports [`Event::StepShown`].
+    pub fn confirm_unshown(&self) -> Option<u64> {
+        self.asking.as_ref().filter(|a| a.shown_at.is_none()).map(|a| a.step)
     }
 
     /// `now_ms` is a monotonic clock in milliseconds.
@@ -471,13 +495,14 @@ impl Session {
                 }
             }
             // A held Enter opens nothing after its first press (03's REQ-311); the other keys repeat as before.
-            Event::KeyHeld { key, composing } => {
-                if self.visible && !composing && key != Key::Enter {
+            Event::KeyMade { key, composing, held, .. } => {
+                if self.visible && !composing && !(held && key == Key::Enter) {
                     self.key(now_ms, key, &mut out);
                 }
             }
+            // A new click begins.
             Event::Pressed { .. } => self.swallow_release = false,
-            Event::Released { .. } => {}
+            Event::Released { .. } | Event::StepShown { .. } => {}
             Event::RowClicked(_) if std::mem::take(&mut self.swallow_release) => {}
             Event::RowClicked(n) => {
                 if self.visible && n < self.view.pick_count() {
@@ -620,6 +645,10 @@ impl Session {
                         self.placement = Some(p);
                         self.view.reveal(p.max_lines as usize);
                         out.push(Effect::Move(p));
+                        if let Some(n) = self.asking.as_ref().map(|a| a.shown.action).filter(|_| !confirm::fits(&p)) {
+                            self.close_step(&mut out);
+                            out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                        }
                     }
                 }
             }
@@ -645,8 +674,7 @@ impl Session {
 
     fn summon(&mut self, now: u64, at: PlaceInput, out: &mut Vec<Effect>) {
         // A confirm step does not survive a summon (03's SAFE-301).
-        self.asking = None;
-        self.swallow_release = false;
+        self.end_step();
         if self.visible {
             if let Some(placement) = self.placement {
                 out.push(Effect::Show { placement, text: self.text.clone() });
@@ -679,8 +707,7 @@ impl Session {
         self.visible = false;
         self.menu = None;
         // Hiding cancels the confirm step (03's REQ-311, SAFE-301).
-        self.asking = None;
-        self.swallow_release = false;
+        self.end_step();
         self.hidden_at = Some(now);
         out.push(Effect::Hide { restore_previous });
     }
@@ -733,9 +760,16 @@ impl Session {
                 let (action, query) = (a.action.clone(), self.row_query(a.section));
                 match action {
                     // From every place a row can be run, pinned and recent included (03's REQ-305, SAFE-301).
+                    // Only a window with room for the whole step asks; otherwise nothing runs (the operator's decision).
                     Action::Named(n) if n.row().confirm => {
-                        self.asking = Some(Asking { shown: Confirm { action: n, choice: Choice::Cancel }, opened_at: now, armed: None, query });
-                        out.push(Effect::Redraw);
+                        if self.placement.is_some_and(|p| confirm::fits(&p)) {
+                            self.steps += 1;
+                            let shown = Confirm { action: n, choice: Choice::Cancel };
+                            self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query });
+                            out.push(Effect::Redraw);
+                        } else {
+                            out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                        }
                     }
                     Action::Named(n) => self.run_named(now, n, query, out),
                     Action::Content(_) => self.run(now, action, None, out),
@@ -767,26 +801,36 @@ impl Session {
         }
     }
 
-    /// An event the confirm step acts on (03's REQ-311). Only a fresh Enter on the proceed choice, or a plain press
-    /// and release on it whose press came at least the double-click time after the step opened, runs the action.
+    /// An event the confirm step acts on (03's REQ-311). Only input made once the step was on the screen chooses: a
+    /// fresh Enter on the proceed choice, or a plain press and release on it whose press was made at least the
+    /// double-click time after the step showed. Times compare on the message clock, wrapping.
     fn in_step(&mut self, now: u64, event: Event, out: &mut Vec<Effect>) {
         let Some(ask) = self.asking.as_mut() else { return };
+        let since_shown = |made: u32| ask.shown_at.map(|at| made.wrapping_sub(at) as i32);
         match event {
-            Event::Key { key, composing: false } => match (key, ask.shown.choice) {
-                (Key::Up | Key::Down, c) => {
-                    ask.shown.choice = if c == Choice::Cancel { Choice::Proceed } else { Choice::Cancel };
-                    out.push(Effect::Redraw);
+            Event::StepShown { step, at } => {
+                if step == ask.step && ask.shown_at.is_none() {
+                    ask.shown_at = Some(at);
                 }
-                (Key::Enter, Choice::Cancel) => self.close_step(out),
-                (Key::Enter, Choice::Proceed) => self.proceed(now, out),
-                // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
-                (Key::Escape, _) => {
-                    self.close_step(out);
-                    self.key(now, Key::Escape, out);
+            }
+            Event::KeyMade { key, composing: false, held: false, made } if since_shown(made).is_some_and(|d| d >= 0) => {
+                match (key, ask.shown.choice) {
+                    (Key::Up | Key::Down, c) => {
+                        ask.shown.choice = if c == Choice::Cancel { Choice::Proceed } else { Choice::Cancel };
+                        out.push(Effect::Redraw);
+                    }
+                    (Key::Enter, Choice::Cancel) => self.close_step(out),
+                    (Key::Enter, Choice::Proceed) => self.proceed(now, out),
+                    // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
+                    (Key::Escape, _) => {
+                        self.close_step(out);
+                        self.key(now, Key::Escape, out);
+                    }
                 }
-            },
-            Event::Pressed { spot, double, double_click_ms } => {
-                let early = now.saturating_sub(ask.opened_at) < u64::from(double_click_ms);
+            }
+            Event::Pressed { spot, double, double_click_ms, made } => {
+                ask.held = true;
+                let early = since_shown(made).is_none_or(|d| d < 0 || (d as u32) < double_click_ms);
                 match spot {
                     Spot::Choice(c) if !double && !early => {
                         ask.armed = Some(c);
@@ -798,19 +842,31 @@ impl Session {
                     }
                 }
             }
-            Event::Released { spot } => match ask.armed.take() {
-                None => {}
-                Some(Choice::Proceed) if spot == Spot::Choice(Choice::Proceed) => self.proceed(now, out),
-                Some(_) => self.close_step(out),
-            },
-            // A composing key belongs to the input method; a held key never acts in the step.
+            Event::Released { spot } => {
+                ask.held = false;
+                match ask.armed.take() {
+                    None => {}
+                    Some(Choice::Proceed) if spot == Spot::Choice(Choice::Proceed) => self.proceed(now, out),
+                    Some(_) => self.close_step(out),
+                }
+            }
+            // A key made before the step showed, a key of unknown time, a composing key or a held key: nothing.
             _ => {}
         }
     }
 
+    /// Closes the step on the screen.
     fn close_step(&mut self, out: &mut Vec<Effect>) {
-        if self.asking.take().is_some() {
+        if self.asking.is_some() {
+            self.end_step();
             out.push(Effect::Redraw);
+        }
+    }
+
+    /// Ends the step. A button that went down during it and is still down takes its release with it.
+    fn end_step(&mut self) {
+        if self.asking.take().is_some_and(|a| a.held) {
+            self.swallow_release = true;
         }
     }
 
@@ -1092,6 +1148,22 @@ enum Route {
     ClearUsageHistory,
 }
 
+/// The confirm step's room on the screen: one place for the rule, so it is easy to change.
+pub mod confirm {
+    use crate::placement::Placement;
+
+    /// The lines the step draws: what will happen, then Cancel, then the action.
+    pub const LINES: usize = 3;
+    pub const CANCEL_LINE: usize = 1;
+    pub const PROCEED_LINE: usize = 2;
+
+    /// Whether a window at this placement shows the whole step. When it does not, the step does not open and the
+    /// action does not run: a notice says why (the operator's decision on PR 3's review).
+    pub fn fits(p: &Placement) -> bool {
+        p.max_lines as usize >= LINES && crate::placement::window_height(p, LINES) >= crate::placement::slot_rect(p, PROCEED_LINE).1
+    }
+}
+
 fn route(n: Named) -> Option<Route> {
     match n {
         Named::Lock | Named::Sleep | Named::SignOut | Named::Restart | Named::ShutDown => Some(Route::System),
@@ -1112,7 +1184,9 @@ enum ToConfirm {
 
 fn to_confirm(e: &Event) -> ToConfirm {
     match e {
-        Event::Key { .. } | Event::KeyHeld { .. } | Event::Pressed { .. } | Event::Released { .. } => ToConfirm::Acts,
+        Event::Key { .. } | Event::KeyMade { .. } | Event::Pressed { .. } | Event::Released { .. } | Event::StepShown { .. } => {
+            ToConfirm::Acts
+        }
         Event::CatalogReady(_)
         | Event::UserItemsChecked(_)
         | Event::LaunchFinished { .. }

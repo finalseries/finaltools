@@ -33,6 +33,7 @@ use ft_launcher_core::settings::Hotkey;
 use ft_launcher_core::user::UserItem;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, ScreenToClient, UpdateWindow, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
@@ -79,6 +80,9 @@ const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 const WM_HISTORY_OPS: u32 = WM_APP + 10;
 /// An action thread finished (03).
 const WM_ACTED: u32 = WM_APP + 12;
+/// A confirm step is painted and on the screen: `wParam` is its number. Posted, it is taken before any input already
+/// queued, and its message time is the step's shown moment (03's REQ-311).
+const WM_STEP_SHOWN: u32 = WM_APP + 13;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
@@ -538,6 +542,15 @@ fn ends_session(action: &Action) -> bool {
     matches!(action, Action::Named(n) if n.power().is_some_and(Power::ends_session))
 }
 
+/// Runs an action on its own thread. One that ends the Windows session first has `flush` put the data on disk; when
+/// it cannot, in time or at all, the action does not run (the operator's decision).
+fn run_action(action: &Action, system: &dyn System, flush: impl FnOnce() -> bool) -> ActionOutcome {
+    if ends_session(action) && !flush() {
+        return ActionOutcome::Failed(Failure::Unsaved);
+    }
+    guarded("action", || ft_actions_win::run(action, system)).unwrap_or(ActionOutcome::Failed(Failure::Refused))
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         // SAFETY: GDI objects the app owns; the windows that used them are gone by now.
@@ -777,7 +790,25 @@ fn dispatch(event: Event) {
             break;
         }
     }
+    show_step();
     write_test_state();
+}
+
+/// A confirm step that opened is painted now, before any more input is taken, and composed on the screen; then the
+/// window reports it shown. The report is posted, so it is taken before input already queued, and its message time
+/// is the shown moment: input made before it was made against the old results (03's REQ-311).
+fn show_step() {
+    let Some(step) = with(|a| a.session.confirm_unshown()).flatten() else { return };
+    let hwnd = handles().hwnd;
+    // SAFETY: painting our own window, waiting for the compositor, and posting to our own window.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+        let _ = DwmFlush();
+        if PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)).is_err() {
+            log("confirm step shown; its message could not be posted");
+        }
+    }
 }
 
 /// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
@@ -954,18 +985,14 @@ fn apply(effect: Effect) {
                 if let Some(window) = a.hidden_origin.take() {
                     a.running.insert(ticket, Summoner { window, showings: a.showings });
                 }
-                (a.acted.clone(), a.system.clone(), ends_session(&action).then(|| a.store.flusher()))
+                (a.acted.clone(), a.system.clone(), a.store.flusher())
             }) else {
                 return;
             };
             let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
                 let _apartment = Apartment::enter();
                 // Sign out, restart and shut down wait for the data on this thread; the window thread never waits.
-                let outcome = if flusher.is_some_and(|f| !f.flush(FLUSH_WITHIN)) {
-                    ActionOutcome::Failed(Failure::Unsaved)
-                } else {
-                    guarded("action", || ft_actions_win::run(&action, &*system)).unwrap_or(ActionOutcome::Failed(Failure::Refused))
-                };
+                let outcome = run_action(&action, &*system, || flusher.flush(FLUSH_WITHIN));
                 // Queued first, then announced; a lost announcement is made up by the next message.
                 if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
                     log("action outcome queued; its message could not be posted");
@@ -1810,6 +1837,10 @@ fn notice_text(n: &Notice) -> String {
         ),
         Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
         Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
+        Notice::NoRoomToConfirm(n) => format!(
+            "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
+            n.row().display
+        ),
     }
 }
 
@@ -2069,9 +2100,7 @@ fn ask_icons() {
 }
 
 /// The confirm step's lines (03's REQ-311): what will happen, then Cancel, then the action.
-const CONFIRM_LINES: usize = 3;
-const CANCEL_LINE: usize = 1;
-const PROCEED_LINE: usize = 2;
+use ft_launcher_core::session::confirm::{CANCEL_LINE, LINES as CONFIRM_LINES, PROCEED_LINE};
 
 /// What the confirm step says will happen.
 fn confirm_prompt(n: Named) -> &'static str {
@@ -2254,8 +2283,9 @@ fn pre_translate(msg: &MSG) -> bool {
             };
             if let Some(key) = key {
                 let composing = composing(h.edit);
-                // A repeat of a key held down is never a fresh press (03's REQ-311).
-                dispatch(if held(msg.lParam) { Event::KeyHeld { key, composing } } else { Event::Key { key, composing } });
+                // A repeat of a key held down is never a fresh press; the message's time is when the key was made
+                // (03's REQ-311).
+                dispatch(Event::KeyMade { key, composing, held: held(msg.lParam), made: msg.time });
                 return !composing;
             }
             if vk == VK_APPS {
@@ -2324,7 +2354,8 @@ fn press(msg: &MSG, h: Handles) {
     }
     // SAFETY: plain query.
     let double_click_ms = unsafe { GetDoubleClickTime() };
-    dispatch(Event::Pressed { spot, double, double_click_ms });
+    // The message's time is when the press was made, not when it is handled.
+    dispatch(Event::Pressed { spot, double, double_click_ms, made: msg.time });
 }
 
 fn refresh_monitors() {
@@ -2753,16 +2784,24 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             with(|a| a.write_fault.fail_next_at(0));
             Some(LRESULT(1))
         }
+        WM_STEP_SHOWN => {
+            // SAFETY: plain query; the time of the message being handled.
+            let at = unsafe { GetMessageTime() } as u32;
+            dispatch(Event::StepShown { step: wp.0 as u64, at });
+            Some(LRESULT(0))
+        }
         // The Windows session may end: FinalTools never holds it up.
         WM_QUERYENDSESSION => Some(LRESULT(1)),
         // It ends: the process may be stopped once this returns, so what waits is written now.
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                // One wait in all: the data, then the log, within the one limit.
+                let until = Instant::now() + FLUSH_WITHIN;
                 guarded("mailboxes", drain_mailboxes);
                 let flusher = with(|a| a.store.flusher());
-                let written = flusher.is_some_and(|f: Flusher| f.flush(FLUSH_WITHIN));
+                let written = flusher.is_some_and(|f: Flusher| f.flush(until.saturating_duration_since(Instant::now())));
                 log(&format!("the Windows session ends; data written: {written}"));
-                flush_log(FLUSH_WITHIN);
+                flush_log(until.saturating_duration_since(Instant::now()));
             }
             Some(LRESULT(0))
         }
@@ -2997,6 +3036,91 @@ fn write_test_state() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// What the action thread asked for, in order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Asked {
+        Flush,
+        Power(Power),
+    }
+
+    /// A system that records what it is asked and does nothing.
+    struct Ledger(Arc<Mutex<Vec<Asked>>>);
+
+    impl System for Ledger {
+        fn home(&self) -> Option<String> {
+            None
+        }
+        fn variable(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn kind(&self, _: &std::path::Path) -> Option<ft_actions_win::Kind> {
+            None
+        }
+        fn open_address(&self, _: &str) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn open_folder(&self, _: &std::path::Path) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn select_in_folder(&self, _: &std::path::Path) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn select_in_explorer(&self, _: &std::path::Path) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn power(&self, p: Power) -> ActionOutcome {
+            self.0.lock().unwrap().push(Asked::Power(p));
+            ActionOutcome::Done
+        }
+    }
+
+    /// Runs `n` with a flush that answers `written`, and what was asked, in order.
+    fn run_logged(n: Named, written: bool) -> (ActionOutcome, Vec<Asked>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let system = Ledger(asked.clone());
+        let outcome = run_action(&Action::Named(n), &system, || {
+            asked.lock().unwrap().push(Asked::Flush);
+            written
+        });
+        let asked = asked.lock().unwrap().clone();
+        (outcome, asked)
+    }
+
+    /// Review note: sign out, restart and shut down put the data on disk before the power request; lock and sleep
+    /// do not wait for it.
+    #[test]
+    fn a_session_ending_action_flushes_before_it_asks_for_power() {
+        for (n, p) in [(Named::SignOut, Power::SignOut), (Named::Restart, Power::Restart), (Named::ShutDown, Power::ShutDown)] {
+            assert_eq!(run_logged(n, true), (ActionOutcome::Done, vec![Asked::Flush, Asked::Power(p)]), "{n:?}");
+        }
+        for (n, p) in [(Named::Lock, Power::Lock), (Named::Sleep, Power::Sleep)] {
+            assert_eq!(run_logged(n, true), (ActionOutcome::Done, vec![Asked::Power(p)]), "{n:?}");
+        }
+    }
+
+    /// Review note: a flush that fails, in time or at all, stops the action before any power request.
+    #[test]
+    fn a_failed_flush_asks_for_no_power() {
+        for n in [Named::SignOut, Named::Restart, Named::ShutDown] {
+            assert_eq!(run_logged(n, false), (ActionOutcome::Failed(Failure::Unsaved), vec![Asked::Flush]), "{n:?}");
+        }
+    }
+
+    /// The step's lines come from the one rule that decides whether it fits.
+    #[test]
+    fn the_step_draws_the_lines_the_room_rule_counts() {
+        assert_eq!((CONFIRM_LINES, CANCEL_LINE, PROCEED_LINE), (3, 1, 2));
+    }
+
+    #[test]
+    fn the_no_room_notice_names_the_action() {
+        for n in [Named::SignOut, Named::Restart, Named::ShutDown, Named::ClearUsageHistory] {
+            let text = notice_text(&Notice::NoRoomToConfirm(n));
+            assert!(text.contains(&format!("「{}」", n.row().display)) && text.contains("没有执行"), "{text}");
+        }
+    }
 
     /// Amendment 4's guards, one at a time: each alone keeps the focus where it is.
     #[test]
