@@ -1065,6 +1065,15 @@ fn the_room_rule() {
             let p = Placement { surface: SURFACE, monitor: 0, dpi: d, x: 0, y: 0, width: d.px(SURFACE.width_dip), max_height, max_lines, new_remembered: None };
             assert_eq!(confirm::fits(&p), max_lines as usize >= confirm::LINES, "{dpi} {max_lines}");
         }
+        // Lines enough, height not: a window one pixel short of the proceed line's bottom does not fit.
+        for max_lines in 3..=8 {
+            let d = Dpi(dpi);
+            let needed = d.px(SURFACE.input_height_dip + confirm::LINES as u32 * SURFACE.line_height_dip);
+            for (max_height, fits) in [(needed - 1, false), (needed, true)] {
+                let p = Placement { surface: SURFACE, monitor: 0, dpi: d, x: 0, y: 0, width: d.px(SURFACE.width_dip), max_height, max_lines, new_remembered: None };
+                assert_eq!(confirm::fits(&p), fits, "{dpi} {max_lines} lines, {max_height} px");
+            }
+        }
     }
 }
 
