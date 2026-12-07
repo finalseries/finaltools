@@ -7,3 +7,4 @@
 
 pub mod recognize;
 pub mod search;
+pub mod terminal;
