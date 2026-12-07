@@ -9,4 +9,5 @@ pub mod content;
 pub mod recognize;
 pub mod registry;
 pub mod search;
+pub mod settings;
 pub mod terminal;
