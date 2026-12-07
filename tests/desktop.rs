@@ -2998,3 +2998,217 @@ mod history_actions {
         press(VK_ESCAPE);
     }
 }
+
+/// 03's actions in the result area (K-06 to K-11, spec 2.8). The test build hands no address to a browser and no
+/// network path to Explorer: it records them, and the state file reports them as `opened` and `explorer` lines.
+/// Only K-09 opens real file manager windows, on the test's own folder, and closes them.
+mod actions {
+    use super::*;
+    use ft_launcher_core::placement::Dpi;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+
+    const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
+
+    fn action_names(s: &State) -> Vec<&str> {
+        s.actions.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    fn pick(list: &str, index: usize) -> Option<(String, usize)> {
+        Some((list.to_string(), index))
+    }
+
+    /// The text a percent-encoded query value stands for.
+    fn decoded(value: &str) -> String {
+        let b = value.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                out.push(u8::from_str_radix(&value[i + 1..i + 3], 16).expect("two hex digits after %"));
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    /// K-06: the address, with `https://` added, is handed over once Enter has hidden the window.
+    #[test]
+    fn k06_open_url_hands_the_address_over() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("k06");
+        let l = setup.start();
+        l.summon();
+        let s = l.search("github.com/rust-lang");
+        assert_eq!(s.actions.first().map(|a| (a.kind.as_str(), a.target.as_str())), Some(("open-url", "https://github.com/rust-lang")), "K-06: {:?}", s.actions);
+        assert_eq!(s.pick, pick("action", 0), "REQ-301: the first line is selected");
+        press(VK_RETURN);
+        l.wait_hidden("K-06: Enter hides the window");
+        let s = l.wait("K-06: the address handed over", |s| !s.opened.is_empty());
+        assert_eq!(s.opened, ["https://github.com/rust-lang"]);
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-07: a number, a version and text with a space are not addresses; each gets the three web searches.
+    #[test]
+    fn k07_no_open_url_for_numbers_versions_and_spaces() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("k07");
+        let l = setup.start();
+        l.summon();
+        for q in ["3.14", "v1.2", "hello world.com"] {
+            l.clear();
+            let s = l.search(q);
+            assert!(s.actions.iter().all(|a| a.section == "WebSearch" && a.kind == "web-search"), "K-07 {q}: {:?}", s.actions);
+            assert_eq!(action_names(&s), SEARCHES, "K-07 {q}");
+            assert!(s.actions.iter().all(|a| a.target == q), "K-07 {q}: each searches the text");
+        }
+    }
+
+    /// K-08: the entry comes first and is selected; open URL is the next line down.
+    #[test]
+    fn k08_the_entry_comes_before_open_url() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("k08");
+        let file = setup.root.dir("docs").join("readme.txt");
+        std::fs::write(&file, b"K-08").unwrap();
+        setup.write_user_data(&user_with(&[(&file, false)]));
+        let l = setup.start();
+        l.summon();
+        let s = l.search("readme.txt");
+        assert_eq!(s.names(), ["readme.txt"], "K-08: the entry");
+        assert_eq!(s.pick, pick("row", 0), "K-08: the entry is the first line, selected");
+        assert_eq!(s.actions.first().map(|a| a.name.as_str()), Some("打开网址"), "{:?}", s.actions);
+        press(VK_DOWN);
+        l.wait("K-08: open URL right after the entry", |s| s.pick == pick("action", 0));
+    }
+
+    /// K-09: a folder opens in the file manager; a file opens its folder with the file selected. On the test's own
+    /// folder, since `D:` may not exist on the desk; every file manager window the test opened there is closed.
+    #[test]
+    fn k09_go_to_path_opens_a_folder_and_selects_a_file() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("k09");
+        let folder = setup.root.dir("资料");
+        let file = folder.join("周报.txt");
+        std::fs::write(&file, b"K-09").unwrap();
+        let before = file_manager_windows();
+        let l = setup.start();
+        l.summon();
+        let s = l.search(&folder.display().to_string());
+        assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("go-to-path"), "{:?}", s.actions);
+        press(VK_RETURN);
+        l.wait_hidden("K-09: Enter hides the window");
+        let mut seen = Vec::new();
+        let opened = wait_until(Duration::from_secs(10), || {
+            seen = new_folder_windows(&before, &folder);
+            !seen.is_empty()
+        });
+        let mut selected = false;
+        if opened {
+            l.summon();
+            l.clear();
+            l.search(&file.display().to_string());
+            press(VK_RETURN);
+            l.wait_hidden("K-09: Enter hides the window");
+            selected = wait_until(Duration::from_secs(10), || {
+                seen = new_folder_windows(&before, &folder);
+                seen.iter().any(|w| w.selected.len() == 1 && same_path(&w.selected[0], &file))
+            });
+        }
+        close_new_folder_windows(&before, &folder);
+        assert!(opened, "K-09: the folder opens in the file manager");
+        assert!(selected, "K-09: the file's folder opens with the file selected; got {seen:?}");
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-10: a path that does not exist gives a notice, records nothing, and the focus goes back to the window in
+    /// front at summon (REQ-306), since nothing opened.
+    #[test]
+    fn k10_a_missing_path_fails_visibly_and_records_nothing() {
+        let _one = serial();
+        let desk = Desk::new();
+        let setup = Setup::new("k10");
+        let missing = setup.root.0.join("不存在");
+        let l = setup.start();
+        l.summon();
+        let s = l.search(&missing.display().to_string());
+        assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("go-to-path"), "{:?}", s.actions);
+        press(VK_RETURN);
+        l.wait_hidden("K-10: Enter hides the window");
+        l.wait_notice("K-10: the failure notice", "无法前往");
+        assert!(l.notice_shown(), "K-10: the notice is on screen");
+        assert!(
+            wait_until(WAIT, || foreground() == desk.editor),
+            "REQ-306: the editor has the focus back after the failure; {}\n{}\ntimeline:\n{}",
+            person_report(),
+            desk_report(),
+            timeline()
+        );
+        l.summon();
+        l.clear();
+        let s = l.wait_shown("the empty view", |s| s.text.is_empty());
+        assert!(s.section("Recent").is_empty(), "K-10: nothing new in the recent area: {:?}", s.rows);
+        assert!(s.opened.is_empty() && s.explorer.is_empty(), "nothing handed over");
+    }
+
+    /// K-11 and REQ-304: a click on 用必应搜索 searches the whole text; the query value decodes to it, and the
+    /// address has no other parameter.
+    #[test]
+    fn k11_web_search_encodes_the_whole_text() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("k11");
+        let l = setup.start();
+        l.summon();
+        let text = "a&b #1 中文";
+        let s = l.search(text);
+        assert!(s.rows.is_empty(), "no entry above the actions: {:?}", s.rows);
+        assert_eq!(action_names(&s), SEARCHES, "K-11: the web searches only");
+        // SAFETY: plain query on the launcher's window.
+        let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
+        click_client(l.hwnd, dpi.px(200), dpi.px(56 + 22), false);
+        l.wait_hidden("REQ-304: a click runs the action and hides the window");
+        let s = l.wait("K-11: the address handed over", |s| !s.opened.is_empty());
+        assert_eq!(s.opened.len(), 1, "{:?}", s.opened);
+        let address = &s.opened[0];
+        let value = address.strip_prefix("https://www.bing.com/search?q=").unwrap_or_else(|| panic!("K-11: {address}"));
+        assert!(!value.contains(['&', '#', ' ', '?']), "K-11: no other parameter or fragment: {address}");
+        assert_eq!(decoded(value), text, "K-11: {address}");
+    }
+
+    /// Spec 2.8 and the operator's decision 7.3: `actions.json` applies while the window shows; a file that does not
+    /// parse leaves the last good settings in force.
+    #[test]
+    fn actions_json_applies_while_running() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("actions-json");
+        let l = setup.start();
+        l.summon();
+        let s = l.search("abc");
+        assert_eq!(action_names(&s), SEARCHES);
+        setup.write_actions_json(
+            r#"{ "v": 1, "data": { "engines": [
+                { "name": "必应", "template": "https://www.bing.com/search?q={q}", "enabled": false },
+                { "name": "Google", "template": "https://www.google.com/search?q={q}", "enabled": true },
+                { "name": "百度", "template": "https://www.baidu.com/s?wd={q}", "enabled": false } ] } }"#,
+        );
+        l.wait_shown("only Google's search", |s| action_names(s) == ["用Google搜索"]);
+        setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": ["web-search", "open-url"] } }"#);
+        let s = l.wait_shown("no action line", |s| s.actions.is_empty());
+        assert!(s.status.is_some(), "no match shows: {:?}", s.status);
+        setup.write_actions_json("{ broken");
+        assert!(wait_until(WAIT, || l.log_text().contains("action settings file changed but could not be used")), "the bad file is logged");
+        let s = l.state();
+        assert!(s.actions.is_empty(), "the last good settings stay: {:?}", s.actions);
+        assert!(l.shown());
+    }
+}
