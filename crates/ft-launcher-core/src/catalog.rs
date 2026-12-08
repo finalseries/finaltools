@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use ft_actions_core::registry::Named;
+
 use crate::filter::{keep_shortcut, keep_url};
 use crate::name::IndexedName;
 use crate::pathkey::{extension, file_name, parent, PathKey};
@@ -21,14 +23,21 @@ impl EntryKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    /// Keys of entries that come from the REQ-20 sources.
-    pub fn is_system(&self) -> bool {
-        !self.0.starts_with("item|")
-    }
     pub fn for_user_item(path: &str) -> EntryKey {
         EntryKey::new(format!("item|{}", PathKey::from_windows_path(path).as_str()))
     }
+    /// The key a named action is pinned, recent and learned by (03's REQ-305). Only a named action has one: no
+    /// content action converts to [`Named`].
+    pub fn for_named(n: Named) -> EntryKey {
+        EntryKey::new(format!("{NAMED_PREFIX}{}", n.row().id))
+    }
+    /// The named action this key stands for.
+    pub fn named(&self) -> Option<Named> {
+        self.0.strip_prefix(NAMED_PREFIX).and_then(Named::from_id)
+    }
 }
+
+const NAMED_PREFIX: &str = "action|";
 
 /// The REQ-20 sources, in the order that decides which duplicate survives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

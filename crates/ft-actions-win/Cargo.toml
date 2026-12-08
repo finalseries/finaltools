@@ -8,8 +8,9 @@ publish = false
 description = "Every operating-system effect of a built-in action, behind one interface that tests replace."
 
 [features]
-# Test builds: nothing is handed to a browser or to a separate Explorer process; `Recorder` keeps what would have
-# been. `Shell` and the real calls behind those two do not exist in such a build.
+# Test builds: nothing is handed to a browser or to a separate Explorer process, and no power call is made;
+# `Recorder` keeps what would have been. `Shell` and the real calls behind the first two do not exist in such a
+# build; no build of this crate has a power call.
 desktop-tests = []
 
 [dependencies]

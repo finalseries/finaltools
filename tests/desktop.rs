@@ -3213,3 +3213,279 @@ mod actions {
         assert!(l.shown());
     }
 }
+
+/// 03's named actions on the real window, in a desktop-tests build: power actions reach the build's recorder
+/// (`ran`), never the system. Every test proves the build before any input.
+mod named_actions {
+    use super::*;
+    use ft_launcher_core::placement::Dpi;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+
+    fn pinned(ids: &[&str]) -> UserData {
+        UserData { pinned: ids.iter().map(|id| EntryKey::new(format!("action|{id}"))).collect(), ..UserData::default() }
+    }
+
+    /// The section and id of every action line.
+    fn named(s: &State) -> Vec<(&str, &str)> {
+        s.actions.iter().map(|a| (a.section.as_str(), a.kind.as_str())).collect()
+    }
+
+    /// The client point in the middle of the `line`-th line of the view, counted from the first shown.
+    fn line_point(l: &Launcher, line: usize) -> (i32, i32) {
+        // SAFETY: plain query on the launcher's window.
+        let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
+        (dpi.px(200), dpi.px(56 + 44 * line as u32 + 22))
+    }
+
+    /// The line of the view an action's line is on.
+    fn line_of(s: &State, kind: &str) -> usize {
+        let j = s.actions.iter().position(|a| a.kind == kind).unwrap_or_else(|| panic!("{kind} in {:?}", s.actions));
+        s.lines.iter().enumerate().filter(|(_, k)| *k == "action").nth(j).map(|(i, _)| i).expect("its line")
+    }
+
+    /// K-01: `suoping` finds 锁屏 first; Enter hides, gives the focus back and locks, with no confirm step. 锁屏 is
+    /// recent afterwards.
+    #[test]
+    fn k01_suoping_locks_and_gives_the_focus_back() {
+        let _one = serial();
+        let mut setup = Setup::new("k01");
+        // Summoned again, the window shows the recent area, not the last text.
+        setup.settings.input_retention = InputRetention::Immediately;
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        l.summon();
+        let s = l.search("suoping");
+        assert_eq!(named(&s).first(), Some(&("Results", "lock")), "K-01: {:?}", s.actions);
+        assert_eq!(s.pick, Some(("action".to_string(), 0)), "the first line is selected");
+        press(VK_RETURN);
+        l.wait_hidden("K-01: Enter hides the window");
+        let s = l.wait("K-01: locked", |s| !s.ran.is_empty());
+        assert_eq!(s.ran, ["lock"]);
+        assert_eq!(s.confirm, None, "no confirm step");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "K-01: the focus goes back");
+        l.summon();
+        let s = l.wait_shown("锁屏 recent", |s| named(s).contains(&("Recent", "lock")));
+        assert_eq!(s.ran, ["lock"], "nothing more ran");
+    }
+
+    /// K-02: Enter on 关机 shows the step with Cancel selected; Esc closes it, nothing runs, and 01's rule follows.
+    #[test]
+    fn k02_shut_down_asks_and_escape_cancels() {
+        let _one = serial();
+        let setup = Setup::new("k02");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        l.search("关机");
+        press(VK_RETURN);
+        let s = l.wait_step("K-02: the step");
+        assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-02: Cancel selected");
+        assert!(s.ran.is_empty());
+        press(VK_ESCAPE);
+        let s = l.wait_shown("K-02: Esc closes the step and clears the text", |s| s.confirm.is_none() && s.text.is_empty());
+        assert!(s.ran.is_empty(), "K-02: nothing ran");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(l.state().ran.is_empty() && l.shown());
+    }
+
+    /// K-03: Enter held down for two seconds opens the step and stays there: no repeat confirms.
+    #[test]
+    fn k03_a_held_enter_stays_at_the_confirm() {
+        let _one = serial();
+        let setup = Setup::new("k03");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        l.search("关机");
+        hold(VK_RETURN, Duration::from_secs(2));
+        let s = l.wait_step("K-03: the step");
+        assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-03: still on Cancel");
+        std::thread::sleep(Duration::from_millis(500));
+        let s = l.state();
+        assert!(s.ran.is_empty() && l.shown(), "K-03: nothing ran: {:?}", s.ran);
+        press(VK_ESCAPE);
+        l.wait("closed", |s| s.confirm.is_none());
+    }
+
+    /// K-04: a pinned 重启 asks from the pinned area too; Down, then Enter runs it.
+    #[test]
+    fn k04_a_pinned_restart_asks_from_the_pinned_area() {
+        let _one = serial();
+        let setup = Setup::new("k04");
+        setup.write_user_data(&pinned(&["restart"]));
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let s = l.summon();
+        assert_eq!(named(&s), [("Pinned", "restart")], "K-04");
+        assert_eq!(s.pick, Some(("action".to_string(), 0)));
+        press(VK_RETURN);
+        let s = l.wait_step("K-04: the step");
+        assert_eq!(s.confirm, Some(("restart".to_string(), "cancel".to_string())));
+        assert!(s.ran.is_empty(), "K-04: not before the confirm");
+        press(VK_DOWN);
+        l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
+        press(VK_RETURN);
+        l.wait_hidden("K-04: confirmed");
+        let s = l.wait("K-04: restarted", |s| !s.ran.is_empty());
+        assert_eq!(s.ran, ["restart"]);
+    }
+
+    /// K-05: 注销 runs only after the confirm, and only once what was saved before is on disk: the pin made just
+    /// before is in the data file when the action is recorded.
+    #[test]
+    fn k05_sign_out_runs_only_after_confirm_with_state_on_disk() {
+        let _one = serial();
+        let setup = Setup::new("k05");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        let s = l.search("注销");
+        assert_eq!(named(&s).first(), Some(&("Results", "sign-out")));
+        let items = l.choose("固定");
+        assert_eq!(items, ["固定"], "a named row's menu");
+        l.wait_shown("pinned", |s| s.menu.is_none());
+        press(VK_RETURN);
+        let s = l.wait_step("K-05: the step");
+        assert_eq!(s.confirm, Some(("sign-out".to_string(), "cancel".to_string())));
+        assert!(s.ran.is_empty(), "K-05: not before the confirm");
+        press(VK_DOWN);
+        press(VK_RETURN);
+        l.wait_hidden("K-05: confirmed");
+        l.wait("K-05: signed out", |s| s.ran == ["sign-out"]);
+        let disk = std::fs::read_to_string(setup.data.join(ft_launcher_core::persist::USER_DATA_FILE)).expect("the data file");
+        assert!(disk.contains("action|sign-out"), "K-05: the pin is on disk when the action runs: {disk}");
+    }
+
+    /// K-25: with 关机 switched off it is gone from the results, the pinned area and the recent area alike. A pinned
+    /// entry stays out of the recent area, so 关机 starts recent, then is pinned by its menu.
+    #[test]
+    fn k25_a_switched_off_shut_down_is_hidden_everywhere() {
+        let _one = serial();
+        let setup = Setup::new("k25");
+        let recent = |ids: &[&str]| -> Vec<EntryKey> { ids.iter().map(|id| EntryKey::new(format!("action|{id}"))).collect() };
+        setup.write_user_data(&UserData { recents: recent(&["shut-down", "lock"]), ..pinned(&["restart"]) });
+        setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": ["shut-down"] } }"#);
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let s = l.summon();
+        assert_eq!(named(&s), [("Pinned", "restart"), ("Recent", "lock")], "K-25: not recent any more on screen");
+        for q in ["关机", "Shutdown", "guanji"] {
+            l.clear();
+            let s = l.search(q);
+            assert!(s.actions.iter().all(|a| a.kind != "shut-down"), "K-25 {q}: {:?}", s.actions);
+        }
+        setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": [] } }"#);
+        l.clear();
+        l.wait_shown("switched on again, it is recent again", |s| named(s).contains(&("Recent", "shut-down")));
+        let s = l.search("关机");
+        assert_eq!(named(&s).first(), Some(&("Results", "shut-down")));
+        assert_eq!(l.choose("固定"), ["固定"], "a named row's menu");
+        l.wait_shown("pinned", |s| s.menu.is_none());
+        l.clear();
+        l.wait_shown("pinned, not recent", |s| named(s).contains(&("Pinned", "shut-down")) && !named(s).contains(&("Recent", "shut-down")));
+        setup.write_actions_json(r#"{ "v": 1, "data": { "disabled": ["shut-down"] } }"#);
+        l.wait_shown("K-25: not pinned any more on screen", |s| named(s) == [("Pinned", "restart"), ("Recent", "lock")]);
+        assert!(l.state().ran.is_empty());
+    }
+
+    /// 清空使用历史 asks first; confirmed, the recent area is empty and the pins stay.
+    #[test]
+    fn clear_usage_history_confirms_then_clears() {
+        let _one = serial();
+        let mut setup = Setup::new("clear-usage");
+        setup.settings.input_retention = InputRetention::Immediately;
+        setup.write_user_data(&pinned(&["restart"]));
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        l.search("锁屏");
+        press(VK_RETURN);
+        l.wait("locked", |s| s.ran == ["lock"]);
+        l.summon();
+        l.wait_shown("锁屏 recent", |s| named(s).contains(&("Recent", "lock")));
+        l.search("清空使用历史");
+        press(VK_RETURN);
+        let s = l.wait_step("the step");
+        assert_eq!(s.confirm, Some(("clear-usage-history".to_string(), "cancel".to_string())));
+        press(VK_DOWN);
+        press(VK_RETURN);
+        l.wait_hidden("confirmed: the window hides");
+        l.summon();
+        let s = l.wait_shown("cleared", |s| !named(s).iter().any(|(section, _)| *section == "Recent"));
+        assert_eq!(named(&s), [("Pinned", "restart")], "the pins stay");
+        assert_eq!(s.ran, ["lock"], "clearing is no power action");
+    }
+
+    /// SAFE-301: a step is void once the window hides; summoned again, Enter starts over at Cancel.
+    #[test]
+    fn safe301_a_confirm_is_void_after_hide_and_summon() {
+        let _one = serial();
+        let setup = Setup::new("safe301");
+        setup.write_user_data(&pinned(&["restart"]));
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        press(VK_RETURN);
+        l.wait_step("the step");
+        press(VK_DOWN);
+        l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
+        hotkey();
+        l.wait_hidden("the hotkey hides it");
+        let s = l.summon();
+        assert_eq!(s.confirm, None, "SAFE-301: the step is void");
+        press(VK_RETURN);
+        let s = l.wait_step("a new step");
+        assert_eq!(s.confirm, Some(("restart".to_string(), "cancel".to_string())), "SAFE-301: from Cancel again");
+        press(VK_RETURN);
+        let s = l.wait_shown("Enter on Cancel closes it", |s| s.confirm.is_none());
+        assert!(s.ran.is_empty(), "SAFE-301: nothing ran: {:?}", s.ran);
+    }
+
+    /// REQ-311 by mouse: a double-click on 关机 opens nothing; a press elsewhere voids a step; only a plain click on
+    /// the proceed line, at least the double-click time after the step opened, runs it.
+    #[test]
+    fn clicks_never_slip_through() {
+        let _one = serial();
+        let setup = Setup::new("clicks");
+        setup.write_user_data(&pinned(&["restart", "shut-down"]));
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let s = l.summon();
+        assert_eq!(named(&s), [("Pinned", "restart"), ("Pinned", "shut-down")]);
+        let (x, y) = line_point(&l, line_of(&s, "shut-down"));
+        double_click_client(l.hwnd, x, y);
+        std::thread::sleep(double_click_time() + Duration::from_millis(200));
+        let s = l.state();
+        assert_eq!((s.confirm.clone(), s.ran.clone()), (None, Vec::new()), "a double-click opens nothing");
+        assert!(l.shown());
+        l.search("关机");
+        press(VK_RETURN);
+        l.wait_step("the step");
+        std::thread::sleep(double_click_time() + Duration::from_millis(200));
+        // SAFETY: plain query on the launcher's window.
+        let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
+        click_client(l.hwnd, dpi.px(8), dpi.px(28), false);
+        l.wait_shown("a press on the input row voids the step", |s| s.confirm.is_none());
+        press(VK_RETURN);
+        l.wait_step("the step again");
+        press(VK_DOWN);
+        l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
+        assert!(l.state().ran.is_empty());
+        std::thread::sleep(double_click_time() + Duration::from_millis(200));
+        let (x, y) = line_point(&l, 2);
+        click_client(l.hwnd, x, y, false);
+        l.wait_hidden("a deliberate click on the proceed line");
+        let s = l.wait("shut down", |s| !s.ran.is_empty());
+        assert_eq!(s.ran, ["shut-down"]);
+    }
+}

@@ -4,11 +4,14 @@
 use std::borrow::Cow;
 
 use crate::offer::ContentAction;
+use crate::registry::Named;
 
 /// What an action row runs (REQ-304). Every match on it is exhaustive, so a new kind is handled everywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Content(ContentAction),
+    /// Found by its names (REQ-308); the only kind that can be pinned, recent or learned (REQ-305).
+    Named(Named),
 }
 
 impl Action {
@@ -16,6 +19,7 @@ impl Action {
     pub fn display(&self) -> Cow<'static, str> {
         match self {
             Action::Content(c) => c.display(),
+            Action::Named(n) => Cow::Borrowed(n.row().display),
         }
     }
 
@@ -24,6 +28,7 @@ impl Action {
     pub fn opens_window(&self) -> bool {
         match self {
             Action::Content(_) => true,
+            Action::Named(_) => false,
         }
     }
 }
@@ -42,4 +47,30 @@ pub enum Failure {
     Missing,
     /// The system refused: no program handles the address, or the shell call failed.
     Refused,
+    /// This machine cannot do it: it has no sleep state (REQ-313). It is never replaced by another state.
+    Unsupported,
+    /// The launcher's data could not be written in time, so an action that ends the session did not run.
+    Unsaved,
+    /// This copy of the program sits in a build folder of the development tools: it runs no power action.
+    DevelopmentBuild,
+}
+
+/// The system calls behind the five power and session actions (REQ-312 to REQ-314).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
+}
+
+impl Power {
+    /// It ends the user's session: every program is asked to close, so the launcher's data must be on disk first.
+    pub fn ends_session(self) -> bool {
+        match self {
+            Power::SignOut | Power::Restart | Power::ShutDown => true,
+            Power::Lock | Power::Sleep => false,
+        }
+    }
 }

@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ft_launcher_core::persist::{
     decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError, SETTINGS_FILE, USER_DATA_FILE,
@@ -57,11 +58,40 @@ struct Pending {
     /// set aside under another name, so data that could not be read is never replaced.
     protect: BTreeSet<&'static str>,
     stop: bool,
+    /// The writer holds a batch it has not finished.
+    busy: bool,
+    /// A flush waits: a writer in back-off tries again now.
+    hurry: bool,
+    /// The writer stopped with a save it could not write: no flush succeeds after it.
+    lost: bool,
+    /// The files this run wrote since a flush last forced them to disk, each with the number of its last write.
+    unsynced: BTreeMap<&'static str, u64>,
+    /// Writes so far.
+    writes: u64,
+}
+
+impl Pending {
+    /// Every save made so far is written, none is being written, and none was lost.
+    fn written(&self) -> bool {
+        self.files.is_empty() && !self.busy && !self.lost
+    }
+
+    /// `name` was written: the next flush forces it to disk.
+    fn wrote(&mut self, name: &'static str) {
+        self.writes += 1;
+        self.unsynced.insert(name, self.writes);
+    }
 }
 
 struct Shared {
+    /// The data folder, whose files a flush puts on disk.
+    dir: PathBuf,
+    /// A helper forcing files to disk is alive; at most one is.
+    syncing: AtomicBool,
     pending: Mutex<Pending>,
     wake: Condvar,
+    /// Signalled whenever the writer finishes a batch.
+    written: Condvar,
 }
 
 /// After a failed write, the writer tries again after this long, doubling up to `RETRY_MAX`.
@@ -77,7 +107,13 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Store> {
         std::fs::create_dir_all(dir)?;
-        let shared = Arc::new(Shared { pending: Mutex::new(Pending::default()), wake: Condvar::new() });
+        let shared = Arc::new(Shared {
+            dir: dir.to_path_buf(),
+            syncing: AtomicBool::new(false),
+            pending: Mutex::new(Pending::default()),
+            wake: Condvar::new(),
+            written: Condvar::new(),
+        });
         let inner = shared.clone();
         let folder = dir.to_path_buf();
         let thread = std::thread::Builder::new().name("writer".into()).spawn(move || writer(&folder, &inner))?;
@@ -134,6 +170,16 @@ impl Store {
         self.write(USER_DATA_FILE, Snapshot::UserData(u.clone()));
     }
 
+    /// Waits until every save made so far is on disk, at most `within`; see [`Flusher::flush`].
+    pub fn flush(&self, within: Duration) -> bool {
+        self.flusher().flush(within)
+    }
+
+    /// A handle that flushes this store from any thread.
+    pub fn flusher(&self) -> Flusher {
+        Flusher(self.shared.clone())
+    }
+
     fn write(&self, name: &'static str, snapshot: Snapshot) {
         if let Ok(mut p) = self.shared.pending.lock() {
             p.files.insert(name, snapshot);
@@ -165,6 +211,101 @@ impl Drop for Store {
     }
 }
 
+/// Flushes a store from another thread: an action that ends the Windows session waits for the data first (03).
+#[derive(Clone)]
+pub struct Flusher(Arc<Shared>);
+
+impl Flusher {
+    /// Waits until every save made so far is on disk, at most `within`; whether it is. A writer waiting to try a
+    /// failed write again tries at once. Once nothing waits, the files this run wrote since they were last forced
+    /// are forced to disk, out of the system's cache; with none, nothing is opened. An error forcing one of them, or
+    /// the deadline (fixed at the start) passing before they are forced, is a failed flush. A save that a stopped
+    /// writer could not write fails every flush after it.
+    ///
+    /// The folder is not forced: forcing the renamed file is what the operator's decision asked for, sign out,
+    /// restart and shut down then go through Windows' orderly shutdown, and a folder cannot be forced on every file
+    /// system and share. Nothing optional sits between the files' result and the answer.
+    pub fn flush(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        let shared = &self.0;
+        let Ok(mut p) = shared.pending.lock() else { return false };
+        if !p.written() {
+            p.hurry = true;
+            shared.wake.notify_one();
+            let left = deadline.saturating_duration_since(Instant::now());
+            match shared.written.wait_timeout_while(p, left, |p| !p.lost && (!p.files.is_empty() || p.busy)) {
+                Ok((g, _)) if g.written() => p = g,
+                _ => return false,
+            }
+        }
+        let unsynced = p.unsynced.clone();
+        drop(p);
+        if unsynced.is_empty() {
+            return Instant::now() <= deadline;
+        }
+        if !on_disk(shared, unsynced.keys().copied().collect(), deadline) {
+            return false;
+        }
+        // Forced: what was not written again meanwhile is on disk.
+        if let Ok(mut p) = shared.pending.lock() {
+            p.unsynced.retain(|name, n| unsynced.get(name) != Some(n));
+        }
+        true
+    }
+}
+
+/// Forces `names` to disk on a helper thread, so a slow disk costs the caller at most until `deadline`. At most one
+/// helper is alive: while an earlier one is stuck in the file system, this fails at once instead of starting another.
+fn on_disk(shared: &Arc<Shared>, names: Vec<&'static str>, deadline: Instant) -> bool {
+    if shared.syncing.swap(true, Ordering::AcqRel) {
+        log("data not forced to disk: an earlier attempt is still running");
+        return false;
+    }
+    let (done, outcome) = mpsc::channel();
+    let helper = shared.clone();
+    let spawned = std::thread::Builder::new().name("sync".into()).spawn(move || {
+        let forced = guarded("sync", || sync_files(&helper.dir, &names)).unwrap_or_else(|| Err(io::Error::other("the sync panicked")));
+        let finished = Instant::now();
+        helper.syncing.store(false, Ordering::Release);
+        let _ = done.send((forced, finished));
+    });
+    if spawned.is_err() {
+        shared.syncing.store(false, Ordering::Release);
+        log("data not forced to disk: no thread for it");
+        return false;
+    }
+    match outcome.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok((forced, finished)) => in_time(forced, finished, deadline),
+        Err(_) => {
+            log("data not forced to disk in time");
+            false
+        }
+    }
+}
+
+/// Whether a force counts: it succeeded, and finished by the deadline.
+fn in_time(forced: io::Result<()>, finished: Instant, deadline: Instant) -> bool {
+    match forced {
+        Ok(()) if finished <= deadline => true,
+        Ok(()) => {
+            log("data forced to disk after the deadline");
+            false
+        }
+        Err(e) => {
+            log(&format!("data not forced to disk: {:?}", e.kind()));
+            false
+        }
+    }
+}
+
+/// Forces each of `names`, which this run wrote, to disk, and nothing else: an error on any is a failed force.
+fn sync_files(dir: &Path, names: &[&'static str]) -> io::Result<()> {
+    for name in names {
+        std::fs::OpenOptions::new().write(true).open(dir.join(name))?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Writes one file; a protected file is set aside first.
 fn write_one(dir: &Path, name: &str, text: &str, protected: bool) -> io::Result<()> {
     let path = dir.join(name);
@@ -189,6 +330,8 @@ fn writer(dir: &Path, shared: &Shared) {
                     Err(_) => return,
                 };
             }
+            p.busy = true;
+            p.hurry = false;
             (std::mem::take(&mut p.files), p.protect.clone(), p.stop)
         };
         let mut failed = Vec::new();
@@ -198,6 +341,7 @@ fn writer(dir: &Path, shared: &Shared) {
                 Ok(()) => {
                     if let Ok(mut p) = shared.pending.lock() {
                         p.protect.remove(name);
+                        p.wrote(name);
                     }
                 }
                 Err(e) => {
@@ -206,25 +350,45 @@ fn writer(dir: &Path, shared: &Shared) {
                 }
             }
         }
+        let last_try = stop && !failed.is_empty();
         if let Ok(mut p) = shared.pending.lock() {
             for (name, snapshot) in failed.iter().cloned() {
                 // A newer snapshot saved meanwhile wins.
                 p.files.entry(name).or_insert(snapshot);
             }
+            // At shutdown with a failed write, the writer is still busy: the last try comes next.
+            if !last_try {
+                p.busy = false;
+                shared.written.notify_all();
+            }
         }
         if stop {
-            if !failed.is_empty() {
-                // At shutdown: one more try of whatever is still pending.
+            if last_try {
+                // At shutdown: one more try of whatever is still pending, still busy, so no flush sees it idle.
                 let (last, protect) = shared
                     .pending
                     .lock()
                     .map(|mut p| (std::mem::take(&mut p.files), p.protect.clone()))
                     .unwrap_or_default();
+                let mut lost = false;
+                let mut wrote = Vec::new();
                 for (name, snapshot) in last {
                     let written = guarded("write", || write_one(dir, name, &snapshot.encode(), protect.contains(name)));
-                    if let Err(e) = written.unwrap_or_else(|| Err(io::Error::other("the write panicked"))) {
-                        log(&format!("write {name} failed at shutdown: {e}; the change is lost"));
+                    match written.unwrap_or_else(|| Err(io::Error::other("the write panicked"))) {
+                        Ok(()) => wrote.push(name),
+                        Err(e) => {
+                            log(&format!("write {name} failed at shutdown: {e}; the change is lost"));
+                            lost = true;
+                        }
                     }
+                }
+                if let Ok(mut p) = shared.pending.lock() {
+                    for name in wrote {
+                        p.wrote(name);
+                    }
+                    p.lost |= lost;
+                    p.busy = false;
+                    shared.written.notify_all();
                 }
             }
             return;
@@ -235,8 +399,8 @@ fn writer(dir: &Path, shared: &Shared) {
             let wait = retry.map_or(RETRY_FIRST, |r| (r * 2).min(RETRY_MAX));
             retry = Some(wait);
             if let Ok(p) = shared.pending.lock() {
-                // Wakes early only to stop; a save made meanwhile is written with the retry.
-                let _ = shared.wake.wait_timeout_while(p, wait, |p| !p.stop);
+                // Wakes early only to stop or for a flush; a save made meanwhile is written with the retry.
+                let _ = shared.wake.wait_timeout_while(p, wait, |p| !p.stop && !p.hurry);
             }
         }
     }
@@ -264,5 +428,61 @@ fn load<T: Default>(path: &Path, decode: fn(&str) -> Result<T, LoadError>) -> (T
             log(&format!("{} could not be used ({why:?}); kept as {}; starting from defaults", path.display(), aside.display()));
             (T::default(), false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(syncing: bool) -> Arc<Shared> {
+        Arc::new(Shared {
+            dir: std::env::temp_dir().join("ft-no-such-data-folder"),
+            syncing: AtomicBool::new(syncing),
+            pending: Mutex::new(Pending::default()),
+            wake: Condvar::new(),
+            written: Condvar::new(),
+        })
+    }
+
+    /// Review B6: with nothing this run wrote, nothing is opened, not even a folder that does not exist.
+    #[test]
+    fn nothing_written_forces_nothing() {
+        let dir = std::env::temp_dir().join("ft-no-such-data-folder");
+        assert!(sync_files(&dir, &[]).is_ok());
+        assert!(Flusher(store(false)).flush(Duration::from_secs(1)), "a clean store flushes at once");
+    }
+
+    /// Only the files named are forced, strictly: a written file forces; one that is gone fails the force. The folder
+    /// is never opened: a folder that does not exist does not matter when no file is named in it.
+    #[test]
+    fn only_the_written_files_are_forced_strictly() {
+        let dir = std::env::temp_dir().join(format!("ft-sync-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(USER_DATA_FILE), "{}").unwrap();
+        assert!(sync_files(&dir, &[USER_DATA_FILE]).is_ok());
+        assert!(sync_files(&dir, &[USER_DATA_FILE, SETTINGS_FILE]).is_err(), "a written file that is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review B5: a force that finished after the deadline fails, however it went.
+    #[test]
+    fn a_force_after_the_deadline_fails() {
+        let deadline = Instant::now();
+        assert!(in_time(Ok(()), deadline, deadline));
+        assert!(!in_time(Ok(()), deadline + Duration::from_millis(1), deadline));
+        assert!(!in_time(Err(io::Error::other("x")), deadline, deadline));
+    }
+
+    /// Review B5: while an earlier helper is alive, a flush with files to force fails at once and starts no other.
+    #[test]
+    fn one_sync_helper_at_a_time() {
+        let shared = store(true);
+        let start = Instant::now();
+        assert!(!on_disk(&shared, vec![USER_DATA_FILE], start + Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1), "at once");
+        assert!(shared.syncing.load(Ordering::Acquire), "the earlier helper's flag is left to it");
+        shared.pending.lock().unwrap().wrote(USER_DATA_FILE);
+        assert!(!Flusher(shared).flush(Duration::from_secs(5)));
     }
 }

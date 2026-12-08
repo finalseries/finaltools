@@ -244,3 +244,75 @@ fn the_file_actions_are_refused_until_they_are_built() {
     }
     assert_eq!(fake.calls(), []);
 }
+
+/// A system that answers power calls and keeps what it was asked; every other call fails the test.
+#[derive(Default)]
+struct PowerFake {
+    asked: Mutex<Vec<ft_actions_win::Power>>,
+}
+
+impl System for PowerFake {
+    fn home(&self) -> Option<String> {
+        panic!("a power action reads no home folder")
+    }
+    fn variable(&self, _: &str) -> Option<String> {
+        panic!("a power action reads no variable")
+    }
+    fn kind(&self, _: &Path) -> Option<Kind> {
+        panic!("a power action reads no disk")
+    }
+    fn open_address(&self, _: &str) -> Outcome {
+        panic!("a power action opens no address")
+    }
+    fn open_folder(&self, _: &Path) -> Outcome {
+        panic!("a power action opens no folder")
+    }
+    fn select_in_folder(&self, _: &Path) -> Outcome {
+        panic!("a power action selects no file")
+    }
+    fn select_in_explorer(&self, _: &Path) -> Outcome {
+        panic!("a power action hands nothing to Explorer")
+    }
+    fn power(&self, p: ft_actions_win::Power) -> Outcome {
+        self.asked.lock().unwrap().push(p);
+        Outcome::Done
+    }
+}
+
+/// REQ-312 to REQ-314: each of the five reaches `System::power` with its own call, and nothing else.
+#[test]
+fn a_power_action_reaches_only_system_power() {
+    use ft_actions_core::registry::Named;
+    use ft_actions_win::Power;
+    let fake = PowerFake::default();
+    for n in [Named::Lock, Named::Sleep, Named::SignOut, Named::Restart, Named::ShutDown] {
+        assert_eq!(run(&Action::Named(n), &fake), Outcome::Done, "{n:?}");
+    }
+    assert_eq!(*fake.asked.lock().unwrap(), [Power::Lock, Power::Sleep, Power::SignOut, Power::Restart, Power::ShutDown]);
+}
+
+/// A system that does not provide power calls refuses them: the default is inert. In a build without the test
+/// switches the same holds for the real `Shell`, which does not provide them either; only the program's own binary
+/// does.
+#[test]
+fn a_system_without_power_is_inert() {
+    use ft_actions_core::registry::Named;
+    let fake = Fake::new();
+    for n in [Named::Lock, Named::Sleep, Named::SignOut, Named::Restart, Named::ShutDown] {
+        assert_eq!(run(&Action::Named(n), &fake), Outcome::Failed(Failure::Refused), "{n:?}");
+    }
+    assert_eq!(fake.calls(), []);
+    #[cfg(not(feature = "desktop-tests"))]
+    assert_eq!(run(&Action::Named(Named::ShutDown), &ft_actions_win::Shell), Outcome::Failed(Failure::Refused));
+}
+
+/// Clear usage history is the session's own, and the four tools come later: none reaches the system.
+#[test]
+fn the_other_named_actions_never_reach_the_system() {
+    use ft_actions_core::registry::Named;
+    let fake = PowerFake::default();
+    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::Screenshot, Named::ColorPicker] {
+        assert_eq!(run(&Action::Named(n), &fake), Outcome::Failed(Failure::Refused), "{n:?}");
+    }
+    assert!(fake.asked.lock().unwrap().is_empty());
+}

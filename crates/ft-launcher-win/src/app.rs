@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_actions_core::offer::ContentAction;
+use ft_actions_core::registry::Named;
 use ft_actions_win::System;
 use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
 use ft_clip_core::history::{Clear, Refusal};
@@ -25,13 +26,14 @@ use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionSettings, AllowAll, Command, Effect, Event, Failure, Key, LaunchOutcome, Line, MenuItem,
-    Notice, Section, Session, Status, SummonGate, WindowItem,
+    Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Choice, Command, Confirm, Effect, Event, Failure, Key, LaunchOutcome, Line,
+    MenuItem, Notice, Power, Section, Session, Spot, Status, SummonGate, WindowItem,
 };
 use ft_launcher_core::settings::Hotkey;
 use ft_launcher_core::user::UserItem;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, ScreenToClient, UpdateWindow, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
@@ -43,7 +45,7 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -61,7 +63,7 @@ use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::render::{Marked, Renderer, Scene, SceneLine, FONT, ICON_DIP};
 use crate::sources::SourceDirs;
-use crate::storage::Store;
+use crate::storage::{Flusher, Store};
 use crate::theme::{self, Palette};
 use crate::util::{flush_log, guarded, log, open_log, Apartment};
 
@@ -78,6 +80,9 @@ const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 const WM_HISTORY_OPS: u32 = WM_APP + 10;
 /// An action thread finished (03).
 const WM_ACTED: u32 = WM_APP + 12;
+/// A confirm step is painted and on the screen: `wParam` is its number. Posted, it is taken before any input already
+/// queued, and its message time is the step's shown moment (03's REQ-311).
+const WM_STEP_SHOWN: u32 = WM_APP + 13;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
@@ -92,6 +97,9 @@ const HOTKEY_ID: i32 = 1;
 const HISTORY_HOTKEY_ID: i32 = 2;
 const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
+/// On the launcher window: paint a confirm step again that no frame has shown yet.
+const STEP_PAINT_TIMER: usize = 2;
+const STEP_PAINT_MS: u32 = 100;
 const NOTICE_MS: u32 = 8000;
 /// Where the input box sits inside the input row, in DIP.
 const EDIT_LEFT: u32 = 16;
@@ -113,6 +121,9 @@ pub struct Options {
     /// The in-process entry point for 03's settings (spec 2.8); `actions.json` in the data folder is watched and goes
     /// through it too.
     pub actions: ActionSettingsLink,
+    /// Lock, sleep, sign out, restart and shut down (03's REQ-312 to REQ-314), handed over by the program's binary.
+    /// `None`: each fails with a notice. A `desktop-tests` build ignores it and records what it would have run.
+    pub power: Option<fn(Power) -> ActionOutcome>,
     /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
     #[cfg(feature = "desktop-tests")]
     pub detach_input_method: bool,
@@ -134,6 +145,7 @@ impl Options {
             settings: SettingsLink::new(),
             clip_settings: ClipSettingsLink::new(),
             actions: ActionSettingsLink::new(),
+            power: None,
             #[cfg(feature = "desktop-tests")]
             detach_input_method: false,
             #[cfg(feature = "desktop-tests")]
@@ -190,6 +202,8 @@ struct App {
     icons: HashMap<(EntryKey, u32), Option<Arc<Vec<u8>>>>,
     icons_asked: HashSet<(EntryKey, u32)>,
     renderer: Option<Renderer>,
+    /// The confirm step whose shown report was posted: reported once, after a frame that drew it.
+    reported_step: Option<u64>,
     palette: Palette,
     edit_brush: HBRUSH,
     font: HFONT,
@@ -371,8 +385,11 @@ pub fn run(opts: Options) -> i32 {
     let recorder = ft_actions_win::Recorder::default();
     #[cfg(feature = "desktop-tests")]
     let system: Arc<dyn System> = Arc::new(recorder.clone());
+    // The recorder stands in for the power calls too: whatever was handed over is never called.
+    #[cfg(feature = "desktop-tests")]
+    let _ = opts.power;
     #[cfg(not(feature = "desktop-tests"))]
-    let system: Arc<dyn System> = Arc::new(ft_actions_win::Shell);
+    let system: Arc<dyn System> = Arc::new(Desk { power: opts.power });
     let app = App {
         session,
         history,
@@ -403,6 +420,7 @@ pub fn run(opts: Options) -> i32 {
         icons: HashMap::new(),
         icons_asked: HashSet::new(),
         renderer: Renderer::new().map_err(|e| log(&format!("renderer: {e}"))).ok(),
+        reported_step: None,
         palette,
         // SAFETY: a brush owned by the app and deleted when replaced.
         edit_brush: unsafe { CreateSolidBrush(palette.background.colorref()) },
@@ -486,6 +504,59 @@ fn refuse(reason: &str) {
     }
 }
 
+/// The real system, with the power calls the binary handed over (03's REQ-312 to REQ-314); without them every power
+/// action is refused.
+#[cfg(not(feature = "desktop-tests"))]
+struct Desk {
+    power: Option<fn(Power) -> ActionOutcome>,
+}
+
+#[cfg(not(feature = "desktop-tests"))]
+impl System for Desk {
+    fn home(&self) -> Option<String> {
+        ft_actions_win::Shell.home()
+    }
+    fn variable(&self, name: &str) -> Option<String> {
+        ft_actions_win::Shell.variable(name)
+    }
+    fn kind(&self, path: &std::path::Path) -> Option<ft_actions_win::Kind> {
+        ft_actions_win::Shell.kind(path)
+    }
+    fn open_address(&self, address: &str) -> ActionOutcome {
+        ft_actions_win::Shell.open_address(address)
+    }
+    fn open_folder(&self, folder: &std::path::Path) -> ActionOutcome {
+        ft_actions_win::Shell.open_folder(folder)
+    }
+    fn select_in_folder(&self, file: &std::path::Path) -> ActionOutcome {
+        ft_actions_win::Shell.select_in_folder(file)
+    }
+    fn select_in_explorer(&self, path: &std::path::Path) -> ActionOutcome {
+        ft_actions_win::Shell.select_in_explorer(path)
+    }
+    fn power(&self, p: Power) -> ActionOutcome {
+        self.power.map_or(ActionOutcome::Failed(Failure::Refused), |f| f(p))
+    }
+}
+
+/// How long an action that ends the Windows session, or the end of the session itself, waits for the data to be on
+/// disk (the operator's decision: not on disk within 2 s, the action does not run).
+const FLUSH_WITHIN: Duration = Duration::from_secs(2);
+
+/// Whether an action ends the Windows session, so it runs only once the data is on disk.
+fn ends_session(action: &Action) -> bool {
+    matches!(action, Action::Named(n) if n.power().is_some_and(Power::ends_session))
+}
+
+/// Runs an action on its own thread. One that ends the Windows session first has `flush` put the data on disk; when
+/// it cannot, in time or at all, the action does not run (the operator's decision).
+fn run_action(action: &Action, system: &dyn System, flush: impl FnOnce() -> bool) -> ActionOutcome {
+    if ends_session(action) && !flush() {
+        return ActionOutcome::Failed(Failure::Unsaved);
+    }
+    guarded("action", || ft_actions_win::run(action, system)).unwrap_or(ActionOutcome::Failed(Failure::Refused))
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         // SAFETY: GDI objects the app owns; the windows that used them are gone by now.
@@ -524,6 +595,62 @@ fn drain_mailboxes() {
         apply_action_settings(s);
     }
     drain_history_ops();
+}
+
+/// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound, until `until`.
+/// Launch and action outcomes (recent entries, learning) and new launcher settings go through the session, which only
+/// computes; of what it asks for, only the saves are applied ([`drain_effects`]): nothing is painted, no step is
+/// reported shown, no window is shown, hidden or moved, no notice, no hotkey registration, and no focus is handed
+/// back. Clipboard settings and the history's answers go through the clipboard engine, whose calls wait without a
+/// limit, and action settings save nothing of the launcher's: they are left. Once `until` passes, what is left waits
+/// and the flush gets what time remains, which may be none.
+fn drain_for_save(until: Instant) {
+    let Some((outcomes, acted, settings)) = with(|a| (a.launched.drain(), a.acted.drain(), a.settings_link.take())) else { return };
+    let mut events: Vec<Event> = outcomes.into_iter().map(|(ticket, outcome)| Event::LaunchFinished { ticket, outcome }).collect();
+    events.extend(acted.into_iter().map(|(ticket, outcome)| Event::ActionFinished { ticket, outcome }));
+    if let Some(mut s) = settings {
+        // A hotkey equal to the history's keeps the earlier one, as when the settings are applied (02's REQ-249).
+        if with(|a| a.hotkeys.set_launcher(s.hotkey).is_err()).unwrap_or(false) {
+            s.hotkey = with(|a| a.hotkeys.launcher()).unwrap_or(s.hotkey);
+        }
+        events.push(Event::SettingsChanged(s));
+    }
+    with(|a| {
+        let now = a.start.elapsed().as_millis() as u64;
+        let (saves, stopped) = drain_effects(&mut a.session, now, events, || Instant::now() >= until);
+        if stopped {
+            log("the Windows session ends; outcomes left unapplied at the deadline");
+        }
+        for e in saves {
+            match e {
+                Effect::SaveSettings => a.store.save_settings(a.session.settings()),
+                Effect::SaveUserData => a.store.save_user_data(a.session.user()),
+                _ => {}
+            }
+        }
+    });
+}
+
+/// What the end-of-session drain does with `events`: each goes to `session` in turn, `past` is asked before each,
+/// and once it says the deadline has passed the rest are left. Settings equal to the session's are not handed on.
+/// Of the effects, only `SaveSettings` and `SaveUserData` are kept, each once; nothing else, a paint among them, is
+/// applied. Returns the saves and whether the deadline stopped the drain. A panic in the session costs its event only.
+fn drain_effects(session: &mut Session, now: u64, events: Vec<Event>, mut past: impl FnMut() -> bool) -> (Vec<Effect>, bool) {
+    let mut saves = Vec::new();
+    for event in events {
+        if past() {
+            return (saves, true);
+        }
+        if matches!(&event, Event::SettingsChanged(s) if s == session.settings()) {
+            continue;
+        }
+        for e in guarded("session event", || session.handle(now, event)).unwrap_or_default() {
+            if matches!(e, Effect::SaveSettings | Effect::SaveUserData) && !saves.contains(&e) {
+                saves.push(e);
+            }
+        }
+    }
+    (saves, false)
 }
 
 /// An action's outcome. A failed one opened nothing, so the window in front at its summon gets the focus back
@@ -725,7 +852,51 @@ fn dispatch(event: Event) {
             break;
         }
     }
+    show_step();
     write_test_state();
+}
+
+/// A confirm step that opened and has not been reported shown is painted now, before any more input is taken. The
+/// paint reports it ([`report_shown`]) only when its frame was drawn and composed; until then it is painted again
+/// every [`STEP_PAINT_MS`], and a step never drawn can never be chosen (03's REQ-311).
+fn show_step() {
+    let Some(step) = with(|a| a.session.confirm_unshown().filter(|s| a.reported_step != Some(*s))).flatten() else { return };
+    let hwnd = handles().hwnd;
+    // SAFETY: painting our own window synchronously.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+    if with(|a| a.reported_step).flatten() != Some(step) {
+        // SAFETY: a timer on our own window.
+        unsafe {
+            SetTimer(Some(hwnd), STEP_PAINT_TIMER, STEP_PAINT_MS, None);
+        }
+    }
+}
+
+/// Which step a frame reports shown: the unshown step it drew, once the whole frame was drawn and composed on the
+/// screen, and only once.
+fn step_to_report(drew: Option<u64>, frame_drawn: bool, composed: bool, reported: Option<u64>) -> Option<u64> {
+    drew.filter(|s| frame_drawn && composed && reported != Some(*s))
+}
+
+/// After a paint: `drew` is the unshown step the frame drew, if any, and `frame_drawn` whether the frame succeeded.
+/// The report is posted, so it is taken before input already queued, and its message time is the shown moment:
+/// input made before it was made against the old results. A post that fails is tried again by the next paint.
+fn report_shown(hwnd: HWND, drew: Option<u64>, frame_drawn: bool) {
+    if drew.is_none() || !frame_drawn {
+        return;
+    }
+    // SAFETY: waiting for the compositor to put the frame on the screen.
+    let composed = unsafe { DwmFlush() }.is_ok();
+    let Some(step) = step_to_report(drew, frame_drawn, composed, with(|a| a.reported_step).flatten()) else { return };
+    // SAFETY: posting to our own window.
+    if unsafe { PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)) }.is_ok() {
+        with(|a| a.reported_step = Some(step));
+    } else {
+        log("confirm step drawn; its shown message could not be posted");
+    }
 }
 
 /// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
@@ -898,17 +1069,18 @@ fn apply(effect: Effect) {
         }
         Effect::Run { ticket, action } => {
             let hwnd = h.hwnd.0 as isize;
-            let Some((mailbox, system)) = with(|a| {
+            let Some((mailbox, system, flusher)) = with(|a| {
                 if let Some(window) = a.hidden_origin.take() {
                     a.running.insert(ticket, Summoner { window, showings: a.showings });
                 }
-                (a.acted.clone(), a.system.clone())
+                (a.acted.clone(), a.system.clone(), a.store.flusher())
             }) else {
                 return;
             };
             let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
                 let _apartment = Apartment::enter();
-                let outcome = guarded("action", || ft_actions_win::run(&action, &*system)).unwrap_or(ActionOutcome::Failed(Failure::Refused));
+                // Sign out, restart and shut down wait for the data on this thread; the window thread never waits.
+                let outcome = run_action(&action, &*system, || flusher.flush(FLUSH_WITHIN));
                 // Queued first, then announced; a lost announcement is made up by the next message.
                 if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
                     log("action outcome queued; its message could not be posted");
@@ -1753,19 +1925,39 @@ fn notice_text(n: &Notice) -> String {
         ),
         Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
         Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
+        Notice::NoRoomToConfirm(n) => format!(
+            "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
+            n.row().display
+        ),
     }
 }
 
 /// 03's REQ-307: what failed, by the kind of action and why. A browser is named only where one was asked for.
 fn action_failed_text(action: &Action, failure: Failure) -> String {
-    let Action::Content(c) = action;
+    let c = match action {
+        Action::Content(c) => c,
+        Action::Named(n) => return named_failed_text(*n, failure),
+    };
     const NO_BROWSER: &str = "系统没有可用的默认浏览器，或拒绝了打开。";
     match (c, failure) {
         (ContentAction::GoToPath(p), Failure::Missing) => format!("无法前往「{}」：路径不存在，或没有访问权限。", clipped(p.text())),
-        (ContentAction::GoToPath(p), Failure::Refused) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
+        (ContentAction::GoToPath(p), _) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
         (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
         (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
         (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => format!("无法执行「{}」。", c.display()),
+    }
+}
+
+/// A named action's failure (REQ-307, REQ-313): the action and why.
+fn named_failed_text(n: Named, failure: Failure) -> String {
+    let name = n.row().display;
+    match failure {
+        Failure::Unsupported => format!("无法{name}：这台电脑不支持{name}。"),
+        Failure::Unsaved => format!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。"),
+        Failure::DevelopmentBuild => {
+            format!("这份 FinalTools 是开发版本（在构建文件夹中，或由 cargo 启动），不执行「{name}」等电源操作。请使用复制到单独文件夹或安装的版本。")
+        }
+        Failure::Missing | Failure::Refused => format!("无法执行「{name}」：系统拒绝了这个操作。"),
     }
 }
 
@@ -1781,13 +1973,32 @@ fn clipped(text: &str) -> String {
 /// What an action row shows under its name, and its glyph from Segoe MDL2 Assets (the operator's decision 7.1):
 /// the address, the path as typed, or the searched text.
 fn action_face(action: &Action) -> (String, char) {
-    let Action::Content(c) = action;
+    let c = match action {
+        Action::Content(c) => c,
+        Action::Named(n) => return (n.row().english().to_owned(), named_glyph(*n)),
+    };
     match c {
         ContentAction::OpenUrl(u) => (u.address().to_owned(), '\u{E774}'),
         ContentAction::GoToPath(p) => (p.text().to_owned(), '\u{E838}'),
         ContentAction::WebSearch(s) => (s.query().to_owned(), '\u{E721}'),
         ContentAction::CopyPath(p) => (p.text().unwrap_or_default().to_owned(), '\u{E8C8}'),
         ContentAction::OpenInTerminal(t) => (t.folder().unwrap_or_default().to_owned(), '\u{E756}'),
+    }
+}
+
+/// A named action's glyph from Segoe MDL2 Assets.
+fn named_glyph(n: Named) -> char {
+    match n {
+        Named::Lock => '\u{E72E}',
+        Named::Sleep => '\u{E708}',
+        Named::SignOut => '\u{E748}',
+        Named::Restart => '\u{E777}',
+        Named::ShutDown => '\u{E7E8}',
+        Named::ClearUsageHistory => '\u{E74D}',
+        Named::WindowInfo => '\u{E946}',
+        Named::ClipboardHistory => '\u{E77F}',
+        Named::Screenshot => '\u{E722}',
+        Named::ColorPicker => '\u{E790}',
     }
 }
 
@@ -1861,6 +2072,9 @@ fn set_text(text: &str) {
 
 /// Result lines shown now: from the first visible one, at most as many as the placement allows.
 fn shown_lines(a: &App) -> usize {
+    if a.session.confirm().is_some() {
+        return CONFIRM_LINES;
+    }
     let v = a.session.view();
     let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
     v.lines.len().saturating_sub(v.top).min(max)
@@ -1973,7 +2187,72 @@ fn ask_icons() {
     });
 }
 
+/// The confirm step's lines (03's REQ-311): what will happen, then Cancel, then the action.
+use ft_launcher_core::session::confirm::{CANCEL_LINE, LINES as CONFIRM_LINES, PROCEED_LINE};
+
+/// What the confirm step says will happen.
+fn confirm_prompt(n: Named) -> &'static str {
+    match n {
+        Named::SignOut => "注销：关闭所有程序并注销当前用户。确定吗？",
+        Named::Restart => "重启：关闭所有程序并重新启动电脑。确定吗？",
+        Named::ShutDown => "关机：关闭所有程序并关闭电脑。确定吗？",
+        Named::ClearUsageHistory => "清空使用历史：清除最近使用和学到的排序，固定的条目保留。确定吗？",
+        Named::Lock | Named::Sleep | Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker => {
+            "确定吗？"
+        }
+    }
+}
+
+fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
+    let line = |text: &str, glyph: char, selected: bool| SceneLine::Action {
+        selected,
+        name: Marked { text: text.to_string(), marks: Vec::new() },
+        second: None,
+        glyph,
+    };
+    vec![
+        SceneLine::Status(confirm_prompt(c.action).to_string()),
+        line("取消", '\u{E711}', c.choice == Choice::Cancel),
+        line(c.action.row().display, named_glyph(c.action), c.choice == Choice::Proceed),
+    ]
+}
+
+/// Where a point of the client area falls while the confirm step shows: a choice only inside the rectangle its
+/// line is drawn in, the full width of the window (render.rs draws an action line's selection that wide). `x` and
+/// `y` are signed: with the capture held, a release can come from outside the window.
+fn confirm_spot(p: &ft_launcher_core::placement::Placement, width: i32, x: i32, y: i32) -> Spot {
+    if x < 0 || x >= width {
+        return Spot::Elsewhere;
+    }
+    let within = |slot: usize| {
+        let (top, bottom) = slot_rect(p, slot);
+        y >= top && y < bottom
+    };
+    if within(CANCEL_LINE) {
+        Spot::Choice(Choice::Cancel)
+    } else if within(PROCEED_LINE) {
+        Spot::Choice(Choice::Proceed)
+    } else {
+        Spot::Elsewhere
+    }
+}
+
+/// An action line's name, second line and glyph. The marks go where the match was: a named action found by another
+/// of its lookup names shows that name on the second line, marked; otherwise the name is marked and the second line
+/// is the target, or a named action's English name.
+fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
+    let (target, glyph) = action_face(&row.action);
+    let name = row.action.display().into_owned();
+    match &row.matched {
+        Some(m) => (Marked { text: name, marks: Vec::new() }, Marked { text: m.to_string(), marks: row.highlights.clone() }, glyph),
+        None => (Marked { text: name, marks: row.highlights.clone() }, Marked { text: target, marks: Vec::new() }, glyph),
+    }
+}
+
 fn scene(a: &App, dpi: u32) -> Scene {
+    if let Some(c) = a.session.confirm() {
+        return Scene { palette: a.palette, dpi, lines: confirm_scene(c) };
+    }
     let v = a.session.view();
     let icon_px = px(dpi, ICON_DIP) as u32;
     let n = shown_lines(a);
@@ -1991,14 +2270,8 @@ fn scene(a: &App, dpi: u32) -> Scene {
             Line::Header(Section::Results | Section::Recognized | Section::WebSearch) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Action(j) => {
-                let row = &v.actions[*j];
-                let (target, glyph) = action_face(&row.action);
-                SceneLine::Action {
-                    selected,
-                    name: Marked { text: row.action.display().into_owned(), marks: row.highlights.clone() },
-                    second: Some(Marked { text: target, marks: Vec::new() }),
-                    glyph,
-                }
+                let (name, second, glyph) = action_text(&v.actions[*j]);
+                SceneLine::Action { selected, name, second: Some(second), glyph }
             }
             Line::Row(r) => {
                 let row = &v.rows[*r];
@@ -2077,6 +2350,9 @@ fn row_menu_from_keyboard() {
 /// keys: the system then reports them as the process key, and the composition check covers the rest.
 fn pre_translate(msg: &MSG) -> bool {
     let h = handles();
+    if !history_shown() {
+        press(msg, h);
+    }
     if msg.hwnd != h.edit {
         return false;
     }
@@ -2095,7 +2371,9 @@ fn pre_translate(msg: &MSG) -> bool {
             };
             if let Some(key) = key {
                 let composing = composing(h.edit);
-                dispatch(Event::Key { key, composing });
+                // A repeat of a key held down is never a fresh press; the message's time is when the key was made
+                // (03's REQ-311).
+                dispatch(Event::KeyMade { key, composing, held: held(msg.lParam), made: msg.time });
                 return !composing;
             }
             if vk == VK_APPS {
@@ -2116,6 +2394,56 @@ fn pre_translate(msg: &MSG) -> bool {
         WM_SYSKEYUP => vk == VK_F10,
         _ => false,
     }
+}
+
+/// Whether a key-down message repeats a key already down: bit 30 of its `lParam`, the key's previous state.
+fn held(lp: LPARAM) -> bool {
+    lp.0 & (1 << 30) != 0
+}
+
+/// Which of our windows a left press is on, as [`press_of`] tells them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressedOn {
+    /// The launcher window's client area, at this point.
+    Client { x: i32, y: i32 },
+    /// Anywhere else of ours: the input row outside the input box, the input box, the notice.
+    Other,
+}
+
+/// A left press on one of our windows, and whether Windows made it a double-click. `None` for any other message.
+fn press_of(message: u32, hwnd: HWND, lp: LPARAM, h: Handles) -> Option<(PressedOn, bool)> {
+    let double = matches!(message, WM_LBUTTONDBLCLK | WM_NCLBUTTONDBLCLK);
+    match message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if hwnd == h.hwnd => {
+            Some((PressedOn::Client { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: client_y(lp) }, double))
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if hwnd == h.edit || hwnd == h.notice => Some((PressedOn::Other, double)),
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if hwnd == h.hwnd => Some((PressedOn::Other, double)),
+        _ => None,
+    }
+}
+
+/// Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice. A
+/// press on a choice takes the capture, so its release comes back here wherever it lands. The message is still
+/// delivered.
+fn press(msg: &MSG, h: Handles) {
+    let Some((on, double)) = press_of(msg.message, msg.hwnd, msg.lParam, h) else { return };
+    let spot = match on {
+        PressedOn::Client { x, y } => {
+            with(|a| a.session.confirm().and(a.session.placement().copied())).flatten().map_or(Spot::Elsewhere, |p| confirm_spot(&p, p.width, x, y))
+        }
+        PressedOn::Other => Spot::Elsewhere,
+    };
+    if matches!(spot, Spot::Choice(_)) {
+        // SAFETY: capturing the mouse for our own window.
+        unsafe {
+            let _ = SetCapture(h.hwnd);
+        }
+    }
+    // SAFETY: plain query.
+    let double_click_ms = unsafe { GetDoubleClickTime() };
+    // The message's time is when the press was made, not when it is handled.
+    dispatch(Event::Pressed { spot, double, double_click_ms, made: msg.time });
 }
 
 fn refresh_monitors() {
@@ -2181,24 +2509,25 @@ fn client_y(lp: LPARAM) -> i32 {
     ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
-fn paint(hwnd: HWND) {
+/// Paints the window: the unshown confirm step the frame drew, if any, and whether the whole frame was drawn.
+fn paint(hwnd: HWND) -> (Option<u64>, bool) {
     // SAFETY: plain query.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     if history_shown() {
-        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return };
+        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return (None, false) };
         if let Some(mut r) = renderer {
             if let Some(s) = &scene {
                 r.paint_history(hwnd, s);
             }
             with(|a| a.renderer = Some(r));
         }
-        return;
+        return (None, false);
     }
-    let Some((scene, renderer)) = with(|a| (scene(a, dpi), a.renderer.take())) else { return };
-    if let Some(mut r) = renderer {
-        r.paint(hwnd, &scene);
-        with(|a| a.renderer = Some(r));
-    }
+    let Some((scene, renderer, step)) = with(|a| (scene(a, dpi), a.renderer.take(), a.session.confirm_unshown())) else { return (None, false) };
+    let Some(mut r) = renderer else { return (step, false) };
+    let drawn = r.paint(hwnd, &scene);
+    with(|a| a.renderer = Some(r));
+    (step, drawn)
 }
 
 fn drain_indexer() {
@@ -2402,8 +2731,21 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
-            if let Some(r) = row_at(client_y(lp)) {
-                dispatch(Event::RowClicked(r));
+            // SAFETY: releasing a capture a press on a choice took; harmless without one.
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let confirm = with(|a| a.session.confirm().and(a.session.placement().copied())).flatten();
+            match confirm {
+                Some(p) => {
+                    let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
+                    dispatch(Event::Released { spot: confirm_spot(&p, p.width, x, client_y(lp)) });
+                }
+                None => {
+                    if let Some(r) = row_at(client_y(lp)) {
+                        dispatch(Event::RowClicked(r));
+                    }
+                }
             }
             Some(LRESULT(0))
         }
@@ -2475,11 +2817,21 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: the paint cycle of our window.
-            unsafe {
+            let (drew, drawn) = unsafe {
                 BeginPaint(hwnd, &mut ps);
-                paint(hwnd);
+                let painted = paint(hwnd);
                 let _ = EndPaint(hwnd, &ps);
+                painted
+            };
+            report_shown(hwnd, drew, drawn);
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == STEP_PAINT_TIMER => {
+            // SAFETY: our own timer.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), STEP_PAINT_TIMER);
             }
+            show_step();
             Some(LRESULT(0))
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
@@ -2530,6 +2882,27 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TEST_WRITE_FAULT => {
             with(|a| a.write_fault.fail_next_at(0));
             Some(LRESULT(1))
+        }
+        WM_STEP_SHOWN => {
+            // SAFETY: plain query; the time of the message being handled.
+            let at = unsafe { GetMessageTime() } as u32;
+            dispatch(Event::StepShown { step: wp.0 as u64, at });
+            Some(LRESULT(0))
+        }
+        // The Windows session may end: FinalTools never holds it up.
+        WM_QUERYENDSESSION => Some(LRESULT(1)),
+        // It ends: the process may be stopped once this returns, so what waits is written now.
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                // One wait in all: the data, then the log, within the one limit; nothing before them waits.
+                let until = Instant::now() + FLUSH_WITHIN;
+                guarded("mailboxes", || drain_for_save(until));
+                let flusher = with(|a| a.store.flusher());
+                let written = flusher.is_some_and(|f: Flusher| f.flush(until.saturating_duration_since(Instant::now())));
+                log(&format!("the Windows session ends; data written: {written}"));
+                flush_log(until.saturating_duration_since(Instant::now()));
+            }
+            Some(LRESULT(0))
         }
         WM_CLOSE => {
             // SAFETY: destroying our own windows on request.
@@ -2662,6 +3035,8 @@ fn write_test_state() {
         let path = a.state_file.clone()?;
         let v = a.session.view();
         let mut out = String::new();
+        // Written only by a desktop-tests build: the desktop tests check it before any input.
+        out.push_str("build\tdesktop-tests\n");
         out.push_str(&format!("visible\t{}\n", u8::from(visible)));
         out.push_str(&format!("text\t{}\n", a.session.text()));
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
@@ -2688,9 +3063,12 @@ fn write_test_state() {
                 // 03: one line per action, the second line it shows as its target.
                 Line::Action(j) => {
                     let row = &v.actions[*j];
-                    let Action::Content(c) = &row.action;
+                    let id = match &row.action {
+                        Action::Content(c) => c.kind().row().id,
+                        Action::Named(n) => n.row().id,
+                    };
                     let (target, _) = action_face(&row.action);
-                    out.push_str(&format!("action\t{:?}\t{}\t{}\t{target}\n", row.section, row.action.display(), c.kind().row().id));
+                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, row.action.display()));
                 }
             }
         }
@@ -2704,7 +3082,20 @@ fn write_test_state() {
             out.push_str(&match handed {
                 ft_actions_win::Handed::Address(x) => format!("opened\t{x}\n"),
                 ft_actions_win::Handed::Explorer(x) => format!("explorer\t{x}\n"),
+                // What a normal build would have locked, slept, signed out, restarted or shut down, by action id.
+                ft_actions_win::Handed::Power(p) => {
+                    let id = ft_actions_core::registry::NAMED.iter().find(|r| r.action.power() == Some(p)).map_or("?", |r| r.id);
+                    format!("ran\t{id}\n")
+                }
             });
+        }
+        if let Some(c) = a.session.confirm() {
+            let choice = match c.choice {
+                Choice::Cancel => "cancel",
+                Choice::Proceed => "proceed",
+            };
+            let shown = if a.session.confirm_unshown().is_some() { "unshown" } else { "shown" };
+            out.push_str(&format!("confirm\t{}\t{choice}\t{shown}\n", c.action.row().id));
         }
         if let Some(m) = &a.menu_open {
             out.push_str(&format!("menu\t{}\n", m.join("\t")));
@@ -2745,6 +3136,103 @@ fn write_test_state() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// What the action thread asked for, in order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Asked {
+        Flush,
+        Power(Power),
+    }
+
+    /// A system that records what it is asked and does nothing.
+    struct Ledger(Arc<Mutex<Vec<Asked>>>);
+
+    impl System for Ledger {
+        fn home(&self) -> Option<String> {
+            None
+        }
+        fn variable(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn kind(&self, _: &std::path::Path) -> Option<ft_actions_win::Kind> {
+            None
+        }
+        fn open_address(&self, _: &str) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn open_folder(&self, _: &std::path::Path) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn select_in_folder(&self, _: &std::path::Path) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn select_in_explorer(&self, _: &std::path::Path) -> ActionOutcome {
+            ActionOutcome::Done
+        }
+        fn power(&self, p: Power) -> ActionOutcome {
+            self.0.lock().unwrap().push(Asked::Power(p));
+            ActionOutcome::Done
+        }
+    }
+
+    /// Runs `n` with a flush that answers `written`, and what was asked, in order.
+    fn run_logged(n: Named, written: bool) -> (ActionOutcome, Vec<Asked>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let system = Ledger(asked.clone());
+        let outcome = run_action(&Action::Named(n), &system, || {
+            asked.lock().unwrap().push(Asked::Flush);
+            written
+        });
+        let asked = asked.lock().unwrap().clone();
+        (outcome, asked)
+    }
+
+    /// Review note: sign out, restart and shut down put the data on disk before the power request; lock and sleep
+    /// do not wait for it.
+    #[test]
+    fn a_session_ending_action_flushes_before_it_asks_for_power() {
+        for (n, p) in [(Named::SignOut, Power::SignOut), (Named::Restart, Power::Restart), (Named::ShutDown, Power::ShutDown)] {
+            assert_eq!(run_logged(n, true), (ActionOutcome::Done, vec![Asked::Flush, Asked::Power(p)]), "{n:?}");
+        }
+        for (n, p) in [(Named::Lock, Power::Lock), (Named::Sleep, Power::Sleep)] {
+            assert_eq!(run_logged(n, true), (ActionOutcome::Done, vec![Asked::Power(p)]), "{n:?}");
+        }
+    }
+
+    /// Review note: a flush that fails, in time or at all, stops the action before any power request.
+    #[test]
+    fn a_failed_flush_asks_for_no_power() {
+        for n in [Named::SignOut, Named::Restart, Named::ShutDown] {
+            assert_eq!(run_logged(n, false), (ActionOutcome::Failed(Failure::Unsaved), vec![Asked::Flush]), "{n:?}");
+        }
+    }
+
+    /// Review B2: a step is reported shown only after a frame that drew it was drawn whole and composed, and only
+    /// once; a failed frame reports nothing, so the step stays unshown and cannot be chosen.
+    #[test]
+    fn only_a_drawn_frame_reports_the_step_shown() {
+        assert_eq!(step_to_report(Some(4), true, true, None), Some(4), "drawn and composed");
+        assert_eq!(step_to_report(Some(4), true, true, Some(3)), Some(4), "an earlier step was reported");
+        assert_eq!(step_to_report(Some(4), false, true, None), None, "the frame failed");
+        assert_eq!(step_to_report(Some(4), true, false, None), None, "not composed");
+        assert_eq!(step_to_report(Some(4), true, true, Some(4)), None, "reported already");
+        assert_eq!(step_to_report(None, true, true, None), None, "no step drawn");
+    }
+
+    /// The step's lines come from the one rule that decides whether it fits.
+    #[test]
+    fn the_step_draws_the_lines_the_room_rule_counts() {
+        assert_eq!((CONFIRM_LINES, CANCEL_LINE, PROCEED_LINE), (3, 1, 2));
+    }
+
+    #[test]
+    fn the_no_room_notice_names_the_action() {
+        for n in [Named::SignOut, Named::Restart, Named::ShutDown, Named::ClearUsageHistory] {
+            let text = notice_text(&Notice::NoRoomToConfirm(n));
+            assert!(text.contains(&format!("「{}」", n.row().display)) && text.contains("没有执行"), "{text}");
+        }
+    }
 
     /// Amendment 4's guards, one at a time: each alone keeps the focus where it is.
     #[test]
@@ -2768,6 +3256,124 @@ mod tests {
         assert!(!is_showing(&surface::Event::StepEnded));
     }
 
+    /// Bit 30 of a key-down's `lParam` is the key's previous state: set on every auto-repeat, clear on a fresh press.
+    #[test]
+    fn held_reads_the_previous_state_bit() {
+        assert!(!held(LPARAM(0x001C_0001)), "a fresh Enter");
+        assert!(held(LPARAM(0x401C_0001)), "its repeat");
+        assert!(held(LPARAM(0x4000_0000)));
+        assert!(!held(LPARAM(0x8000_0000_u32 as i32 as isize)), "the transition bit alone");
+    }
+
+    fn handles_for_test() -> Handles {
+        Handles { hwnd: HWND(0x10 as *mut _), edit: HWND(0x20 as *mut _), notice: HWND(0x30 as *mut _) }
+    }
+
+    /// Every left press on one of our windows is a press, flagged double when Windows made it a double-click; the
+    /// client area keeps its signed point; anything else is not a press.
+    #[test]
+    fn press_of_maps_every_window_and_button() {
+        let h = handles_for_test();
+        let other = HWND(0x90 as *mut _);
+        let at = LPARAM(((-3i16 as u16 as isize) << 16) | (-5i16 as u16 as isize));
+        assert_eq!(press_of(WM_LBUTTONDOWN, h.hwnd, at, h), Some((PressedOn::Client { x: -5, y: -3 }, false)));
+        assert_eq!(press_of(WM_LBUTTONDBLCLK, h.hwnd, LPARAM((70 << 16) | 20), h), Some((PressedOn::Client { x: 20, y: 70 }, true)));
+        for (message, double) in [(WM_LBUTTONDOWN, false), (WM_LBUTTONDBLCLK, true)] {
+            assert_eq!(press_of(message, h.edit, LPARAM(0), h), Some((PressedOn::Other, double)), "the input box");
+            assert_eq!(press_of(message, h.notice, LPARAM(0), h), Some((PressedOn::Other, double)), "the notice");
+            assert_eq!(press_of(message, other, LPARAM(0), h), None, "not ours");
+        }
+        assert_eq!(press_of(WM_NCLBUTTONDOWN, h.hwnd, LPARAM(0), h), Some((PressedOn::Other, false)), "the input row");
+        assert_eq!(press_of(WM_NCLBUTTONDBLCLK, h.hwnd, LPARAM(0), h), Some((PressedOn::Other, true)));
+        assert_eq!(press_of(WM_NCLBUTTONDOWN, h.edit, LPARAM(0), h), None);
+        for message in [WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_MBUTTONDOWN, WM_NCRBUTTONDOWN, WM_KEYDOWN, WM_MOUSEMOVE] {
+            assert_eq!(press_of(message, h.hwnd, LPARAM(0), h), None, "{message:#x}");
+        }
+    }
+
+    /// A choice is exactly the rectangle its line is drawn in: one pixel outside any edge is elsewhere.
+    #[test]
+    fn a_choice_is_its_drawn_rectangle() {
+        use ft_launcher_core::placement::{Dpi, Placement, SURFACE};
+        for dpi in [96, 144] {
+            let width = Dpi(dpi).px(SURFACE.width_dip);
+            let p = Placement { surface: SURFACE, monitor: 0, dpi: Dpi(dpi), x: 0, y: 0, width, max_height: 2_000, max_lines: SURFACE.max_lines, new_remembered: None };
+            for (line, choice) in [(CANCEL_LINE, Choice::Cancel), (PROCEED_LINE, Choice::Proceed)] {
+                let (top, bottom) = slot_rect(&p, line);
+                let mid = (top + bottom) / 2;
+                let inside = Spot::Choice(choice);
+                for (x, y) in [(0, top), (width - 1, top), (0, bottom - 1), (width - 1, bottom - 1), (width / 2, mid)] {
+                    assert_eq!(confirm_spot(&p, width, x, y), inside, "{dpi} {choice:?} ({x}, {y})");
+                }
+                for (x, y) in [(-1, mid), (width, mid)] {
+                    assert_eq!(confirm_spot(&p, width, x, y), Spot::Elsewhere, "{dpi} {choice:?} ({x}, {y})");
+                }
+                let above = if line == CANCEL_LINE { Spot::Elsewhere } else { Spot::Choice(Choice::Cancel) };
+                let below = if line == PROCEED_LINE { Spot::Elsewhere } else { Spot::Choice(Choice::Proceed) };
+                assert_eq!(confirm_spot(&p, width, width / 2, top - 1), above, "{dpi} {choice:?} above");
+                assert_eq!(confirm_spot(&p, width, width / 2, bottom), below, "{dpi} {choice:?} below");
+            }
+            assert_eq!(confirm_spot(&p, width, 10, -1), Spot::Elsewhere, "above the window");
+            assert_eq!(confirm_spot(&p, width, i32::MIN, i32::MIN), Spot::Elsewhere);
+        }
+    }
+
+    /// Every way a named action can fail has its own notice, naming the action.
+    #[test]
+    fn every_named_failure_has_a_notice() {
+        use ft_actions_core::registry::NAMED;
+        for r in NAMED.iter() {
+            let texts: Vec<String> =
+                [Failure::Unsupported, Failure::Unsaved, Failure::DevelopmentBuild, Failure::Refused].iter().map(|f| action_failed_text(&Action::Named(r.action), *f)).collect();
+            for t in &texts {
+                assert!(t.contains(r.display), "{t}");
+            }
+            let mut unique = texts.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), texts.len(), "{texts:?}");
+            assert_eq!(action_failed_text(&Action::Named(r.action), Failure::Missing), texts[3], "missing reads as refused");
+        }
+    }
+
+    /// The confirm step says what will happen for each of the four that ask, and draws Cancel, then the action.
+    #[test]
+    fn the_confirm_step_names_what_will_happen() {
+        use ft_actions_core::registry::NAMED;
+        for r in NAMED.iter().filter(|r| r.confirm) {
+            let prompt = confirm_prompt(r.action);
+            assert!(prompt.starts_with(r.display), "{prompt}");
+            for (choice, selected) in [(Choice::Cancel, [true, false]), (Choice::Proceed, [false, true])] {
+                let lines = confirm_scene(Confirm { action: r.action, choice });
+                assert_eq!(lines.len(), CONFIRM_LINES);
+                assert_eq!(lines[0], SceneLine::Status(prompt.to_string()));
+                let SceneLine::Action { selected: cancel, name, .. } = &lines[CANCEL_LINE] else { panic!("{lines:?}") };
+                assert_eq!((name.text.as_str(), *cancel), ("取消", selected[0]));
+                let SceneLine::Action { selected: proceed, name, .. } = &lines[PROCEED_LINE] else { panic!("{lines:?}") };
+                assert_eq!((name.text.as_str(), *proceed), (r.display, selected[1]));
+            }
+        }
+    }
+
+    /// A named row found by another lookup name shows that name under it, marked; found by its own name, its English
+    /// name, unmarked.
+    #[test]
+    fn a_named_row_shows_the_name_it_was_found_by() {
+        let row = |matched: Option<&str>, highlights: Vec<u32>| ActionRow {
+            action: Action::Named(Named::Restart),
+            section: Section::Results,
+            highlights,
+            matched: matched.map(Into::into),
+        };
+        let (name, second, glyph) = action_text(&row(Some("Reboot"), vec![0, 1]));
+        assert_eq!((name.text.as_str(), name.marks.as_slice()), ("重启", &[][..]));
+        assert_eq!((second.text.as_str(), second.marks.as_slice()), ("Reboot", &[0, 1][..]));
+        assert_eq!(glyph, named_glyph(Named::Restart));
+        let (name, second, _) = action_text(&row(None, vec![0]));
+        assert_eq!((name.text.as_str(), name.marks.as_slice()), ("重启", &[0][..]));
+        assert_eq!((second.text.as_str(), second.marks.as_slice()), ("Restart", &[][..]));
+    }
+
     /// A configured engine's name is the user's text too: the failure notice clips it as it clips an address.
     #[test]
     fn a_web_search_failure_clips_the_engine_name() {
@@ -2784,5 +3390,69 @@ mod tests {
         let quoted = text.split(['「', '」']).nth(1).expect("a quoted name");
         assert_eq!(quoted.chars().count(), 61, "60 characters and the ellipsis: {text}");
         assert!(quoted.starts_with("用长长") && quoted.ends_with("长…"), "{text}");
+    }
+
+    /// A shown session, as at a summon, and two settings changes, each of which a shown window would be redrawn for.
+    fn shown_session() -> (Session, Vec<Event>) {
+        use ft_launcher_core::catalog::{CatalogBuilder, ScanOutcome, SOURCES};
+        use ft_launcher_core::placement::{Dpi, MonitorInfo, RectPx};
+        let b = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let monitors = vec![MonitorInfo { primary: true, bounds: b, work: RectPx { bottom: 1032, ..b }, dpi: Dpi(96) }];
+        let mut s = Session::with_actions(Default::default(), Default::default(), monitors, ActionSettings::default());
+        let mut catalog = CatalogBuilder::new();
+        for src in SOURCES {
+            catalog.apply(src, ScanOutcome::Ok(Vec::new()));
+        }
+        s.handle(1, Event::CatalogReady(Arc::new(catalog.build())));
+        s.handle(2, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        let changed = |limit: u16, show_recents: bool| {
+            let mut settings = s.settings().clone();
+            settings.recents_limit = limit;
+            settings.show_recents = show_recents;
+            Event::SettingsChanged(settings)
+        };
+        let events = vec![changed(3, !s.settings().show_recents), changed(4, s.settings().show_recents)];
+        (s, events)
+    }
+
+    /// Review B4: the end-of-session drain applies the saves only. The same events handed to the session as
+    /// `dispatch` hands them ask for more, a paint among it; the drain keeps none of it.
+    #[test]
+    fn the_end_of_session_drain_requests_no_paint() {
+        let (mut raw, events) = shown_session();
+        let asked: Vec<Effect> = events.iter().flat_map(|e| raw.handle(10, e.clone())).collect();
+        assert!(asked.iter().any(|e| !matches!(e, Effect::SaveSettings | Effect::SaveUserData)), "the events ask for more than saves: {asked:?}");
+        let (mut s, events) = shown_session();
+        let (saves, stopped) = drain_effects(&mut s, 10, events, || false);
+        assert_eq!(saves, vec![Effect::SaveSettings]);
+        assert!(!stopped);
+        assert_eq!(s.settings().recents_limit, 4, "every event applied");
+    }
+
+    /// Review B4: the deadline is asked before each event; once it has passed, the rest are left and the drain says
+    /// it stopped. Passed at the start, nothing is applied.
+    #[test]
+    fn the_end_of_session_drain_stops_at_the_deadline() {
+        let (mut s, events) = shown_session();
+        let before = s.settings().recents_limit;
+        let mut asked = 0;
+        let (saves, stopped) = drain_effects(&mut s, 10, events, || {
+            asked += 1;
+            asked > 1
+        });
+        assert!(stopped);
+        assert_eq!((saves, s.settings().recents_limit), (vec![Effect::SaveSettings], 3), "the first only");
+        let (mut s, events) = shown_session();
+        let (saves, stopped) = drain_effects(&mut s, 10, events, || true);
+        assert!(stopped && saves.is_empty());
+        assert_eq!(s.settings().recents_limit, before, "nothing applied");
+    }
+
+    /// Settings equal to the session's are not handed on: nothing to save.
+    #[test]
+    fn the_end_of_session_drain_skips_equal_settings() {
+        let (mut s, _) = shown_session();
+        let same = Event::SettingsChanged(s.settings().clone());
+        assert_eq!(drain_effects(&mut s, 10, vec![same], || false), (vec![], false));
     }
 }

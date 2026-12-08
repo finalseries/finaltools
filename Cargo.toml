@@ -11,6 +11,10 @@ description = "FinalTools: summon a search box with a hotkey and open local apps
 ft-launcher-core = { path = "crates/ft-launcher-core", version = "0.0.0" }
 ft-launcher-win = { path = "crates/ft-launcher-win", version = "0.0.0" }
 
+[dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Security", "Win32_System_Power", "Win32_System_Shutdown", "Win32_System_Threading"]
+
 [features]
 # Test-only switches of the launcher binary and the desktop tests. Release builds do not enable it.
 desktop-tests = ["ft-launcher-win/desktop-tests"]
