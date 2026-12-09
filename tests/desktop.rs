@@ -3490,3 +3490,412 @@ mod named_actions {
         assert_eq!(s.ran, ["shut-down"]);
     }
 }
+
+/// 03's attached content on the real window, in a desktop-tests build (REQ-325 to REQ-330, SAFE-303, K-12 to K-16).
+/// Copies come from the kit's `Copier`, a window of the test process that owns what it copies as a real program
+/// does; the kit's `copy_text` and `copy_files` copy with no owner, and are used only where bring-in is off. Every
+/// test proves the build before any input.
+mod attached_content {
+    use super::*;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_BACK, VK_SHIFT};
+
+    const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
+    const BRING_IN_OFF: &str = r#"{ "v": 1, "data": { "bring_in_seconds": 0 } }"#;
+    const NO_ACTIONS: &str = "没有适用于附带内容的动作；输入名称可照常搜索";
+
+    /// [`Setup::start_test_build`], then time for the clipboard thread to begin listening.
+    fn start(setup: &Setup) -> Launcher {
+        let l = setup.start_test_build();
+        std::thread::sleep(Duration::from_millis(400));
+        l
+    }
+
+    fn action_names(s: &State) -> Vec<&str> {
+        s.actions.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    fn text_line(text: &str) -> AttachedLine {
+        AttachedLine { kind: "text".into(), count: text.chars().count(), label: text.into(), age_ms: None }
+    }
+
+    /// The attached line without its age.
+    fn without_age(s: &State) -> Option<AttachedLine> {
+        s.attached.clone().map(|a| AttachedLine { age_ms: None, ..a })
+    }
+
+    /// Summons the launcher and waits for the view of this showing, then a moment more: what a summon brings in is
+    /// reported with the view of that summon, so a state read now has it or never will.
+    fn summon_settled(l: &Launcher) -> State {
+        l.summon();
+        l.wait_shown("the launcher's view", |s| s.mode == "launcher");
+        std::thread::sleep(Duration::from_millis(300));
+        l.state()
+    }
+
+    /// What a view shows (its lines, rows, actions, status and pick), to compare one with another.
+    fn view(s: &State) -> String {
+        format!("{:#?}", (&s.lines, s.names(), &s.actions, &s.status, &s.pick))
+    }
+
+    fn hide(l: &Launcher) {
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc on an empty box hides the window");
+    }
+
+    fn ctrl(letter: u8) {
+        chord(VK_CONTROL, VIRTUAL_KEY(u16::from(letter)));
+    }
+
+    /// Every file under the test's folder (data, state file, log, stores) holding `needle` as UTF-8 or UTF-16.
+    fn traces(setup: &Setup, needle: &str) -> Vec<String> {
+        let forms: [Vec<u8>; 2] = [needle.as_bytes().to_vec(), needle.encode_utf16().flat_map(u16::to_le_bytes).collect()];
+        let mut found = Vec::new();
+        let mut dirs = vec![setup.root.0.clone()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    if forms.iter().any(|f| bytes.windows(f.len()).any(|w| w == f.as_slice())) {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// K-12 and amendment 4: `hello` copied by a program and the window summoned within a second shows it as the
+    /// chip, with only the three web searches, each on `hello`. The age the tap gave the copy agrees with this
+    /// test's clock between the copy and the hotkey. Typing `bing` leaves 用必应搜索, and Enter searches `hello`.
+    #[test]
+    fn k12_brought_in_text_searches_with_bing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k12");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        let (before_copy, after_copy) = copier.copy_timed("hello");
+        // The launcher's read of the copy lands within a few ms; the summon comes after it (REQ-325's 0 ≤ age).
+        std::thread::sleep(Duration::from_millis(100));
+        front_editor_if_needed();
+        let before_hotkey = Instant::now();
+        hotkey();
+        let after_hotkey = Instant::now();
+        let s = l.wait_shown("K-12: summoned with the copy", |s| s.attached.is_some());
+        assert!(after_hotkey - before_copy < Duration::from_secs(1), "K-12: summoned within a second of the copy");
+        assert_eq!(without_age(&s), Some(text_line("hello")), "K-12: the chip");
+        // The copy's update was posted between `before_copy` and `after_copy`, the hotkey's between `before_hotkey`
+        // and `after_hotkey`; both message times are tick counts, each up to one tick (at most 16 ms) behind the
+        // moment, so their difference is off by less than one tick either way. Two ticks of tolerance.
+        let age = i128::from(s.attached.as_ref().and_then(|a| a.age_ms).expect("amendment 4: the age at the summon"));
+        let ms = |d: Duration| d.as_millis() as i128;
+        let low = ms(before_hotkey - after_copy) - 32;
+        let high = ms(after_hotkey - before_copy) + 32;
+        assert!((low..=high).contains(&age), "amendment 4: the tap's age {age} ms is not within [{low}, {high}] ms of this test's clock");
+        assert!(s.rows.is_empty(), "K-12: only content actions: {:?}", s.names());
+        assert_eq!(action_names(&s), SEARCHES, "K-12: the three web searches");
+        assert!(s.actions.iter().all(|a| a.kind == "web-search" && a.target == "hello"), "K-12: each on hello: {:?}", s.actions);
+        let s = l.search("bing");
+        assert_eq!(action_names(&s), ["用必应搜索"], "K-12: bing");
+        assert_eq!(s.actions[0].target, "hello", "K-12: it searches the attached text");
+        assert_eq!(s.pick, Some(("action".to_string(), 0)));
+        press(VK_RETURN);
+        l.wait_hidden("K-12: Enter hides the window");
+        let s = l.wait("K-12: the address handed over", |s| !s.opened.is_empty());
+        assert_eq!(s.opened, ["https://www.bing.com/search?q=hello"], "K-12: the search is for hello, not bing");
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-12: with the chip, a name typed finds the entry and Enter opens it; Backspace in typed text removes a
+    /// character and keeps the chip; on an empty box it removes the chip, and the view is the one without it.
+    #[test]
+    fn k12_names_backspace_and_the_areas() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k12-names");
+        let tools = setup.root.dir("Tools");
+        let exe = tools.join("tool.exe");
+        probe_copy(&exe);
+        setup.write_user_data(&user_with(&[(&exe, false)]));
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let base = summon_settled(&l);
+        assert_eq!(base.attached, None);
+        hide(&l);
+        let copier = Copier::new();
+        copier.copy("hello");
+        let s = summon_settled(&l);
+        assert_eq!(without_age(&s), Some(text_line("hello")), "K-12: the chip");
+        let s = l.search("tool");
+        assert!(s.names().first().is_some_and(|n| n.starts_with("tool")), "K-12: the name is found: {:?}", s.names());
+        press(VK_BACK);
+        let s = l.wait("Backspace in typed text removes a character", |s| s.text == "too");
+        assert!(s.attached.is_some(), "REQ-330: the chip stays while the box has text");
+        press(VK_ESCAPE);
+        let s = l.wait_shown("Esc clears the text", |s| s.text.is_empty());
+        assert!(s.attached.is_some(), "Esc on typed text keeps the chip");
+        assert_eq!(action_names(&s), SEARCHES);
+        press(VK_BACK);
+        let s = l.wait_shown("K-12: Backspace on the empty box removes the chip", |s| s.attached.is_none());
+        assert_eq!(view(&s), view(&base), "K-12: the view without the chip");
+        hide(&l);
+        copier.copy("hello again");
+        let s = summon_settled(&l);
+        assert_eq!(without_age(&s), Some(text_line("hello again")));
+        l.search("tool");
+        press(VK_RETURN);
+        assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "K-12: the entry opens with the chip shown");
+        close_targets();
+        l.wait_hidden("hidden by the launch");
+    }
+
+    /// The same text copied again by a program is a new copy and is brought in again (the deliberate re-copy).
+    #[test]
+    fn k12_a_deliberate_recopy_is_brought_in_again() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k12-recopy");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("same");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("same")));
+        hide(&l);
+        copier.copy("same");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("same")), "the re-copy is brought in");
+    }
+
+    /// K-13: hidden and summoned again at once, nothing is brought in again.
+    #[test]
+    fn k13_brought_in_once() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k13");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("hello")));
+        hide(&l);
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-13: not brought in again");
+    }
+
+    /// Risk 2 and the once-rule: the source's exit renders what it still owns, which gives an update with no
+    /// owner; the content is the copy brought in already, and a summon right after brings nothing.
+    #[test]
+    fn k13_an_exit_render_is_the_same_copy() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k13-exit");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy_delayed("late");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("late")), "a delayed copy is brought in");
+        hide(&l);
+        let before = clipboard_seq();
+        copier.exit();
+        assert!(
+            wait_until(Duration::from_secs(1), || clipboard_seq() != before),
+            "risk 2: the copier's exit changed nothing on the clipboard, so this test proves nothing"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "the exit render is the copy brought in already");
+    }
+
+    /// K-14: five seconds after the copy, past the default three, nothing is brought in.
+    #[test]
+    fn k14_five_seconds_later_nothing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k14");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        std::thread::sleep(Duration::from_secs(5));
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-14");
+    }
+
+    /// K-15 and SAFE-303: a copy with 02's exclusion mark is not brought in, and its text is nowhere: not on the
+    /// window (the state file reports it), not in the log, not in any file under the test's folder.
+    #[test]
+    fn k15_a_marked_copy_leaves_no_trace() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k15");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy_excluded("Pa55-示例");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-15: not brought in");
+        hide(&l);
+        assert!(!l.log_text().contains("Pa55"), "K-15: the log");
+        assert_eq!(traces(&setup, "Pa55"), Vec::<String>::new(), "K-15: files holding the text");
+    }
+
+    /// K-15 with clipboard history recording off (REQ-327).
+    #[test]
+    fn k15_with_recording_off_too() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("k15-off");
+        setup.recording_off = true;
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy_excluded("Pa55-示例");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-15: not brought in");
+        hide(&l);
+        assert!(!l.log_text().contains("Pa55"), "K-15: the log");
+        assert_eq!(traces(&setup, "Pa55"), Vec::<String>::new(), "K-15: files holding the text");
+    }
+
+    /// K-16: 仅复制 of the history's `old`, then a summon at once: the take is this program's and is not brought in.
+    /// `old` itself was copied past the limit before, so only the take could be.
+    #[test]
+    fn k16_copy_only_is_not_brought_in() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k16");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("old");
+        std::thread::sleep(Duration::from_millis(3200));
+        l.history();
+        l.wait("the history's row", |s| s.hrows.len() == 1 && s.hselected.is_some());
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("K-16: the take hides the history");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("old")), "K-16: old on the clipboard");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-16: the take is not brought in");
+    }
+
+    /// REQ-327: with recording off, a copy is still brought in, and the history gets nothing.
+    #[test]
+    fn bring_in_works_with_recording_off() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("bring-in-record-off");
+        setup.recording_off = true;
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("hello")), "REQ-327: brought in");
+        hide(&l);
+        l.history();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(l.state().hrows.is_empty(), "recording off: no history row");
+        press(VK_ESCAPE);
+        l.wait_hidden("the history hidden");
+    }
+
+    /// Bring-in off: a copy changes nothing; the view after it is the view before it, as on `main`.
+    #[test]
+    fn bring_in_off_is_mains() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("bring-in-off");
+        setup.write_actions_json(BRING_IN_OFF);
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let base = summon_settled(&l);
+        hide(&l);
+        let copier = Copier::new();
+        copier.copy("hello");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "off: nothing brought in");
+        assert_eq!(view(&s), view(&base), "off: the view as before the copy");
+    }
+
+    /// REQ-328: Ctrl+V with files on the clipboard attaches them: the chip, the status line, the box moved right of
+    /// the chip and still taking text. Bring-in is off, so only the paste attaches.
+    #[test]
+    fn ctrl_v_of_files_attaches_them() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("paste-files");
+        setup.write_actions_json(BRING_IN_OFF);
+        let dir = setup.root.dir("资料");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        copy_files(&[&dir.display().to_string()]);
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None);
+        let before = rect_of(l.edit());
+        ctrl(b'V');
+        let s = l.wait_shown("REQ-328: the files attached", |s| s.attached.is_some());
+        let files = AttachedLine { kind: "files".into(), count: 1, label: "资料".into(), age_ms: None };
+        assert_eq!(s.attached, Some(files), "REQ-328: the chip");
+        assert_eq!(s.text, "", "nothing pasted into the box");
+        assert!(s.actions.is_empty(), "no action before PR 5: {:?}", s.actions);
+        assert!(s.status.as_deref().is_some_and(|t| t.contains(NO_ACTIONS)), "the status line: {:?}", s.status);
+        let after = rect_of(l.edit());
+        assert!(after.left > before.left, "the box moved right of the chip: {before:?} → {after:?}");
+        type_text("ab");
+        let s = l.wait("the box takes text", |s| s.text == "ab");
+        assert!(s.attached.is_some());
+    }
+
+    /// Ctrl+V with text on the clipboard pastes into the box, and Ctrl+Z takes it back, as on `main`.
+    #[test]
+    fn ctrl_v_of_text_inserts_and_undoes_as_before() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("paste-text");
+        setup.write_actions_json(BRING_IN_OFF);
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        copy_text("xyz");
+        assert_eq!(summon_settled(&l).attached, None);
+        ctrl(b'V');
+        let s = l.wait_shown("the text pasted", |s| s.text == "xyz");
+        assert_eq!(s.attached, None, "text is never attached by a paste");
+        ctrl(b'Z');
+        l.wait_shown("Ctrl+Z undoes the paste", |s| s.text.is_empty());
+    }
+
+    /// Hiding drops what is attached even when the typed text is kept (input retention never).
+    #[test]
+    fn hiding_drops_it_even_when_the_input_is_kept() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("hide-drops");
+        setup.settings.input_retention = InputRetention::Never;
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("hello")));
+        l.search("ab");
+        hotkey();
+        l.wait_hidden("the hotkey hides the window");
+        let s = summon_settled(&l);
+        assert_eq!(s.text, "ab", "the typed text is kept");
+        assert_eq!(s.attached, None, "the chip is not");
+    }
+}
