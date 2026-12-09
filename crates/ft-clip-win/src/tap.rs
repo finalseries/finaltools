@@ -18,6 +18,11 @@
 //! hash of the content under keys random to this process. It survives bring-in switched off and on, so the
 //! once-rule never resets. The content itself lives until it is taken, until its age passes the limit, until the
 //! next number is seen or heard, or until bring-in is switched off.
+//!
+//! **The end.** A mark that is not over always has its end scheduled: the clipboard thread's expiry timer is armed
+//! for its time plus the limit, whether or not it still holds content, and when that passes the mark is over for
+//! good. Bring-in switched off, or a limit change while a read is handed over, makes it over at once. So no mark can
+//! wait unseen for the tick count to come round again.
 
 use std::fmt;
 use std::hash::{BuildHasher, Hash, RandomState};
@@ -114,7 +119,7 @@ struct Mark {
     seq: u32,
     when: When,
     digest: u64,
-    /// Brought in, or older than the limit: never offered again.
+    /// Brought in, older than the limit, never timed, or bring-in switched off since: never offered again.
     over: bool,
     /// An owned update of another number came since: no later update continues this copy.
     superseded: bool,
@@ -158,8 +163,9 @@ fn age(now: Tick, at: Tick) -> i32 {
 }
 
 impl Tap {
-    /// Sets the bring-in limit; `None` is off. Off drops the content kept and keeps the mark, so a copy brought
-    /// in before is not brought in again after bring-in is switched on. A shorter limit takes effect at once.
+    /// Sets the bring-in limit; `None` is off. Off makes the mark over and drops its content, and keeps the mark,
+    /// so a copy brought in before is not brought in again after bring-in is switched on. A shorter limit takes
+    /// effect at once.
     pub fn want(&self, limit: Option<Duration>) {
         let ms = limit.map_or(0, |d| d.as_millis().clamp(1, i32::MAX as u128) as u32);
         {
@@ -170,6 +176,7 @@ impl Tap {
             }
             if ms == 0 {
                 if let Some(m) = s.mark.as_mut() {
+                    m.over = true;
                     m.content = None;
                 }
             }
@@ -247,15 +254,16 @@ impl Tap {
         }
     }
 
-    /// A read of number `n` that passed ② to ④, at `now`. Returns the milliseconds until the content kept must
-    /// be dropped, for the expiry timer.
+    /// A read of number `n` that passed ② to ④, at `now`. Returns the milliseconds until the mark is due to go
+    /// over, for the expiry timer; `None` when it is over.
     pub(crate) fn put(&self, n: u32, brought: Brought, now: Tick) -> Option<u32> {
         self.put_between(n, brought, now, || {})
     }
 
     /// [`Tap::put`], with `between` run after the limit is read and the content hashed, before the content is
-    /// installed: where a test puts the limit changes a race can bring. A change of the limit in between leaves the
-    /// content out; the mark is still made, so the once-rule and continuations hold.
+    /// installed: where a test puts the limit changes a race can bring. A change of the limit in between loses this
+    /// copy: the mark is still made, so the once-rule holds, but over and without content, as bring-in switched off
+    /// makes it.
     fn put_between(&self, n: u32, brought: Brought, now: Tick, between: impl FnOnce()) -> Option<u32> {
         let generation = {
             let s = self.lock();
@@ -289,11 +297,13 @@ impl Tap {
             s.mark = Some(Mark { seq: n, when, digest, over: false, superseded: false, content: None });
         }
         let m = s.mark.as_mut()?;
-        m.content = unchanged.then_some(brought);
+        m.content = Some(brought);
+        m.over |= !unchanged;
         keep_or_drop(m, now, limit)
     }
 
-    /// Drops the content once it is too old; returns the milliseconds until that is due, while it is kept.
+    /// Makes the mark over once its time plus the limit has passed; returns the milliseconds until that is due,
+    /// while it is not over.
     pub(crate) fn expire(&self, now: Tick) -> Option<u32> {
         let limit = self.limit();
         let mut s = self.lock();
@@ -321,35 +331,24 @@ impl Tap {
     }
 }
 
-/// Applies the limit to the mark at `now`: drops content that is too old, or that can no longer be brought in,
-/// and returns the milliseconds until the content kept is due to go. A mark over the limit stays over, and one with
-/// no time stays without: neither comes back at any later moment. A time that looks later than `now` counts as
-/// age 0 here (a summon made before the copy refuses it in [`Tap::take_at`]); no arithmetic here can overflow.
+/// Applies the limit to the mark at `now` and returns the milliseconds until the mark is due to go over, for the
+/// expiry timer: `Some` exactly while it is not over, whether or not it holds content. A mark is over once taken,
+/// once its time plus the limit has passed, when it has no time, or when bring-in is off; it never comes back, and
+/// an over mark holds no content. A time that looks later than `now` counts as age 0 here (a summon made before the
+/// copy refuses it in [`Tap::take_at`]); no arithmetic here can overflow.
 fn keep_or_drop(m: &mut Mark, now: Tick, limit: i32) -> Option<u32> {
-    let left = |since: Tick| i64::from(limit) - i64::from(age(now, since).max(0));
     let left = match m.when {
-        When::At(_) if m.over => -1,
-        When::At(t) => {
-            let left = left(t);
-            if left < 0 {
-                m.over = true;
-            }
-            left
-        }
-        When::Awaits(since) => {
-            let left = left(since);
-            if left < 0 {
-                m.when = When::Never;
-            }
-            left
-        }
+        _ if m.over || limit <= 0 => -1,
+        When::At(t) | When::Awaits(t) => i64::from(limit) - i64::from(age(now, t).max(0)),
         When::Never => -1,
     };
-    if m.over || left < 0 || limit <= 0 {
+    if left < 0 {
+        m.over = true;
         m.content = None;
+        return None;
     }
     // 0 ≤ left ≤ limit ≤ i32::MAX here.
-    m.content.as_ref().map(|_| left as u32 + 1)
+    Some(left as u32 + 1)
 }
 
 /// The clipboard's sequence number. A plain query: the clipboard is not opened.

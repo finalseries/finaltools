@@ -331,6 +331,77 @@ fn the_window_the_limit_changes_go_to_is_forgotten_when_it_is_destroyed() {
     assert!(!t.listening());
 }
 
+/// Whether the tap holds a mark that is not over: one whose end the expiry timer must have scheduled.
+fn alive(t: &Tap) -> bool {
+    t.lock().mark.as_ref().is_some_and(|m| !m.over)
+}
+
+/// A whole tick cycle on from `at`, plus `d`.
+fn cycle_on(at: Tick, d: u32) -> Tick {
+    at.wrapping_add(d)
+}
+
+#[test]
+fn a_copy_whose_content_a_limit_change_left_out_is_over_and_no_echo_brings_it_back() {
+    // The re-review's trace: an ordinary owner copies B at 100; the limit goes from 3 s to 1 s while the read is
+    // handed over. A whole tick cycle and 100 ms on, the owner exits and the clipboard announces the same B with no
+    // owner.
+    let t = tap(3000);
+    t.heard(1, 100);
+    t.seen(1, Owner::Program);
+    let armed = t.put_between(1, text("B"), 102, || t.want(Some(Duration::from_secs(1))));
+    assert!(!alive(&t) && armed.is_none(), "the copy is lost at once: no mark waits without an end");
+    t.heard(2, cycle_on(100, 100));
+    t.seen(2, Owner::None);
+    t.put(2, text("B"), cycle_on(100, 102));
+    assert_eq!(take(&t, 2, cycle_on(100, 202)), None, "a copy a cycle old is never offered");
+}
+
+#[test]
+fn a_copy_dropped_by_off_and_on_is_over_and_no_echo_brings_it_back() {
+    // Bring-in off and on again before the clipboard thread handles either change, then the same echo a cycle on.
+    let t = tap(3000);
+    copy(&t, 1, 100, Owner::Program, "B");
+    t.want(None);
+    t.want(Some(Duration::from_secs(3)));
+    assert_eq!(t.expire(150), None, "the change handled late: the mark is over, nothing to schedule");
+    assert!(!alive(&t));
+    t.heard(2, cycle_on(100, 100));
+    t.seen(2, Owner::None);
+    t.put(2, text("B"), cycle_on(100, 102));
+    assert_eq!(take(&t, 2, cycle_on(100, 202)), None);
+}
+
+#[test]
+fn a_mark_whose_content_the_next_number_dropped_keeps_its_end() {
+    // B is copied at 100; a picture (never handed to the tap) follows and drops B's content. The timer still ends
+    // B's mark at its time plus the limit, so an echo of B a cycle on is not B continuing.
+    let t = tap(3000);
+    copy(&t, 1, 100, Owner::Program, "B");
+    t.heard(2, 500);
+    let due = t.expire(500).expect("B's mark is not over yet: its end stays scheduled");
+    assert_eq!(due, 2601, "just past B's time (100) plus the limit");
+    assert_eq!(t.expire(500 + due), None);
+    assert!(!alive(&t), "over at its end, for good");
+    t.heard(3, cycle_on(100, 100));
+    t.seen(3, Owner::None);
+    t.put(3, text("B"), cycle_on(100, 102));
+    assert_eq!(take(&t, 3, cycle_on(100, 202)), None);
+}
+
+#[test]
+fn a_delayed_copy_whose_source_exits_inside_the_limit_is_still_offered() {
+    // The deliberate case: the owner renders at its exit, before any summon; the next number dropped the content
+    // and the continuation puts it back. The timer kept the mark's end all along.
+    let t = tap(3000);
+    copy(&t, 1, 100, Owner::Program, "B");
+    t.heard(2, 900);
+    assert!(t.expire(900).is_some());
+    t.seen(2, Owner::None);
+    assert!(t.put(2, text("B"), 902).is_some());
+    assert_eq!(take(&t, 2, 1500), attached("B", 1400));
+}
+
 // ---------------------------------------------------------------------------------------------- random orders
 
 /// Who wrote what the clipboard holds.
@@ -352,9 +423,10 @@ struct Truth {
     brought: bool,
     /// The tap read the copy's own update while it wanted copies: it holds a mark for it.
     marked: bool,
-    /// An update message of an earlier write was handled while this copy was the clipboard's: the tap may hold an
-    /// older time for it than its own (the first time heard wins, older being the safe side for the limit).
-    told_older: bool,
+    /// The post time of the oldest update message still unhandled when this copy's number was first heard, when
+    /// that message was an earlier write's: the tap holds that older time for this copy (the first time heard
+    /// wins, older being the safe side for the limit), owned copies included.
+    told_from: Option<u64>,
     /// A copy with no owner of the text the tap last read, after a copy the tap never read: to the tap it is the
     /// copy it read, continuing.
     echo: bool,
@@ -378,6 +450,10 @@ struct World {
     handled: u32,
     /// The text of the last read the tap was given.
     last_read: Option<&'static str>,
+    /// When the clipboard thread's expiry timer is due, on the plain clock, as the tap last asked.
+    timer: Option<u64>,
+    /// A limit change posted to the clipboard thread and not handled yet (`WM_TAP`).
+    tap_posted: bool,
     steps: Vec<String>,
 }
 
@@ -397,10 +473,12 @@ impl World {
                 by: Writer::Program,
                 brought: false,
                 marked: false,
-                told_older: false,
+                told_from: None,
                 echo: false,
             }],
             last_read: None,
+            timer: None,
+            tap_posted: false,
             current: 0,
             queue: VecDeque::new(),
             handled: 100,
@@ -423,12 +501,15 @@ impl World {
         if new_copy {
             // The clipboard keeps holding the same text, whoever wrote it again.
             let same = text.is_some() && text == self.text;
-            let echo = writer == Writer::Nobody && text.is_some() && !same && text == self.last_read;
             let before = &self.copies[self.current];
+            // An echo, and one continuing (the same text again with no owner).
+            let echo = writer == Writer::Nobody
+                && text.is_some()
+                && if same { before.echo } else { text == self.last_read };
             let held_since = if same { before.held_since } else { self.clock };
-            let told_older = same && writer == Writer::Nobody && before.told_older;
+            let told_from = if same && writer == Writer::Nobody { before.told_from } else { None };
             self.text = text;
-            self.copies.push(Truth { at: self.clock, held_since, by: writer, brought: false, marked: false, told_older, echo });
+            self.copies.push(Truth { at: self.clock, held_since, by: writer, brought: false, marked: false, told_from, echo });
             self.current = self.copies.len() - 1;
         }
         self.writer = writer;
@@ -448,9 +529,13 @@ impl World {
     fn message(&mut self, t: &Tap) {
         if let Some(at) = self.queue.pop_front() {
             let truth = &mut self.copies[self.current];
-            truth.told_older |= at < truth.at;
+            if at < truth.at && truth.told_from.is_none() {
+                truth.told_from = Some(at);
+            }
             self.steps.push(format!("message at {at} for seq {}", self.seq));
             t.heard(self.seq, self.tick(at));
+            let due = t.expire(self.now());
+            self.arm(due);
             self.handle(t);
         }
     }
@@ -466,12 +551,43 @@ impl World {
         self.handled = n;
         if self.writer != Writer::Us {
             if let Some(c) = self.text {
-                t.put(n, text(c), self.now());
+                let due = t.put(n, text(c), self.now());
+                self.arm(due);
                 self.last_read = Some(c);
                 let truth = &mut self.copies[self.current];
                 truth.marked |= self.limit > 0 && self.writer == truth.by;
             }
         }
+    }
+}
+
+impl World {
+    /// `arm_tap`: the expiry timer due in `ms` from now, or stopped.
+    fn arm(&mut self, ms: Option<u32>) {
+        self.timer = ms.map(|ms| self.clock + u64::from(ms.max(1)));
+    }
+
+    /// `WM_TAP`, when a limit change was posted.
+    fn limit_changed(&mut self, t: &Tap) {
+        if std::mem::take(&mut self.tap_posted) {
+            self.steps.push(format!("WM_TAP at {}", self.clock));
+            let due = t.expire(self.now());
+            self.arm(due);
+        }
+    }
+
+    /// `ms` of plain time pass, the expiry timer firing `late` after it is due when that is still inside them.
+    fn pass(&mut self, t: &Tap, ms: u64, late: u64) {
+        let until = self.clock + ms;
+        while let Some(due) = self.timer.filter(|due| due + late <= until) {
+            self.clock = due + late;
+            self.steps.push(format!("timer at {}", self.clock));
+            self.timer = None;
+            let due = t.expire(self.now());
+            self.arm(due);
+        }
+        self.clock = until;
+        self.steps.push(format!("clock {}", self.clock));
     }
 }
 
@@ -493,8 +609,14 @@ impl Rng {
 /// - (the lenient rule, item 2 of the design) an owned copy whose own update the tap never read (made before the
 ///   tap was on, with bring-in off, or its read lost) comes back as a new copy with no owner when its source renders
 ///   at exit, and may be brought in once, old or again. A copy the tap did read is never offered that way.
-/// - (the first time heard wins) a copy handed an earlier write's message time may look older than it is, so a
-///   summon made between that write and this copy can bring it in.
+/// - (the first time heard wins, owned copies included) when the clipboard thread is behind, a copy's number can
+///   first be heard with an earlier write's update message, and the copy keeps that older time: a summon keyed
+///   moments before the copy can bring it in. Accepted only as narrow as the rule allows: what is offered is the
+///   clipboard's current text, and the summon is no earlier than the oldest update message still unhandled when
+///   the copy's number was first heard (the time the tap holds; no copy is ever given a later one).
+///
+/// And the end of every copy is scheduled: after every step, a mark that is not over has the expiry timer armed,
+/// and once the limit has passed with the timer delivered no mark is left not over.
 /// - (a continuation) a copy with no owner of the text the tap last read, after a copy the tap never read, is to the
 ///   tap that read copy continuing: a summon made while the unread copy was the clipboard's can bring it in.
 #[test]
@@ -503,12 +625,14 @@ fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_o
     let mut offered = 0;
     let mut accepted = 0;
     let mut refused_early = 0;
+    let mut told_early = 0;
+    let mut quiet = 0;
     for _ in 0..300_000 {
         let mut w = World::new(rng.below(u32::MAX));
         let t = tap(3000);
         let texts = ["a", "b"];
         for _ in 0..(3 + rng.below(12)) {
-            match rng.below(16) {
+            match rng.below(18) {
                 0..=2 => w.write(Some(texts[rng.below(2) as usize]), Writer::Program, true),
                 3 => w.write(Some(texts[rng.below(2) as usize]), Writer::Nobody, true),
                 4 => w.write(None, Writer::Program, true),
@@ -529,29 +653,43 @@ fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_o
                     }
                 }
                 12 => {
-                    w.clock += [10u64, 500, 2000, 4000][rng.below(4) as usize];
-                    w.steps.push(format!("clock {}", w.clock));
-                    t.expire(w.now());
+                    let ms = [10u64, 500, 2000, 4000][rng.below(4) as usize];
+                    let late = [0u64, 0, 15, 300][rng.below(4) as usize];
+                    w.pass(&t, ms, late);
                 }
                 13 => {
                     w.limit = [0, 1000, 3000, 10_000][rng.below(4) as usize];
                     t.want((w.limit > 0).then(|| Duration::from_millis(w.limit as u64)));
                     w.steps.push(format!("limit {}", w.limit));
-                    t.expire(w.now());
+                    w.tap_posted = true;
+                    if rng.below(2) == 0 {
+                        w.limit_changed(&t);
+                    }
+                }
+                14 => w.limit_changed(&t),
+                15 => {
+                    // Quiet: the limit passes with nothing but the clipboard thread's own messages.
+                    w.limit_changed(&t);
+                    let ms = w.limit as u64 + 1;
+                    w.pass(&t, ms, 0);
+                    quiet += 1;
+                    assert!(!alive(&t), "a mark left not over after the limit passed\n{}", w.steps.join("\n"));
                 }
                 _ => {
                     // The summon's message time: now, or a moment before (the key pressed before the copy landed).
                     let summon = w.clock - [0u64, 0, 0, 1, 40, 700][rng.below(6) as usize];
                     let truth = &mut w.copies[w.current];
                     let true_age = summon as i64 - truth.at as i64;
-                    let made_after = summon < truth.held_since && !truth.told_older;
+                    let made_after = summon < truth.held_since;
+                    // The first time heard wins: the summon is no earlier than the time the tap holds for the copy.
+                    let told = truth.told_from.is_some_and(|from| from <= summon);
                     let got = t.take_at(w.seq, w.base.wrapping_add(summon as u32));
                     w.steps.push(format!("take at {summon}: {:?}", got.as_ref().map(|o| o.age_ms)));
                     let truth = &mut w.copies[w.current];
                     match got {
                         Some(o) => {
                             offered += 1;
-                            assert_eq!(o.content, text(w.text.expect("only text is put")), "what the clipboard holds");
+                            assert_eq!(o.content, text(w.text.expect("only text is put")), "what the clipboard holds now");
                             assert!(truth.by != Writer::Us, "this program's write");
                             let old_or_twice = true_age > w.limit || truth.brought;
                             let stale = old_or_twice || made_after;
@@ -559,16 +697,14 @@ fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_o
                             if truth.by == Writer::Program && !truth.marked && w.writer == Writer::Nobody {
                                 accepted += usize::from(stale);
                             } else {
-                                if truth.echo && made_after {
+                                if made_after && truth.echo {
                                     accepted += 1;
+                                } else if made_after && told {
+                                    told_early += 1;
                                 } else {
-                                    assert!(!made_after, "a copy made after the summon: {} ms, summon {summon}
-{}", true_age, w.steps.join("
-"));
+                                    assert!(!made_after, "a copy made after the summon: {true_age} ms, summon {summon}\n{}", w.steps.join("\n"));
                                 }
-                                assert!(!old_or_twice, "offered stale or twice
-{}", w.steps.join("
-"));
+                                assert!(!old_or_twice, "offered stale or twice\n{}", w.steps.join("\n"));
                                 assert!(i64::from(o.age_ms) >= true_age, "never younger than the copy");
                             }
                         }
@@ -576,8 +712,11 @@ fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_o
                     }
                 }
             }
+            assert!(!alive(&t) || w.timer.is_some(), "a mark not over with no end scheduled\n{}", w.steps.join("\n"));
         }
     }
+    assert!(quiet > 1000, "too few quiet stretches to prove anything: {quiet}");
+    assert!(told_early < offered / 10, "copies offered to a summon keyed before them: {told_early} of {offered}");
     assert!(offered > 1000, "the search offered too little to prove anything: {offered}");
     assert!(refused_early > 1000, "too few summons made before the copy to prove anything: {refused_early}");
     assert!(accepted < offered / 10, "accepted cases: {accepted} of {offered}");
