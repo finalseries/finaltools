@@ -5,6 +5,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use ft_actions_core::offer::ContentAction;
 use ft_actions_core::registry::Named;
 
 use crate::catalog::{user_entry, CatalogSnapshot, Entry, EntryKey};
@@ -140,16 +141,24 @@ struct Rank<'a> {
     chars: u32,
     alt: u16,
     folded: &'a [char],
-    key: &'a EntryKey,
+    tie: Tie<'a>,
 }
 
-fn rank<'a>(m: &Match, class: u8, learned: (u32, u64), total: u32, name: &'a IndexedName, key: &'a EntryKey) -> Rank<'a> {
-    Rank { learned: Reverse(learned), class, jumps: m.jumps, start: m.start, total: Reverse(total), chars: name.char_count, alt: m.alt, folded: &name.folded, key }
+/// The last word of the order: an entry or a named action by its key; a content action, which has no key and is
+/// never learned (03's REQ-305), after them by the order it was offered in.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Tie<'a> {
+    Key(&'a EntryKey),
+    Offered(usize),
+}
+
+fn rank<'a>(m: &Match, class: u8, learned: (u32, u64), total: u32, name: &'a IndexedName, tie: Tie<'a>) -> Rank<'a> {
+    Rank { learned: Reverse(learned), class, jumps: m.jumps, start: m.start, total: Reverse(total), chars: name.char_count, alt: m.alt, folded: &name.folded, tie }
 }
 
 impl Hit {
     fn rank(&self) -> Rank<'_> {
-        rank(&self.m, self.class, self.learned, self.total, &self.entry.name, &self.entry.key)
+        rank(&self.m, self.class, self.learned, self.total, &self.entry.name, Tie::Key(&self.entry.key))
     }
 }
 
@@ -181,7 +190,7 @@ pub struct NamedHit {
 
 impl NamedHit {
     fn rank(&self) -> Rank<'_> {
-        rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], &self.item.key)
+        rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], Tie::Key(&self.item.key))
     }
 }
 
@@ -205,25 +214,99 @@ pub fn search_named(q: &Query, items: &[Arc<NamedItem>], history: &History, matc
     hits
 }
 
-/// One line of 03's REQ-301 first section: an entry or a named action.
+/// A content action offered for what is attached, as the name search sees it (03's REQ-302): every name it is
+/// found by, the display name first.
+#[derive(Clone, Debug)]
+pub struct ContentItem {
+    pub action: ContentAction,
+    pub names: Vec<IndexedName>,
+}
+
+impl ContentItem {
+    pub fn new(action: ContentAction) -> ContentItem {
+        let names = action.names().iter().map(|n| IndexedName::new(n)).collect();
+        ContentItem { action, names }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ContentHit {
+    pub action: ContentAction,
+    /// The name the best match went through when it is not the display name.
+    pub matched: Option<Box<str>>,
+    /// Highlights index the characters of `matched` when it is set, else of the display name.
+    pub m: Match,
+    pub class: u8,
+    /// Where it was offered: the last word of the order.
+    offered: usize,
+    display: IndexedName,
+}
+
+impl ContentHit {
+    fn rank(&self) -> Rank<'_> {
+        rank(&self.m, self.class, (0, 0), 0, &self.display, Tie::Offered(self.offered))
+    }
+}
+
+/// The content actions among `items`, in offer order, that match `q`, in the order of [`compare`]: never learned,
+/// never opened before (03's REQ-305).
+pub fn search_content(q: &Query, items: Vec<ContentItem>, matcher: &mut Matcher) -> Vec<ContentHit> {
+    let mut hits: Vec<ContentHit> = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(offered, mut item)| {
+            let (w, m) = winner(q, item.names.iter(), matcher)?;
+            let matched = (w > 0).then(|| item.names[w].display.clone());
+            let display = item.names.swap_remove(0);
+            Some(ContentHit { action: item.action, matched, class: class(&m), m, offered, display })
+        })
+        .collect();
+    hits.sort_by(|a, b| a.rank().cmp(&b.rank()));
+    hits
+}
+
+/// One line of 03's REQ-301 first section, or of REQ-302's name search: an entry, a named action, or a content
+/// action offered for what is attached.
 #[derive(Clone, Debug)]
 pub enum Ranked {
     Entry(Hit),
     Named(NamedHit),
+    Content(ContentHit),
 }
 
-/// Entries and named actions in one order, the order of [`compare`] (03's 1.3 ③). Both lists come sorted.
-pub fn ranked(entries: Vec<Hit>, named: Vec<NamedHit>) -> Vec<Ranked> {
-    let mut out = Vec::with_capacity(entries.len() + named.len());
-    let mut e = entries.into_iter().peekable();
-    let mut n = named.into_iter().peekable();
-    loop {
-        let entry_first = match (e.peek(), n.peek()) {
-            (Some(a), Some(b)) => a.rank() <= b.rank(),
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => return out,
-        };
-        out.push(if entry_first { e.next().map(Ranked::Entry) } else { n.next().map(Ranked::Named) }.expect("peeked"));
+impl Ranked {
+    fn rank(&self) -> Rank<'_> {
+        match self {
+            Ranked::Entry(h) => h.rank(),
+            Ranked::Named(h) => h.rank(),
+            Ranked::Content(h) => h.rank(),
+        }
     }
+}
+
+/// Entries, named actions and content actions in one order, the order of [`compare`] (03's 1.3 ③). Each list comes
+/// sorted.
+pub fn ranked(entries: Vec<Hit>, named: Vec<NamedHit>, content: Vec<ContentHit>) -> Vec<Ranked> {
+    let lists: [Vec<Ranked>; 3] = [
+        entries.into_iter().map(Ranked::Entry).collect(),
+        named.into_iter().map(Ranked::Named).collect(),
+        content.into_iter().map(Ranked::Content).collect(),
+    ];
+    let mut at = [0; 3];
+    let mut order = Vec::with_capacity(lists.iter().map(Vec::len).sum());
+    loop {
+        // On a tie the earlier list goes first: entries, then named actions, then content actions.
+        let mut best: Option<usize> = None;
+        for (i, list) in lists.iter().enumerate() {
+            let Some(head) = list.get(at[i]) else { continue };
+            if best.is_none_or(|b| head.rank() < lists[b][at[b]].rank()) {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { break };
+        order.push((i, at[i]));
+        at[i] += 1;
+    }
+    let mut lists = lists.map(|l| l.into_iter().map(Some).collect::<Vec<_>>());
+    order.into_iter().map(|(i, j)| lists[i][j].take().expect("each once")).collect()
 }

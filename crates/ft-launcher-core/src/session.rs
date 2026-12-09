@@ -3,20 +3,22 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome, Power};
 pub use ft_actions_core::settings::ActionSettings;
 pub use ft_common::summon::SummonGate;
 
-use ft_actions_core::content::Context;
-use ft_actions_core::offer::{offer, Offer};
+use ft_actions_core::content::{Attached, Context};
+use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
+use ft_actions_core::settings::BringIn;
 
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
-use crate::search::{ranked, search, search_named, NamedItem, Ranked, SearchSet};
+use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use crate::text::Query;
 use crate::user::UserData;
@@ -35,6 +37,8 @@ pub enum Key {
     Down,
     Enter,
     Escape,
+    /// Sent only on an empty box with something attached (03's REQ-330); the box takes every other.
+    Backspace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +109,8 @@ pub enum Status {
     NoMatch { loading: bool },
     /// Empty input, nothing pinned or recent (REQ-61).
     Guide { loading: bool },
+    /// Empty input, something attached, and no action takes it (03's REQ-302; files until PR 5).
+    NoActions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +218,59 @@ pub enum LaunchOutcome {
     Cancelled,
 }
 
+/// 附带内容 (03's REQ-325, REQ-328): text, or the paths of files and folders. `Debug` shows the kind and a count,
+/// never the content.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Attachment {
+    /// Always [`Attached::Text`]: kept as the content rules read it, so the result area is built without a copy.
+    Text(Attached),
+    Files(Vec<String>),
+}
+
+impl Attachment {
+    pub fn text(text: String) -> Attachment {
+        Attachment::Text(Attached::Text(text))
+    }
+
+    /// The attached text.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Attachment::Text(Attached::Text(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The attached paths.
+    pub fn files(&self) -> Option<&[String]> {
+        match self {
+            Attachment::Files(p) => Some(p),
+            Attachment::Text(_) => None,
+        }
+    }
+}
+
+impl fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Attachment::Text(_) => write!(f, "Text({} chars)", self.as_text().map_or(0, |t| t.chars().count())),
+            Attachment::Files(p) => write!(f, "Files({})", p.len()),
+        }
+    }
+}
+
+/// The last copy, as the window took it at a summon: what was copied and how long before the summon.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Copied {
+    pub age_ms: u32,
+    pub content: Attachment,
+}
+
+impl fmt::Debug for Copied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Copied").field("age_ms", &self.age_ms).field("content", &self.content).finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     HotkeyUnavailable(Hotkey),
@@ -221,6 +280,8 @@ pub enum Notice {
     /// The window has no room for the whole confirm step of this action, so it neither asked nor ran (03's REQ-311;
     /// the operator's decision on PR 3's review).
     NoRoomToConfirm(Named),
+    /// 03's REQ-307 for an action run on what was attached: its kind and engine, never the content.
+    AttachedFailed { kind: ContentKind, engine: Option<Box<str>>, failure: Failure },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +304,11 @@ pub enum Event {
     Hotkey { focused: bool, at: PlaceInput },
     /// The program was started again while running (REQ-07).
     SecondInstance { at: PlaceInput },
+    /// The last copy, given right before the `Hotkey` or `SecondInstance` it is for when [`Session::may_bring_in`]
+    /// said so (03's REQ-325). Any other event next drops it.
+    LastCopy(Copied),
+    /// A paste key in the box found files on the clipboard: they become what is attached (03's REQ-328).
+    Pasted(Vec<String>),
     HotkeyRegistered { ok: bool },
     TextChanged(String),
     /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54). Its time is
@@ -325,10 +391,17 @@ struct Pending {
     learns: bool,
 }
 
-/// Run and not finished: the action and the query a success is learned for.
+/// Run and not finished: what ran and the query a success is learned for.
 struct Running {
-    action: Action,
+    ran: Ran,
     query: Option<Box<str>>,
+}
+
+/// What a running action keeps: the action itself, or, for one built from what was attached, only its kind and
+/// engine, so nothing of the content stays once the window hides (03's REQ-330, SAFE-303).
+enum Ran {
+    Action(Action),
+    Attached { kind: ContentKind, engine: Option<Box<str>> },
 }
 
 /// The confirm step while it shows.
@@ -374,6 +447,12 @@ pub struct Session {
     swallow_release: bool,
     /// The last confirm step's number.
     steps: u64,
+    /// Whether a summon may bring in the last copy: `false` for 01's session from [`Session::new`].
+    attaches: bool,
+    /// 附带内容, until the next hide (03's REQ-330).
+    attached: Option<Attachment>,
+    /// The copy given by [`Event::LastCopy`], for the one event after it.
+    offered: Option<Copied>,
 }
 
 /// The named actions a session can find, with their lookup names indexed once per process: they never change.
@@ -385,7 +464,7 @@ fn named_items() -> &'static [Arc<NamedItem>] {
 impl Session {
     /// `monitors` must not be empty. Every action is off: the session shows what 01 alone shows.
     pub fn new(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>) -> Session {
-        Session::with_actions(settings, user, monitors, actions_off())
+        Session { attaches: false, ..Session::with_actions(settings, user, monitors, actions_off()) }
     }
 
     /// `monitors` must not be empty.
@@ -415,6 +494,9 @@ impl Session {
             asking: None,
             swallow_release: false,
             steps: 0,
+            attaches: true,
+            attached: None,
+            offered: None,
         }
     }
 
@@ -442,6 +524,17 @@ impl Session {
     pub fn action_settings(&self) -> &ActionSettings {
         &self.actions
     }
+    /// 附带内容 (03's REQ-325, REQ-328).
+    pub fn attachment(&self) -> Option<&Attachment> {
+        self.attached.as_ref()
+    }
+
+    /// Whether the next summon may bring in the last copy: bring-in is on and the window is hidden (the operator's
+    /// item 6). The window takes the copy only then, so a copy is never spent on a summon that cannot show it.
+    pub fn may_bring_in(&self) -> bool {
+        self.attaches && !self.visible && self.actions.bring_in.limit().is_some()
+    }
+
     /// The confirm step while it shows (03's REQ-311).
     pub fn confirm(&self) -> Option<Confirm> {
         self.asking.as_ref().map(|a| a.shown)
@@ -456,6 +549,14 @@ impl Session {
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
+        // The copy given lives for the one event after it.
+        let offered = match event {
+            Event::LastCopy(copied) => {
+                self.offered = Some(copied);
+                return out;
+            }
+            _ => self.offered.take(),
+        };
         if self.asking.is_some() {
             match to_confirm(&event) {
                 ToConfirm::Acts => {
@@ -476,10 +577,18 @@ impl Session {
                 if self.visible && focused {
                     self.hide(now_ms, true, &mut out);
                 } else {
-                    self.summon(now_ms, at, &mut out);
+                    self.summon(now_ms, at, offered, &mut out);
                 }
             }
-            Event::SecondInstance { at } => self.summon(now_ms, at, &mut out),
+            Event::SecondInstance { at } => self.summon(now_ms, at, offered, &mut out),
+            // Handled above.
+            Event::LastCopy(_) => {}
+            Event::Pasted(paths) => {
+                if self.visible && !paths.is_empty() {
+                    self.attached = Some(Attachment::Files(paths));
+                    self.refresh(&mut out);
+                }
+            }
             Event::HotkeyRegistered { ok } => {
                 if !ok {
                     out.push(Effect::Notify(Notice::HotkeyUnavailable(self.settings.hotkey)));
@@ -494,9 +603,10 @@ impl Session {
                     self.key(now_ms, key, &mut out);
                 }
             }
-            // A held Enter opens nothing after its first press (03's REQ-311); the other keys repeat as before.
+            // A held Enter opens nothing after its first press (03's REQ-311), and a held Backspace removes nothing
+            // (the operator's item 5); the other keys repeat as before.
             Event::KeyMade { key, composing, held, .. } => {
-                if self.visible && !composing && !(held && key == Key::Enter) {
+                if self.visible && !composing && !(held && matches!(key, Key::Enter | Key::Backspace)) {
                     self.key(now_ms, key, &mut out);
                 }
             }
@@ -603,14 +713,19 @@ impl Session {
                 // A named action that ran becomes recent and is learned; a content action is not (03's REQ-305). A
                 // failure records nothing (03's REQ-307).
                 if let Some(r) = self.running.remove(&ticket) {
-                    match (r.action, outcome) {
-                        (Action::Named(n), ActionOutcome::Done) => {
+                    match (r.ran, outcome) {
+                        (Ran::Action(Action::Named(n)), ActionOutcome::Done) => {
                             self.user.record_open(r.query.as_deref(), &EntryKey::for_named(n));
                             out.push(Effect::SaveUserData);
                             self.refresh(&mut out);
                         }
-                        (Action::Content(_), ActionOutcome::Done) => {}
-                        (action, ActionOutcome::Failed(failure)) => out.push(Effect::Notify(Notice::ActionFailed { action, failure })),
+                        (Ran::Action(Action::Content(_)) | Ran::Attached { .. }, ActionOutcome::Done) => {}
+                        (Ran::Action(action), ActionOutcome::Failed(failure)) => {
+                            out.push(Effect::Notify(Notice::ActionFailed { action, failure }));
+                        }
+                        (Ran::Attached { kind, engine }, ActionOutcome::Failed(failure)) => {
+                            out.push(Effect::Notify(Notice::AttachedFailed { kind, engine, failure }));
+                        }
                     }
                 }
             }
@@ -672,7 +787,7 @@ impl Session {
         }
     }
 
-    fn summon(&mut self, now: u64, at: PlaceInput, out: &mut Vec<Effect>) {
+    fn summon(&mut self, now: u64, at: PlaceInput, offered: Option<Copied>, out: &mut Vec<Effect>) {
         // A confirm step does not survive a summon (03's SAFE-301).
         self.end_step();
         if self.visible {
@@ -699,6 +814,9 @@ impl Session {
         }
         self.placement = Some(placement);
         self.visible = true;
+        // 03's REQ-325: a copy no older than the limit, inclusive.
+        let limit = self.actions.bring_in.limit().filter(|_| self.attaches);
+        self.attached = offered.filter(|c| limit.is_some_and(|l| u128::from(c.age_ms) <= l.as_millis())).map(|c| c.content);
         self.rebuild_view();
         out.push(Effect::Show { placement, text: self.text.clone() });
     }
@@ -709,6 +827,11 @@ impl Session {
         // Hiding cancels the confirm step (03's REQ-311, SAFE-301).
         self.end_step();
         self.hidden_at = Some(now);
+        // 03's REQ-330: what was attached goes with the hide, whatever 01's input retention keeps, and so do the
+        // actions built from it.
+        if self.attached.take().is_some() {
+            self.rebuild_view();
+        }
         out.push(Effect::Hide { restore_previous });
     }
 
@@ -735,6 +858,12 @@ impl Session {
                 } else {
                     self.text.clear();
                     out.push(Effect::SetText(String::new()));
+                    self.refresh(out);
+                }
+            }
+            // 03's REQ-330: on an empty box it removes what is attached.
+            Key::Backspace => {
+                if self.text.is_empty() && self.attached.take().is_some() {
                     self.refresh(out);
                 }
             }
@@ -772,6 +901,15 @@ impl Session {
                         }
                     }
                     Action::Named(n) => self.run_named(now, n, query, out),
+                    // With something attached, every content action shown was built from it (03's REQ-309).
+                    Action::Content(ref c) if self.attached.is_some() => {
+                        let engine = match c {
+                            ContentAction::WebSearch(s) => Some(s.engine().into()),
+                            _ => None,
+                        };
+                        let ran = Ran::Attached { kind: c.kind(), engine };
+                        self.run_as(now, ran, action, None, out);
+                    }
                     Action::Content(_) => self.run(now, action, None, out),
                 }
             }
@@ -781,9 +919,14 @@ impl Session {
 
     /// Hidden first, as for a launch, so a window the action opens keeps the foreground (03's REQ-306).
     fn run(&mut self, now: u64, action: Action, query: Option<Box<str>>, out: &mut Vec<Effect>) {
+        self.run_as(now, Ran::Action(action.clone()), action, query, out);
+    }
+
+    /// Runs `action`, keeping `ran` until it finishes.
+    fn run_as(&mut self, now: u64, ran: Ran, action: Action, query: Option<Box<str>>, out: &mut Vec<Effect>) {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        self.running.insert(ticket, Running { action: action.clone(), query });
+        self.running.insert(ticket, Running { ran, query });
         self.hide(now, !action.opens_window(), out);
         out.push(Effect::Run { ticket, action });
     }
@@ -829,7 +972,8 @@ impl Session {
                     }
                     (Key::Enter, Choice::Cancel) => self.close_step(out),
                     (Key::Enter, Choice::Proceed) => self.proceed(now, out),
-                    (Key::Escape, _) => {}
+                    // Escape is handled above; Backspace closes the step before it gets here.
+                    (Key::Escape | Key::Backspace, _) => {}
                 }
             }
             Event::Pressed { spot, double, double_click_ms, made } => {
@@ -1041,13 +1185,28 @@ impl Session {
     fn build_view(&mut self) -> View {
         let loading = !self.catalog.all_scanned();
         let mut view = View::default();
+        // What the content rules see of the attachment. Files carry no kind until PR 5 reads it: no action takes them.
+        let attached = match &self.attached {
+            Some(Attachment::Text(a)) => Some(a),
+            Some(Attachment::Files(_)) | None => None,
+        };
+        let cx = Context { attached, typed: &self.text, window: None };
         match Query::parse(&self.text) {
             Some(q) => {
                 let hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
                 // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
                 let on: Vec<Arc<NamedItem>> = self.named.iter().filter(|i| self.actions.enabled(i.action)).cloned().collect();
                 let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
-                for r in ranked(hits, named) {
+                // 03's REQ-302: with text attached, its content actions join the name search; nothing searches or
+                // recognizes the typed text.
+                let content = match attached.map(|_| offer(&cx, &self.actions)) {
+                    Some(Offer::Query { searched, .. }) => {
+                        let items = searched.into_iter().filter(runs).map(ContentItem::new).collect();
+                        search_content(&q, items, &mut self.matcher)
+                    }
+                    _ => Vec::new(),
+                };
+                for r in ranked(hits, named, content) {
                     match r {
                         Ranked::Entry(h) => {
                             view.lines.push(Line::Row(view.rows.len()));
@@ -1062,20 +1221,44 @@ impl Session {
                                 matched: h.matched,
                             });
                         }
+                        Ranked::Content(h) => {
+                            view.lines.push(Line::Action(view.actions.len()));
+                            view.actions.push(ActionRow {
+                                action: Action::Content(h.action),
+                                section: Section::Results,
+                                highlights: h.m.highlights,
+                                matched: h.matched,
+                            });
+                        }
                     }
                 }
                 // 03's REQ-301: the recognized actions, then the web searches. With nothing attached and no front
                 // window, nothing joins the name search.
-                if let Offer::Query { searched, after } = offer(&Context { attached: None, typed: &self.text, window: None }, &self.actions) {
-                    debug_assert!(searched.is_empty());
-                    for c in after {
-                        let section = if c.kind() == ContentKind::WebSearch { Section::WebSearch } else { Section::Recognized };
-                        view.lines.push(Line::Action(view.actions.len()));
-                        view.actions.push(ActionRow { action: Action::Content(c), section, highlights: Vec::new(), matched: None });
+                if self.attached.is_none() {
+                    if let Offer::Query { searched, after } = offer(&cx, &self.actions) {
+                        debug_assert!(searched.is_empty());
+                        for c in after {
+                            view.lines.push(Line::Action(view.actions.len()));
+                            view.actions.push(ActionRow { action: Action::Content(c.clone()), section: section_of(&c), highlights: Vec::new(), matched: None });
+                        }
                     }
                 }
                 if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::NoMatch { loading }));
+                }
+            }
+            // 03's REQ-302: only the actions that take what is attached; no pinned or recent area.
+            None if self.attached.is_some() => {
+                let list = match attached.map(|_| offer(&cx, &self.actions)) {
+                    Some(Offer::Attached(list)) => list,
+                    _ => Vec::new(),
+                };
+                for c in list.into_iter().filter(runs) {
+                    view.lines.push(Line::Action(view.actions.len()));
+                    view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
+                }
+                if view.pick_count() == 0 {
+                    view.lines.push(Line::Status(Status::NoActions));
                 }
             }
             None => {
@@ -1104,6 +1287,23 @@ impl Session {
             }
         }
         view
+    }
+}
+
+/// Where a content action shows outside the name search (03's REQ-301 sections 2 and 3).
+fn section_of(c: &ContentAction) -> Section {
+    if c.kind() == ContentKind::WebSearch {
+        Section::WebSearch
+    } else {
+        Section::Recognized
+    }
+}
+
+/// Whether this build runs a content action: copy path and open in terminal come with PR 5.
+fn runs(c: &ContentAction) -> bool {
+    match c {
+        ContentAction::OpenUrl(_) | ContentAction::GoToPath(_) | ContentAction::WebSearch(_) => true,
+        ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_) => false,
     }
 }
 
@@ -1190,6 +1390,10 @@ enum ToConfirm {
 
 fn to_confirm(e: &Event) -> ToConfirm {
     match e {
+        // A Backspace that removes the attachment changes what shows, as typing does.
+        Event::Key { key: Key::Backspace, .. } | Event::KeyMade { key: Key::Backspace, .. } | Event::Pasted(_) => {
+            ToConfirm::Cancels { swallowed: false }
+        }
         Event::Key { .. } | Event::KeyMade { .. } | Event::Pressed { .. } | Event::Released { .. } | Event::StepShown { .. } => {
             ToConfirm::Acts
         }
@@ -1201,7 +1405,8 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::SettingsChanged(_)
         | Event::MonitorsChanged(_)
         | Event::Command(_)
-        | Event::ActionSettingsChanged(_) => ToConfirm::Keeps,
+        | Event::ActionSettingsChanged(_)
+        | Event::LastCopy(_) => ToConfirm::Keeps,
         Event::Hotkey { .. } | Event::SecondInstance { .. } | Event::TextChanged(_) | Event::Deactivated | Event::DragEnded { .. } => {
             ToConfirm::Cancels { swallowed: false }
         }
@@ -1223,5 +1428,5 @@ enum OpenHow {
 fn actions_off() -> ActionSettings {
     let named = NAMED.iter().map(|r| Builtin::from(r.action));
     let content = CONTENT.iter().map(|r| Builtin::from(r.kind));
-    ActionSettings { engines: Vec::new(), disabled: named.chain(content).collect(), ..ActionSettings::default() }
+    ActionSettings { bring_in: BringIn::Off, engines: Vec::new(), disabled: named.chain(content).collect(), ..ActionSettings::default() }
 }
