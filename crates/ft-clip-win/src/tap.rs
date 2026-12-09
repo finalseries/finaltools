@@ -118,14 +118,13 @@ struct Mark {
     over: bool,
     /// An owned update of another number came since: no later update continues this copy.
     superseded: bool,
-    /// Who owned the update that made the mark; read by the tests that check what each kind of mark may offer.
-    #[cfg_attr(not(test), allow(dead_code))]
-    made_by: Owner,
     content: Option<Brought>,
 }
 
 #[derive(Default)]
 struct State {
+    /// Moves at every change of the limit: a read that began before a change keeps no content after it.
+    generation: u64,
     heard: Option<(u32, Tick)>,
     seen: Option<(u32, Owner)>,
     mark: Option<Mark>,
@@ -163,10 +162,16 @@ impl Tap {
     /// in before is not brought in again after bring-in is switched on. A shorter limit takes effect at once.
     pub fn want(&self, limit: Option<Duration>) {
         let ms = limit.map_or(0, |d| d.as_millis().clamp(1, i32::MAX as u128) as u32);
-        self.limit_ms.store(ms, Ordering::SeqCst);
-        if ms == 0 {
-            if let Some(m) = self.lock().mark.as_mut() {
-                m.content = None;
+        {
+            // Under the lock, so a read handed over meanwhile sees the change when it installs (see `put`).
+            let mut s = self.lock();
+            if self.limit_ms.swap(ms, Ordering::SeqCst) != ms {
+                s.generation = s.generation.wrapping_add(1);
+            }
+            if ms == 0 {
+                if let Some(m) = s.mark.as_mut() {
+                    m.content = None;
+                }
             }
         }
         let hwnd = self.io_window.load(Ordering::SeqCst);
@@ -184,6 +189,17 @@ impl Tap {
 
     pub(crate) fn listen(&self, hwnd: isize) {
         self.io_window.store(hwnd, Ordering::SeqCst);
+    }
+
+    /// The clipboard thread's window `hwnd` is being destroyed: limit changes are no longer posted to it.
+    pub(crate) fn unlisten(&self, hwnd: isize) {
+        let _ = self.io_window.compare_exchange(hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Whether a clipboard thread's window takes the limit changes. For tests.
+    #[doc(hidden)]
+    pub fn listening(&self) -> bool {
+        self.io_window.load(Ordering::SeqCst) != 0
     }
 
     pub(crate) fn wanted(&self) -> bool {
@@ -234,12 +250,25 @@ impl Tap {
     /// A read of number `n` that passed ② to ④, at `now`. Returns the milliseconds until the content kept must
     /// be dropped, for the expiry timer.
     pub(crate) fn put(&self, n: u32, brought: Brought, now: Tick) -> Option<u32> {
-        let limit = self.limit();
-        if limit == 0 {
-            return None;
-        }
+        self.put_between(n, brought, now, || {})
+    }
+
+    /// [`Tap::put`], with `between` run after the limit is read and the content hashed, before the content is
+    /// installed: where a test puts the limit changes a race can bring. A change of the limit in between leaves the
+    /// content out; the mark is still made, so the once-rule and continuations hold.
+    fn put_between(&self, n: u32, brought: Brought, now: Tick, between: impl FnOnce()) -> Option<u32> {
+        let generation = {
+            let s = self.lock();
+            if self.limit() == 0 {
+                return None;
+            }
+            s.generation
+        };
         let digest = self.keys.hash_one(&brought);
+        between();
         let mut s = self.lock();
+        let limit = self.limit();
+        let unchanged = s.generation == generation;
         let owner = s.seen.filter(|(seq, _)| *seq == n).map_or(Owner::Unknown, |(_, o)| o);
         let heard = s.heard.filter(|(seq, _)| *seq == n).map(|(_, t)| t);
         let timed = heard.map_or(When::Awaits(now), When::At);
@@ -257,10 +286,10 @@ impl Tap {
                 Owner::None => unowned_new_copy_time(timed),
                 Owner::Us | Owner::Unknown => When::Never,
             };
-            s.mark = Some(Mark { seq: n, when, digest, over: false, superseded: false, made_by: owner, content: None });
+            s.mark = Some(Mark { seq: n, when, digest, over: false, superseded: false, content: None });
         }
         let m = s.mark.as_mut()?;
-        m.content = Some(brought);
+        m.content = unchanged.then_some(brought);
         keep_or_drop(m, now, limit)
     }
 
@@ -274,11 +303,11 @@ impl Tap {
 
     /// [`Tap::take`] with the clipboard's number passed in.
     pub(crate) fn take_at(&self, current: u32, summon: Tick) -> Option<Offered> {
+        let mut s = self.lock();
         let limit = self.limit();
         if limit == 0 {
             return None;
         }
-        let mut s = self.lock();
         let m = s.mark.as_mut()?;
         keep_or_drop(m, summon, limit);
         let When::At(t) = m.when else { return None };
@@ -293,18 +322,22 @@ impl Tap {
 }
 
 /// Applies the limit to the mark at `now`: drops content that is too old, or that can no longer be brought in,
-/// and returns the milliseconds until the content kept is due to go.
+/// and returns the milliseconds until the content kept is due to go. A mark over the limit stays over, and one with
+/// no time stays without: neither comes back at any later moment. A time that looks later than `now` counts as
+/// age 0 here (a summon made before the copy refuses it in [`Tap::take_at`]); no arithmetic here can overflow.
 fn keep_or_drop(m: &mut Mark, now: Tick, limit: i32) -> Option<u32> {
+    let left = |since: Tick| i64::from(limit) - i64::from(age(now, since).max(0));
     let left = match m.when {
+        When::At(_) if m.over => -1,
         When::At(t) => {
-            let left = limit - age(now, t);
+            let left = left(t);
             if left < 0 {
                 m.over = true;
             }
             left
         }
         When::Awaits(since) => {
-            let left = limit - age(now, since);
+            let left = left(since);
             if left < 0 {
                 m.when = When::Never;
             }
@@ -312,9 +345,10 @@ fn keep_or_drop(m: &mut Mark, now: Tick, limit: i32) -> Option<u32> {
         }
         When::Never => -1,
     };
-    if m.over || left < 0 || limit == 0 {
+    if m.over || left < 0 || limit <= 0 {
         m.content = None;
     }
+    // 0 ≤ left ≤ limit ≤ i32::MAX here.
     m.content.as_ref().map(|_| left as u32 + 1)
 }
 

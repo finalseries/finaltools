@@ -263,50 +263,157 @@ fn the_debug_output_names_no_content() {
     assert_eq!(format!("{:?}", Brought::Files(vec![r"D:\s3cret".into()])), "Files(1)");
 }
 
+#[test]
+fn a_limit_change_while_a_read_is_installed_keeps_no_content() {
+    // The reviewer's trace: the read hashes, bring-in goes off and on, then the read installs.
+    let t = tap(3000);
+    t.heard(1, 100);
+    t.seen(1, Owner::Program);
+    t.put_between(1, text("before off"), 102, || {
+        t.want(None);
+        t.want(Some(Duration::from_secs(3)));
+    });
+    assert_eq!(take(&t, 1, 200), None, "a read that began before off keeps nothing after it");
+    // A shorter limit in between: the same.
+    let t = tap(3000);
+    t.heard(1, 100);
+    t.seen(1, Owner::Program);
+    t.put_between(1, text("before shorter"), 102, || t.want(Some(Duration::from_secs(1))));
+    assert_eq!(take(&t, 1, 200), None, "a read that began before a shorter limit keeps nothing after it");
+    // A want of the limit already in force changes nothing.
+    let t = tap(3000);
+    t.heard(1, 100);
+    t.seen(1, Owner::Program);
+    t.put_between(1, text("same limit"), 102, || t.want(Some(Duration::from_secs(3))));
+    assert_eq!(take(&t, 1, 200), attached("same limit", 100));
+}
+
+#[test]
+fn an_expired_or_taken_mark_stays_so_at_any_distance_and_nothing_overflows() {
+    const HALF: u32 = 1 << 31;
+    for t0 in [1000u32, u32::MAX - 500] {
+        let later = |d: u32| t0.wrapping_add(d);
+        // At, expired by the timer; At, taken; Awaits, expired with no time.
+        let expired = tap(3000);
+        copy(&expired, 1, t0, Owner::Program, "expired");
+        assert_eq!(expired.expire(later(4000)), None);
+        let taken = tap(3000);
+        copy(&taken, 1, t0, Owner::Program, "taken");
+        assert!(take(&taken, 1, later(500)).is_some());
+        let awaited = tap(3000);
+        awaited.seen(1, Owner::Program);
+        awaited.put(1, text("awaited"), t0);
+        assert_eq!(awaited.expire(later(4000)), None);
+        // Half a cycle either side, and just past a whole cycle (the tick count wrapped once).
+        for d in [HALF - 1, HALF, HALF + 1, 100, 2999, 3000] {
+            for (what, t) in [("expired", &expired), ("taken", &taken), ("awaited", &awaited)] {
+                assert_eq!(t.expire(later(d)), None, "{what} at +{d}");
+                assert_eq!(take(t, 1, later(d)), None, "{what} at +{d}");
+                t.heard(1, later(d));
+                assert_eq!(take(t, 1, later(d)), None, "{what} after a late message at +{d}");
+            }
+        }
+        // A kept copy whose expiry never ran, half a cycle on: no overflow, and the summon refuses it.
+        let kept = tap(3000);
+        copy(&kept, 1, t0, Owner::Program, "kept");
+        let _ = kept.expire(later(HALF));
+        assert_eq!(take(&kept, 1, later(HALF)), None);
+    }
+}
+
+#[test]
+fn the_window_the_limit_changes_go_to_is_forgotten_when_it_is_destroyed() {
+    let t = tap(3000);
+    t.listen(42);
+    t.unlisten(7);
+    assert!(t.listening(), "another window's destruction changes nothing");
+    t.unlisten(42);
+    assert!(!t.listening());
+}
+
 // ---------------------------------------------------------------------------------------------- random orders
 
 /// Who wrote what the clipboard holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Writer {
     Program,
     Nobody,
     Us,
 }
 
-/// One copy, as it really happened.
+/// One copy, as it really happened, on the oracle's own clock: plain milliseconds that never wrap.
 struct Truth {
-    at: Tick,
+    at: u64,
+    /// Since when the clipboard has held this text without a break: the copy's own moment, or, for a copy of the
+    /// text the clipboard already held, that earlier moment. A copy "made after the summon" is one whose text the
+    /// clipboard did not hold at the summon.
+    held_since: u64,
     by: Writer,
     brought: bool,
     /// The tap read the copy's own update while it wanted copies: it holds a mark for it.
     marked: bool,
+    /// An update message of an earlier write was handled while this copy was the clipboard's: the tap may hold an
+    /// older time for it than its own (the first time heard wins, older being the safe side for the limit).
+    told_older: bool,
+    /// A copy with no owner of the text the tap last read, after a copy the tap never read: to the tap it is the
+    /// copy it read, continuing.
+    echo: bool,
 }
 
-/// A clipboard that keeps the truth, and a clipboard thread that drives the tap as `clip-io` does.
+/// A clipboard that keeps the truth, and a clipboard thread that drives the tap as `clip-io` does. The tap is given
+/// the message clock (`base` plus the plain clock, wrapping); the oracle never asks the tap for a time, an age, a
+/// limit or who made a copy.
 struct World {
+    base: Tick,
+    clock: u64,
+    limit: i64,
     seq: u32,
     /// `None`: a picture, or anything else the tap is never given.
     text: Option<&'static str>,
     writer: Writer,
-    now: Tick,
     copies: Vec<Truth>,
     current: usize,
-    queue: VecDeque<Tick>,
+    /// Update messages not handled yet, by the plain time they were posted.
+    queue: VecDeque<u64>,
     handled: u32,
+    /// The text of the last read the tap was given.
+    last_read: Option<&'static str>,
+    steps: Vec<String>,
 }
 
 impl World {
-    fn new(now: Tick) -> World {
+    fn new(base: Tick) -> World {
+        let clock = 4_000_000;
         World {
+            base,
+            clock,
+            limit: 3000,
             seq: 100,
             text: Some("before"),
             writer: Writer::Program,
-            now,
-            copies: vec![Truth { at: now.wrapping_sub(3_600_000), by: Writer::Program, brought: false, marked: false }],
+            copies: vec![Truth {
+                at: clock - 3_600_000,
+                held_since: clock - 3_600_000,
+                by: Writer::Program,
+                brought: false,
+                marked: false,
+                told_older: false,
+                echo: false,
+            }],
+            last_read: None,
             current: 0,
             queue: VecDeque::new(),
             handled: 100,
+            steps: Vec::new(),
         }
+    }
+
+    fn tick(&self, at: u64) -> Tick {
+        self.base.wrapping_add(at as u32)
+    }
+
+    fn now(&self) -> Tick {
+        self.tick(self.clock)
     }
 
     /// A write: the number moves and an update message is queued with the time of now. A render of the same
@@ -314,12 +421,19 @@ impl World {
     fn write(&mut self, text: Option<&'static str>, writer: Writer, new_copy: bool) {
         self.seq += 1;
         if new_copy {
+            // The clipboard keeps holding the same text, whoever wrote it again.
+            let same = text.is_some() && text == self.text;
+            let echo = writer == Writer::Nobody && text.is_some() && !same && text == self.last_read;
+            let before = &self.copies[self.current];
+            let held_since = if same { before.held_since } else { self.clock };
+            let told_older = same && writer == Writer::Nobody && before.told_older;
             self.text = text;
-            self.copies.push(Truth { at: self.now, by: writer, brought: false, marked: false });
+            self.copies.push(Truth { at: self.clock, held_since, by: writer, brought: false, marked: false, told_older, echo });
             self.current = self.copies.len() - 1;
         }
         self.writer = writer;
-        self.queue.push_back(self.now);
+        self.queue.push_back(self.clock);
+        self.steps.push(format!("write {:?} {:?} new {} seq {} at {}", text, writer, new_copy, self.seq, self.clock));
     }
 
     fn owner(&self) -> Owner {
@@ -330,9 +444,21 @@ impl World {
         }
     }
 
+    /// The next update message, handled now for the number current now.
+    fn message(&mut self, t: &Tap) {
+        if let Some(at) = self.queue.pop_front() {
+            let truth = &mut self.copies[self.current];
+            truth.told_older |= at < truth.at;
+            self.steps.push(format!("message at {at} for seq {}", self.seq));
+            t.heard(self.seq, self.tick(at));
+            self.handle(t);
+        }
+    }
+
     /// `handle_number`: seen, then read unless it is this program's own write or nothing the tap takes.
     fn handle(&mut self, t: &Tap) {
         let n = self.seq;
+        self.steps.push(format!("handle seq {n} handled {}", self.handled));
         t.seen(n, self.owner());
         if n == self.handled {
             return;
@@ -340,9 +466,10 @@ impl World {
         self.handled = n;
         if self.writer != Writer::Us {
             if let Some(c) = self.text {
-                t.put(n, text(c), self.now);
+                t.put(n, text(c), self.now());
+                self.last_read = Some(c);
                 let truth = &mut self.copies[self.current];
-                truth.marked |= t.wanted() && self.writer == truth.by;
+                truth.marked |= self.limit > 0 && self.writer == truth.by;
             }
         }
     }
@@ -358,18 +485,24 @@ impl Rng {
 }
 
 /// Over random orders of owned and unowned copies, pictures, exit renders, takes of this program, update
-/// messages handled late or lost, catch-ups, time and limit changes and summons: a copy offered from a mark an
-/// owned update made is never older than the limit, never offered twice, and never this program's; and nothing
-/// offered differs from what the clipboard holds.
+/// messages handled late or lost, catch-ups, time and limit changes and summons (some of them made before the
+/// latest copy): a copy is never offered older than the limit, made after the summon, twice, or as this program's;
+/// and nothing offered differs from what the clipboard holds.
 ///
-/// Accepted (the lenient rule, item 2 of the design): an owned copy whose own update the tap never read (made before
-/// the tap was on, with bring-in off, or its read lost) comes back as a new copy with no owner when its source
-/// renders at exit, and may be brought in once, old or again. A copy the tap did read is never offered that way.
+/// Accepted, named here:
+/// - (the lenient rule, item 2 of the design) an owned copy whose own update the tap never read (made before the
+///   tap was on, with bring-in off, or its read lost) comes back as a new copy with no owner when its source renders
+///   at exit, and may be brought in once, old or again. A copy the tap did read is never offered that way.
+/// - (the first time heard wins) a copy handed an earlier write's message time may look older than it is, so a
+///   summon made between that write and this copy can bring it in.
+/// - (a continuation) a copy with no owner of the text the tap last read, after a copy the tap never read, is to the
+///   tap that read copy continuing: a summon made while the unread copy was the clipboard's can bring it in.
 #[test]
 fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_ours() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut offered = 0;
     let mut accepted = 0;
+    let mut refused_early = 0;
     for _ in 0..300_000 {
         let mut w = World::new(rng.below(u32::MAX));
         let t = tap(3000);
@@ -385,13 +518,9 @@ fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_o
                     }
                 }
                 6 => w.write(Some("taken"), Writer::Us, true),
-                7..=9 => {
-                    if let Some(at) = w.queue.pop_front() {
-                        t.heard(w.seq, at);
-                        w.handle(&t);
-                    }
-                }
+                7..=9 => w.message(&t),
                 10 => {
+                    w.steps.push("lose a message".into());
                     w.queue.pop_front();
                 }
                 11 => {
@@ -400,43 +529,56 @@ fn over_random_orders_an_owned_copy_is_offered_once_within_the_limit_and_never_o
                     }
                 }
                 12 => {
-                    w.now = w.now.wrapping_add([10, 500, 2000, 4000][rng.below(4) as usize]);
-                    t.expire(w.now);
+                    w.clock += [10u64, 500, 2000, 4000][rng.below(4) as usize];
+                    w.steps.push(format!("clock {}", w.clock));
+                    t.expire(w.now());
                 }
                 13 => {
-                    let limit = [0, 1000, 3000, 10_000][rng.below(4) as usize];
-                    t.limit_ms.store(limit, Ordering::SeqCst);
-                    if limit == 0 {
-                        t.want(None);
-                    }
-                    t.expire(w.now);
+                    w.limit = [0, 1000, 3000, 10_000][rng.below(4) as usize];
+                    t.want((w.limit > 0).then(|| Duration::from_millis(w.limit as u64)));
+                    w.steps.push(format!("limit {}", w.limit));
+                    t.expire(w.now());
                 }
                 _ => {
-                    let made_by = t.lock().mark.as_ref().map(|m| m.made_by);
-                    let limit = t.limit() as i64;
-                    if let Some(o) = t.take_at(w.seq, w.now) {
-                        offered += 1;
-                        let truth = &mut w.copies[w.current];
-                        let true_age = i64::from(age(w.now, truth.at));
-                        assert_eq!(o.content, text(w.text.expect("only text is put")), "what the clipboard holds");
-                        assert!(truth.by != Writer::Us, "this program's write");
-                        let stale = true_age > limit || truth.brought;
-                        truth.brought = true;
-                        match made_by {
-                            Some(Owner::None) if truth.by == Writer::Program && !truth.marked => {
+                    // The summon's message time: now, or a moment before (the key pressed before the copy landed).
+                    let summon = w.clock - [0u64, 0, 0, 1, 40, 700][rng.below(6) as usize];
+                    let truth = &mut w.copies[w.current];
+                    let true_age = summon as i64 - truth.at as i64;
+                    let made_after = summon < truth.held_since && !truth.told_older;
+                    let got = t.take_at(w.seq, w.base.wrapping_add(summon as u32));
+                    w.steps.push(format!("take at {summon}: {:?}", got.as_ref().map(|o| o.age_ms)));
+                    let truth = &mut w.copies[w.current];
+                    match got {
+                        Some(o) => {
+                            offered += 1;
+                            assert_eq!(o.content, text(w.text.expect("only text is put")), "what the clipboard holds");
+                            assert!(truth.by != Writer::Us, "this program's write");
+                            let old_or_twice = true_age > w.limit || truth.brought;
+                            let stale = old_or_twice || made_after;
+                            truth.brought = true;
+                            if truth.by == Writer::Program && !truth.marked && w.writer == Writer::Nobody {
                                 accepted += usize::from(stale);
-                            }
-                            Some(Owner::Program | Owner::None) => {
-                                assert!(!stale, "offered stale or twice");
+                            } else {
+                                if truth.echo && made_after {
+                                    accepted += 1;
+                                } else {
+                                    assert!(!made_after, "a copy made after the summon: {} ms, summon {summon}
+{}", true_age, w.steps.join("
+"));
+                                }
+                                assert!(!old_or_twice, "offered stale or twice
+{}", w.steps.join("
+"));
                                 assert!(i64::from(o.age_ms) >= true_age, "never younger than the copy");
                             }
-                            other => panic!("offered from a mark made by {other:?}"),
                         }
+                        None => refused_early += usize::from(made_after),
                     }
                 }
             }
         }
     }
     assert!(offered > 1000, "the search offered too little to prove anything: {offered}");
+    assert!(refused_early > 1000, "too few summons made before the copy to prove anything: {refused_early}");
     assert!(accepted < offered / 10, "accepted cases: {accepted} of {offered}");
 }

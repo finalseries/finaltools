@@ -503,6 +503,10 @@ impl IoWindow {
                 }
             }
             WM_DESTROY => {
+                // The tap no longer posts limit changes to a window that is gone.
+                if let Some(tap) = self.tap() {
+                    tap.unlisten(self.hwnd.0 as isize);
+                }
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -568,6 +572,7 @@ impl IoWindow {
             }
             self.kill_timer(TIMER_READ);
             self.kill_timer(TIMER_WRITE);
+            self.kill_timer(TIMER_TAP);
             if let Some(w) = self.write.borrow_mut().take() {
                 let _ = w.reply.send(WriteOutcome::Busy);
             }
@@ -615,11 +620,14 @@ impl IoWindow {
         }
     }
 
-    /// The expiry timer of what the tap keeps: due in `ms`, or not needed.
+    /// The expiry timer of what the tap keeps: due in `ms`, or not needed (then stopped).
     fn arm_tap(&self, ms: Option<u32>) {
-        if let Some(ms) = ms {
+        match ms {
             // SAFETY: a timer of this thread's window, delivered as WM_TIMER.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_TAP, ms.max(1), None) };
+            Some(ms) => unsafe {
+                SetTimer(Some(self.hwnd), TIMER_TAP, ms.max(1), None);
+            },
+            None => self.kill_timer(TIMER_TAP),
         }
     }
 
