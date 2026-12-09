@@ -2159,20 +2159,27 @@ impl Copier {
     /// The copier's window goes, as at a program's exit: what it still owns as a delayed format is rendered, and
     /// the clipboard is left with no owner.
     pub fn exit(mut self) {
-        self.end();
+        assert!(self.end(), "the copier's window did not end within 10 s");
     }
 
-    fn end(&mut self) {
-        if let Some(t) = self.thread.take() {
-            self.send(WM_COPIER_EXIT, None);
-            let _ = t.join();
+    /// Asks the window to go and waits up to 10 s for its thread. A thread still running then is left, never joined:
+    /// returns false.
+    fn end(&mut self) -> bool {
+        let Some(t) = self.thread.take() else { return true };
+        self.send(WM_COPIER_EXIT, None);
+        if !wait_until(Duration::from_secs(10), || t.is_finished()) {
+            return false;
         }
+        let _ = t.join();
+        true
     }
 }
 
 impl Drop for Copier {
     fn drop(&mut self) {
-        self.end();
+        if !self.end() && !std::thread::panicking() {
+            panic!("the copier's window did not end within 10 s");
+        }
     }
 }
 

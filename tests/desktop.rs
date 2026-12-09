@@ -3497,6 +3497,7 @@ mod named_actions {
 /// test proves the build before any input.
 mod attached_content {
     use super::*;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
     use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_BACK, VK_SHIFT};
 
     const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
@@ -3546,24 +3547,100 @@ mod attached_content {
         chord(VK_CONTROL, VIRTUAL_KEY(u16::from(letter)));
     }
 
-    /// Every file under the test's folder (data, state file, log, stores) holding `needle` as UTF-8 or UTF-16.
+    /// Every file under the test's folder (data, state file, log, stores) holding `needle` as UTF-8 or UTF-16, read
+    /// once the launcher has ended. A folder or file that cannot be read fails the test: the scan never passes by
+    /// not looking. It must have read the state file and the log.
     fn traces(setup: &Setup, needle: &str) -> Vec<String> {
         let forms: [Vec<u8>; 2] = [needle.as_bytes().to_vec(), needle.encode_utf16().flat_map(u16::to_le_bytes).collect()];
         let mut found = Vec::new();
+        let mut read = Vec::new();
         let mut dirs = vec![setup.root.0.clone()];
         while let Some(dir) = dirs.pop() {
-            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let path = e.path();
+            let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("the scan could not read {}: {e}", dir.display()));
+            for e in entries {
+                let path = e.unwrap_or_else(|e| panic!("the scan could not read an entry of {}: {e}", dir.display())).path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if let Ok(bytes) = std::fs::read(&path) {
-                    if forms.iter().any(|f| bytes.windows(f.len()).any(|w| w == f.as_slice())) {
-                        found.push(path.display().to_string());
-                    }
+                    continue;
                 }
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("the scan could not read {}: {e}", path.display()));
+                if forms.iter().any(|f| bytes.windows(f.len()).any(|w| w == f.as_slice())) {
+                    found.push(path.display().to_string());
+                }
+                read.push(path);
             }
         }
+        for must in [setup.state_file(), setup.data.join("launcher.log")] {
+            assert!(read.iter().any(|p| same_path(p, &must)), "the scan did not read {}", must.display());
+        }
         found
+    }
+
+    /// Closes the windows of the tool a test opened when dropped, also when an assertion fails first.
+    struct CloseTargets;
+
+    impl Drop for CloseTargets {
+        fn drop(&mut self) {
+            close_targets();
+        }
+    }
+
+    /// The screen's pixels in this rectangle (screen coordinates), as 32-bit pixels.
+    fn screen_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+        assert!(w > 0 && h > 0, "an empty rectangle: {w} x {h}");
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap.
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp.into());
+            let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY);
+            GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+        buf
+    }
+
+    /// [`screen_pixels`] once two captures 150 ms apart agree.
+    fn settled_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+        let mut last = screen_pixels(x, y, w, h);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(150));
+            let now = screen_pixels(x, y, w, h);
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the input row did not settle");
+    }
+
+    /// How many different colours these pixels hold.
+    fn colours(pixels: &[u8]) -> usize {
+        let mut seen: Vec<&[u8]> = pixels.chunks(4).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
     }
 
     /// K-12 and amendment 4: `hello` copied by a program and the window summoned within a second shows it as the
@@ -3611,7 +3688,9 @@ mod attached_content {
     }
 
     /// K-12: with the chip, a name typed finds the entry and Enter opens it; Backspace in typed text removes a
-    /// character and keeps the chip; on an empty box it removes the chip, and the view is the one without it.
+    /// character and keeps the chip; on an empty box it removes the chip, and the view is the one without it. The
+    /// chip is drawn: where it is, right of the caret's place in the plain box, the row is not plain background
+    /// while it is attached, and is after Backspace.
     #[test]
     fn k12_names_backspace_and_the_areas() {
         let _one = serial();
@@ -3624,13 +3703,23 @@ mod attached_content {
         let l = start(&setup);
         // The build marker is checked above, before the editor probe's click or any other input.
         let _desk = Desk::new();
+        let _tool = CloseTargets;
         let base = summon_settled(&l);
         assert_eq!(base.attached, None);
+        let plain_box = rect_of(l.edit());
         hide(&l);
         let copier = Copier::new();
         copier.copy("hello");
         let s = summon_settled(&l);
         assert_eq!(without_age(&s), Some(text_line("hello")), "K-12: the chip");
+        let chip_box = rect_of(l.edit());
+        // SAFETY: plain query on the launcher's window.
+        let caret = 12 * unsafe { GetDpiForWindow(l.hwnd) } as i32 / 96;
+        let (x, y) = (plain_box.left + caret, chip_box.top + 2);
+        let (w, h) = (chip_box.left - 2 - x, chip_box.bottom - 2 - y);
+        assert!(w > 4 && h > 4, "the box moved right of the chip: {plain_box:?} → {chip_box:?}");
+        let with_chip = settled_pixels(x, y, w, h);
+        assert!(colours(&with_chip) > 1, "K-12: the chip is drawn left of the box");
         let s = l.search("tool");
         assert!(s.names().first().is_some_and(|n| n.starts_with("tool")), "K-12: the name is found: {:?}", s.names());
         press(VK_BACK);
@@ -3643,6 +3732,12 @@ mod attached_content {
         press(VK_BACK);
         let s = l.wait_shown("K-12: Backspace on the empty box removes the chip", |s| s.attached.is_none());
         assert_eq!(view(&s), view(&base), "K-12: the view without the chip");
+        assert!(wait_until(WAIT, || rect_of(l.edit()) == plain_box), "the box is back where it was: {:?}", rect_of(l.edit()));
+        let plain = settled_pixels(x, y, w, h);
+        let background = screen_pixels(plain_box.right - caret, y, 1, 1);
+        assert_eq!(colours(&plain), 1, "K-12: no chip drawn after Backspace");
+        assert_eq!(&plain[..4], &background[..], "K-12: the row there is its plain background");
+        assert_ne!(with_chip, plain);
         hide(&l);
         copier.copy("hello again");
         let s = summon_settled(&l);
@@ -3650,7 +3745,6 @@ mod attached_content {
         l.search("tool");
         press(VK_RETURN);
         assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "K-12: the entry opens with the chip shown");
-        close_targets();
         l.wait_hidden("hidden by the launch");
     }
 
@@ -3745,6 +3839,8 @@ mod attached_content {
         assert_eq!(s.attached, None, "K-15: not brought in");
         hide(&l);
         assert!(!l.log_text().contains("Pa55"), "K-15: the log");
+        // Ended, so every file it wrote is complete and can be read.
+        l.quit();
         assert_eq!(traces(&setup, "Pa55"), Vec::<String>::new(), "K-15: files holding the text");
     }
 
@@ -3764,11 +3860,14 @@ mod attached_content {
         assert_eq!(s.attached, None, "K-15: not brought in");
         hide(&l);
         assert!(!l.log_text().contains("Pa55"), "K-15: the log");
+        // Ended, so every file it wrote is complete and can be read.
+        l.quit();
         assert_eq!(traces(&setup, "Pa55"), Vec::<String>::new(), "K-15: files holding the text");
     }
 
     /// K-16: 仅复制 of the history's `old`, then a summon at once: the take is this program's and is not brought in.
-    /// `old` itself was copied past the limit before, so only the take could be.
+    /// `old` and then `other` were copied past the limit before, so only the take could be; the clipboard holds
+    /// `other` until the take puts `old` there, so a take that did nothing fails the test.
     #[test]
     fn k16_copy_only_is_not_brought_in() {
         let _one = serial();
@@ -3779,12 +3878,19 @@ mod attached_content {
         let _desk = Desk::new();
         let copier = Copier::new();
         copier.copy("old");
+        copier.copy("other");
         std::thread::sleep(Duration::from_millis(3200));
         l.history();
-        l.wait("the history's row", |s| s.hrows.len() == 1 && s.hselected.is_some());
+        let s = l.wait("the history's rows", |s| s.hrows.len() == 2 && s.hselected == Some(0));
+        assert_eq!(s.hrows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["other", "old"]);
+        assert_eq!(clipboard_text().as_deref(), Some("other"));
+        press(VK_DOWN);
+        l.wait("old highlighted", |s| s.hselected == Some(1));
+        let before = clipboard_seq();
         chord(VK_SHIFT, VK_RETURN);
         l.wait_hidden("K-16: the take hides the history");
-        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("old")), "K-16: old on the clipboard");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("old")), "K-16: the take put old on the clipboard");
+        assert_ne!(clipboard_seq(), before, "K-16: the take wrote");
         let s = summon_settled(&l);
         assert_eq!(s.attached, None, "K-16: the take is not brought in");
     }
