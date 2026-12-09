@@ -3576,16 +3576,34 @@ mod attached_content {
         found
     }
 
-    /// Closes the windows of the tool a test opened when dropped, also when an assertion fails first.
+    /// Closes the windows of the tool a test opened when dropped, also when an assertion fails first. The tool
+    /// writes its record before its window appears, so the guard looks again for up to two seconds: it stops once
+    /// it has closed a window and none is left, and otherwise when the two seconds are up.
     struct CloseTargets;
 
     impl Drop for CloseTargets {
         fn drop(&mut self) {
-            close_targets();
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut closed = false;
+            loop {
+                let open: Vec<_> = windows_of("FtProbe", "ft-probe target").into_iter().filter(|&h| driven(h)).collect();
+                if open.is_empty() && closed {
+                    return;
+                }
+                for &h in &open {
+                    close(h);
+                }
+                closed |= !open.is_empty();
+                if Instant::now() >= end {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
-    /// The screen's pixels in this rectangle (screen coordinates), as 32-bit pixels.
+    /// The screen's pixels in this rectangle (screen coordinates), as 32-bit pixels. A capture that fails panics
+    /// saying so, never with pixels that are not the screen's.
     fn screen_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
         use ft_launcher_win::windows::Win32::Graphics::Gdi::{
             BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
@@ -3605,19 +3623,33 @@ mod attached_content {
             ..Default::default()
         };
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap.
-        unsafe {
+        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap, which is
+        // out of its device context when its bits are read, as `GetDIBits` requires.
+        let (made, copied, lines) = unsafe {
             let screen = GetDC(None);
             let mem = CreateCompatibleDC(Some(screen));
             let bmp = CreateCompatibleBitmap(screen, w, h);
-            let old = SelectObject(mem, bmp.into());
-            let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY);
-            GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem);
+            let made = !screen.is_invalid() && !mem.is_invalid() && !bmp.is_invalid();
+            let mut copied = false;
+            let mut lines = 0;
+            if made {
+                let old = SelectObject(mem, bmp.into());
+                copied = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok();
+                SelectObject(mem, old);
+                lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+            }
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+            }
+            if !mem.is_invalid() {
+                let _ = DeleteDC(mem);
+            }
             ReleaseDC(None, screen);
-        }
+            (made, copied, lines)
+        };
+        assert!(made, "the screen capture failed: no device context or bitmap for {w} x {h}");
+        assert!(copied, "the screen capture failed: BitBlt of {w} x {h} at ({x}, {y})");
+        assert_eq!(lines, h, "the screen capture failed: GetDIBits read {lines} of {h} lines");
         buf
     }
 
