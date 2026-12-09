@@ -15,6 +15,7 @@ use ft_clip_core::capture::{Decision, Skip, EXCLUDE_FROM_MONITOR};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_win::engine::{Event, UpdateOutcome, WriteOutcome};
 use ft_clip_win::tap::{Brought, Offered, Tap};
+use ft_clip_win::{IoHooks, WriteFault};
 use kit::clip::{self, cf, Fmt};
 use kit::*;
 use windows::core::w;
@@ -24,7 +25,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, RegisterClassExW,
-    HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_QUIT, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSEXW,
+    HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_QUIT, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
+    WNDCLASSEXW,
 };
 
 /// Bring-in at its default limit.
@@ -387,6 +389,56 @@ isolated! {
         k.engine().catch_up();
         assert!(matches!(k.update(n), UpdateOutcome::Decided(Decision::Added(_))));
         assert!(taken(&tap).is_none());
+    }
+
+    /// A copy handled by a catch-up before its update message waits for it, and the message gives it its time. The
+    /// listener is removed, so the message is posted here as the system would post it.
+    fn a_copy_handled_before_its_update_message_takes_the_messages_time() {
+        let tap = tap_with(Some(LIMIT));
+        let mut k = Kit::with_tap(ClipSettings::default(), tap.clone());
+        k.engine().test_unlisten();
+        let _ = k.engine().settings();
+        let n = k.writer.text("caught up");
+        k.engine().catch_up();
+        assert!(matches!(k.update(n), UpdateOutcome::Decided(Decision::Added(_))));
+        k.settle(100);
+        assert!(taken(&tap).is_none(), "no time before its message");
+        let before = tick();
+        assert!(k.engine().test_post(WM_CLIPBOARDUPDATE, 0));
+        let o = offered(&tap).expect("the message gives the copy its time");
+        assert_eq!(o.content, Brought::Text("caught up".into()));
+        assert!(o.age_ms <= tick().wrapping_sub(before), "timed by the message, not the catch-up: {} ms", o.age_ms);
+    }
+
+    /// A take whose `EmptyClipboard` fails while a record-on read waits: the copy read before the write is still the
+    /// clipboard's, and the tap gets it. Timing as `clip_thread`'s `a_take_does_not_hide_a_copy_whose_read_is_waiting`:
+    /// the take's attempt comes before the read's.
+    fn a_take_that_empties_nothing_hands_the_tap_the_copy_read_first() {
+        let fault = WriteFault::default();
+        let tap = tap_with(Some(LIMIT));
+        let hooks = IoHooks { write_fault: Some(fault.clone()), ..IoHooks::default() };
+        let mut k = Kit::with_all(ClipSettings::default(), hooks, Some(tap.clone()));
+        k.copy_text("item");
+        k.copy_text("other");
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("other"));
+        let pending = k.writer.put_then_hold(vec![Fmt::Text("pending".into())], 345);
+        std::thread::sleep(Duration::from_millis(60));
+        fault.fail_next_empty();
+        let r = k.engine().take(k.id("item"), TakeMode::CopyOnly);
+        assert!(matches!(r.write, Some(WriteOutcome::Busy)), "the write changed nothing: {r:?}");
+        assert!(matches!(k.update(pending), UpdateOutcome::Decided(Decision::Added(_))), "recorded");
+        assert_eq!(clip::reading(clip::text).as_deref(), Some("pending"));
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("pending"), "the copy read first is the tap's");
+    }
+
+    /// Once the clipboard thread's window is gone the tap posts its limit changes nowhere.
+    fn the_tap_forgets_the_clipboard_threads_window_when_it_stops() {
+        let tap = tap_with(Some(LIMIT));
+        let mut k = Kit::with_tap(ClipSettings::default(), tap.clone());
+        assert!(tap.listening());
+        k.stop();
+        assert!(!tap.listening(), "the handle is cleared with the window");
+        tap.want(None);
     }
 
     /// The copy is dropped once older than the limit, with no summon: a longer limit afterwards does not bring it

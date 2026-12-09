@@ -134,6 +134,11 @@ impl WriteFault {
         }
     }
 
+    /// The next write finds `EmptyClipboard` failing: it changes nothing (`NotEmptied`).
+    pub fn fail_next_empty(&self) {
+        self.fail_next_at(EMPTY);
+    }
+
     /// Whether format number `at` of the current write is to fail; a fault is used once.
     fn hit(&self, at: usize) -> bool {
         match self.0.lock() {
@@ -153,6 +158,9 @@ impl WriteFault {
     }
 }
 
+/// The place of a fault on `EmptyClipboard` itself, before any format.
+const EMPTY: usize = usize::MAX;
+
 /// What [`put`] did on the open clipboard.
 pub(crate) enum Put {
     /// `EmptyClipboard` failed: nothing was changed.
@@ -166,8 +174,9 @@ pub(crate) enum Put {
 
 /// Empties the open clipboard and sets every prepared format, in order.
 pub(crate) fn put(prepared: Prepared, fault: Option<&WriteFault>) -> Put {
-    // SAFETY: the clipboard is open on this thread (the caller's state).
-    if unsafe { EmptyClipboard() }.is_err() {
+    // SAFETY: the clipboard is open on this thread (the caller's state). With no fault, as in a normal build,
+    // `EmptyClipboard` alone decides.
+    if fault.is_some_and(|f| f.hit(EMPTY)) || unsafe { EmptyClipboard() }.is_err() {
         fault.inspect(|f| f.done());
         return Put::NotEmptied;
     }

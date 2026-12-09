@@ -138,7 +138,8 @@ impl Kit {
         Kit::with_all(settings, IoHooks::default(), Some(tap))
     }
 
-    fn with_all(settings: ClipSettings, more: IoHooks, tap: Option<Arc<Tap>>) -> Kit {
+    /// The engine with these hooks and 03's `tap`, if any.
+    pub fn with_all(settings: ClipSettings, more: IoHooks, tap: Option<Arc<Tap>>) -> Kit {
         assert!(station::on_private() || station::join_thread(), "the kit runs on the private desktop");
         let data = TempDir::new("data");
         let clock = Arc::new(AtomicI64::new(T0.0));
