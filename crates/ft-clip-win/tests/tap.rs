@@ -57,6 +57,20 @@ fn taken(t: &Tap) -> Option<Offered> {
     t.take(tick())
 }
 
+/// The offer a copy just handled gives, waited for: the io thread hands the tap its read after `CloseClipboard`,
+/// which can come after the update's outcome reaches the test. A take with nothing kept yet changes nothing. `None`
+/// only when nothing is offered within [`PATIENCE`].
+fn offered(t: &Tap) -> Option<Offered> {
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let o = taken(t);
+        if o.is_some() || Instant::now() >= end {
+            return o;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn text_of(o: Option<Offered>) -> Option<String> {
     match o.map(|o| o.content) {
         Some(Brought::Text(s)) => Some(s),
@@ -238,8 +252,8 @@ isolated! {
         tap.want(Some(LIMIT));
         let n = delayed.put("brought by tap");
         assert_eq!(k.update(n), UpdateOutcome::Skipped(Skip::Off));
-        until("the tap's read", || RENDERS.load(Ordering::SeqCst) == 1);
-        assert_eq!(text_of(taken(&tap)).as_deref(), Some("brought by tap"));
+        // The render comes before the read ends and the tap is handed the text: wait for the offer itself.
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("brought by tap"));
         k.settle(200);
         assert_eq!(RENDERS.load(Ordering::SeqCst), 1, "read once");
         assert!(updates(&k.seen).iter().all(|(_, o)| *o == UpdateOutcome::Skipped(Skip::Off)), "the stream is main's: {:?}", k.seen);
@@ -254,14 +268,14 @@ isolated! {
         let mut k = Kit::with_tap(ClipSettings::default(), tap.clone());
         let before = tick();
         assert!(matches!(k.copy_text("hello tap"), UpdateOutcome::Decided(Decision::Added(_))));
-        let o = taken(&tap).expect("the copy is offered");
+        let o = offered(&tap).expect("the copy is offered");
         assert!(o.age_ms <= tick().wrapping_sub(before), "never older than the copy: {} ms", o.age_ms);
         assert_eq!(o.content, Brought::Text("hello tap".into()));
         assert!(taken(&tap).is_none(), "brought in once");
 
         let paths = ["C:\\a dir\\one.txt", "C:\\b\\two.txt"];
         k.copy_files("two files", &paths);
-        assert_eq!(taken(&tap).map(|o| o.content), Some(Brought::Files(strings(&paths))));
+        assert_eq!(offered(&tap).map(|o| o.content), Some(Brought::Files(strings(&paths))));
 
         assert!(matches!(k.copy_image("a picture", &picture(1, 4, 4)), UpdateOutcome::Decided(Decision::Added(_))));
         assert!(taken(&tap).is_none(), "a picture is never brought in");
@@ -300,7 +314,7 @@ isolated! {
         k.copy_text("item");
         k.copy_text("other");
         k.settings(|s| s.record = false).unwrap();
-        assert_eq!(text_of(taken(&tap)).as_deref(), Some("other"));
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("other"));
         let pending = delayed.put_then_hold("pending", 345);
         std::thread::sleep(Duration::from_millis(60));
         let r = k.engine().take(k.id("item"), TakeMode::CopyOnly);
@@ -331,7 +345,7 @@ isolated! {
         };
         let tap = tap_with(Some(LIMIT));
         let with_tap = run(Some(tap.clone()));
-        assert_eq!(text_of(taken(&tap)).as_deref(), Some("second"));
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("second"));
         let without = run(None);
         assert_eq!(with_tap, without);
         assert!(with_tap.iter().all(|(_, o)| *o == UpdateOutcome::Skipped(Skip::Off)), "{with_tap:?}");
@@ -360,7 +374,7 @@ isolated! {
         std::thread::sleep(Duration::from_millis(100));
         k.settings(|s| s.record = false).unwrap();
         assert_eq!(k.update(n), UpdateOutcome::Decided(Decision::Skipped(Skip::Off)), "as on main");
-        assert_eq!(text_of(taken(&tap)).as_deref(), Some("in flight"));
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("in flight"));
     }
 
     /// A copy whose update message never came (found by a catch-up) has no time: it is recorded, never brought in.
@@ -386,7 +400,7 @@ isolated! {
         assert!(taken(&tap).is_none(), "dropped by the expiry timer");
         k.copy_text("kept");
         std::thread::sleep(Duration::from_millis(700));
-        assert_eq!(text_of(taken(&tap)).as_deref(), Some("kept"));
+        assert_eq!(text_of(offered(&tap)).as_deref(), Some("kept"));
     }
 
     /// A shorter limit drops at once what it makes too old; a longer one afterwards does not bring it back.
