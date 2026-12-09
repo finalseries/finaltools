@@ -1640,6 +1640,7 @@ mod history {
             std::fs::write(f, b"after a history hide").unwrap();
         }
         setup.write_user_data(&user_with(&[(&files[0], false), (&files[1], false)]));
+        setup.write_actions_json(r#"{ "v": 1, "data": { "bring_in_seconds": 0 } }"#);
         let l = start(&setup);
         copy_all(&twelve_texts().iter().map(|t| t.as_str()).collect::<Vec<_>>());
         l.summon();
