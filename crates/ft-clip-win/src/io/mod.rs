@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
-pub(crate) use read::{Captured, Origin};
+pub(crate) use read::{capture_for_tap, Captured, Origin};
 use read::{cf, ReadResult};
 pub(crate) use write::{RenderSource, WriteContent};
 pub use write::WriteFault;

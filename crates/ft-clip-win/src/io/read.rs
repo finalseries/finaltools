@@ -99,6 +99,29 @@ pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
     ReadResult::Captured(Captured { content, origin: Origin::Foreground(foreground_pid()) })
 }
 
+/// Reads the open clipboard through stages ② to ④ for 03's tap alone (recording off, or a paste of files): what
+/// [`capture`] would capture when it is text or a file list, and nothing else. No picture is read and no source is
+/// looked up: `classify` gives a file list or non-blank text precedence over a bitmap, so leaving the bitmap out
+/// of the shape changes no text or files answer.
+pub(crate) fn capture_for_tap(settings: &ClipSettings) -> Option<Content> {
+    let live = Live::list();
+    if sensitive(&live) {
+        return None;
+    }
+    let text = live.handle(cf::UNICODETEXT).and_then(|h| {
+        // SAFETY: a clipboard block while the clipboard is open.
+        let l = unsafe { Locked::new(h) }?;
+        Some(TextShape::of(l.units_to_nul()))
+    });
+    let shape = Shape { file_paths: live.file_count(), bitmap: None, text };
+    let kind = classify(&shape).ok()?;
+    if !within_limit(kind, shape_amount(&shape, kind), settings) {
+        return None;
+    }
+    let content = live.read_kind(kind, Picture::None, settings.image_limit)?;
+    within_limit(kind, content.measure().amount(), settings).then_some(content)
+}
+
 /// The process of the window in the foreground, if any.
 fn foreground_pid() -> Option<u32> {
     // SAFETY: plain queries; a null window is checked before it is used.
