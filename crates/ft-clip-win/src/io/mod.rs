@@ -620,13 +620,18 @@ impl IoWindow {
         }
     }
 
-    /// The expiry timer of what the tap keeps: due in `ms`, or not needed (then stopped).
+    /// The expiry timer of what the tap keeps: due in `ms`, or not needed (then stopped). A timer that cannot be
+    /// armed ends the tap's copy at once.
     fn arm_tap(&self, ms: Option<u32>) {
         match ms {
-            // SAFETY: a timer of this thread's window, delivered as WM_TIMER.
-            Some(ms) => unsafe {
-                SetTimer(Some(self.hwnd), TIMER_TAP, ms.max(1), None);
-            },
+            Some(ms) => {
+                // SAFETY: a timer of this thread's window, delivered as WM_TIMER.
+                if unsafe { SetTimer(Some(self.hwnd), TIMER_TAP, ms.max(1), None) } == 0 {
+                    if let Some(tap) = self.tap() {
+                        tap.unscheduled();
+                    }
+                }
+            }
             None => self.kill_timer(TIMER_TAP),
         }
     }

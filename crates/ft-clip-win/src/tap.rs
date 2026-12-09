@@ -21,8 +21,9 @@
 //!
 //! **The end.** A mark that is not over always has its end scheduled: the clipboard thread's expiry timer is armed
 //! for its time plus the limit, whether or not it still holds content, and when that passes the mark is over for
-//! good. Bring-in switched off, or a limit change while a read is handed over, makes it over at once. So no mark can
-//! wait unseen for the tick count to come round again.
+//! good. Any change of the limit, bring-in switched off included, makes it over at once, as does a timer that could
+//! not be armed ([`Tap::unscheduled`]). So no mark can wait unseen for the tick count to come round again, and no
+//! limit can make a copy eligible again.
 
 use std::fmt;
 use std::hash::{BuildHasher, Hash, RandomState};
@@ -119,7 +120,8 @@ struct Mark {
     seq: u32,
     when: When,
     digest: u64,
-    /// Brought in, older than the limit, never timed, or bring-in switched off since: never offered again.
+    /// Brought in, older than the limit, never timed, the limit changed since, or its end could not be scheduled:
+    /// never offered again.
     over: bool,
     /// An owned update of another number came since: no later update continues this copy.
     superseded: bool,
@@ -163,9 +165,9 @@ fn age(now: Tick, at: Tick) -> i32 {
 }
 
 impl Tap {
-    /// Sets the bring-in limit; `None` is off. Off makes the mark over and drops its content, and keeps the mark,
-    /// so a copy brought in before is not brought in again after bring-in is switched on. A shorter limit takes
-    /// effect at once.
+    /// Sets the bring-in limit; `None` is off. Any change of the limit, off included, makes the mark over and drops
+    /// its content, and keeps the mark, so a copy brought in before is not brought in again; the copy made just
+    /// before the change is never brought in. A want of the limit already in force changes nothing.
     pub fn want(&self, limit: Option<Duration>) {
         let ms = limit.map_or(0, |d| d.as_millis().clamp(1, i32::MAX as u128) as u32);
         {
@@ -173,8 +175,8 @@ impl Tap {
             let mut s = self.lock();
             if self.limit_ms.swap(ms, Ordering::SeqCst) != ms {
                 s.generation = s.generation.wrapping_add(1);
-            }
-            if ms == 0 {
+                // No limit decides for a copy read under another: neither a longer one, which could make a copy
+                // the old one ended eligible again, nor a shorter one.
                 if let Some(m) = s.mark.as_mut() {
                     m.over = true;
                     m.content = None;
@@ -300,6 +302,15 @@ impl Tap {
         m.content = Some(brought);
         m.over |= !unchanged;
         keep_or_drop(m, now, limit)
+    }
+
+    /// The expiry timer could not be armed for the end [`Tap::put`] or [`Tap::expire`] asked for: the mark is over
+    /// at once and its content gone, since nothing would end it.
+    pub(crate) fn unscheduled(&self) {
+        if let Some(m) = self.lock().mark.as_mut() {
+            m.over = true;
+            m.content = None;
+        }
     }
 
     /// Makes the mark over once its time plus the limit has passed; returns the milliseconds until that is due,
