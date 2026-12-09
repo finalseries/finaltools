@@ -258,6 +258,16 @@ impl fmt::Debug for Attachment {
     }
 }
 
+/// The paths a paste key found on the clipboard (03's REQ-328). `Debug` shows the count, never a path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PastedPaths(pub Vec<String>);
+
+impl fmt::Debug for PastedPaths {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PastedPaths({})", self.0.len())
+    }
+}
+
 /// The last copy, as the window took it at a summon: what was copied and how long before the summon.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Copied {
@@ -308,7 +318,7 @@ pub enum Event {
     /// said so (03's REQ-325). Any other event next drops it.
     LastCopy(Copied),
     /// A paste key in the box found files on the clipboard: they become what is attached (03's REQ-328).
-    Pasted(Vec<String>),
+    Pasted(PastedPaths),
     HotkeyRegistered { ok: bool },
     TextChanged(String),
     /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54). Its time is
@@ -583,7 +593,7 @@ impl Session {
             Event::SecondInstance { at } => self.summon(now_ms, at, offered, &mut out),
             // Handled above.
             Event::LastCopy(_) => {}
-            Event::Pasted(paths) => {
+            Event::Pasted(PastedPaths(paths)) => {
                 if self.visible && !paths.is_empty() {
                     self.attached = Some(Attachment::Files(paths));
                     self.refresh(&mut out);

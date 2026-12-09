@@ -13,7 +13,7 @@ use ft_launcher_core::persist::encode_user_data;
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionSettings, Attachment, Command, Copied, Effect, Event, Failure, Key, LaunchOutcome, LaunchRequest,
-    Line, Notice, Pick, Section, Session, Status,
+    Line, Notice, PastedPaths, Pick, Section, Session, Status,
 };
 use ft_launcher_core::settings::{InputRetention, Settings};
 use ft_launcher_core::user::UserData;
@@ -331,7 +331,7 @@ fn session_new_never_attaches() {
 fn pasted_files_replace_the_attachment() {
     let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
     h.summon_after_copy("hello", 100);
-    h.ev(Event::Pasted(vec![r"D:\工程 A&B".into(), r"D:\b.txt".into()]));
+    h.ev(Event::Pasted(PastedPaths(vec![r"D:\工程 A&B".into(), r"D:\b.txt".into()])));
     let files = h.s.attachment().and_then(|a| a.files()).map(<[String]>::to_vec);
     assert_eq!(files, Some(vec![r"D:\工程 A&B".to_string(), r"D:\b.txt".to_string()]));
     assert_eq!(h.s.view().lines, [Line::Status(Status::NoActions)]);
@@ -343,7 +343,7 @@ fn pasted_files_replace_the_attachment() {
 fn attached_files_show_no_actions_before_pr5() {
     let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
     h.summon_with(None);
-    h.ev(Event::Pasted(vec![r"D:\a".into()]));
+    h.ev(Event::Pasted(PastedPaths(vec![r"D:\a".into()])));
     assert_eq!(h.s.view().lines, [Line::Status(Status::NoActions)]);
     h.type_text("readme");
     assert_eq!(h.picks(), ["readme.txt"]);
@@ -376,7 +376,7 @@ fn the_confirm_step_with_an_attachment() {
     assert_eq!(h.picks(), ["重启"]);
     h.ev(Event::RowClicked(0));
     assert!(h.s.confirm().is_some());
-    let fx = h.ev(Event::Pasted(vec![r"D:\a".into()]));
+    let fx = h.ev(Event::Pasted(PastedPaths(vec![r"D:\a".into()])));
     assert!(h.s.confirm().is_none());
     assert!(fx.iter().all(|e| !matches!(e, Effect::Run { .. })));
     assert!(h.s.attachment().and_then(|a| a.files()).is_some());
@@ -480,6 +480,10 @@ fn chip_label_is_one_line() {
 #[test]
 fn debug_prints_no_content() {
     let c = copied("secret-ish", 7);
-    let printed = format!("{c:?} {:?} {:?}", c.content, Attachment::Files(vec![r"D:\secret-ish".into()]));
+    let pasted = Event::Pasted(PastedPaths(vec![r"D:\secret-ish".into(), r"D:".into()]));
+    let brought = Event::LastCopy(copied("secret-ish", 7));
+    let printed =
+        format!("{c:?} {:?} {:?} {pasted:?} {brought:?}", c.content, Attachment::Files(vec![r"D:\secret-ish".into()]));
     assert!(!printed.contains("secret-ish"), "{printed}");
+    assert!(printed.contains("PastedPaths(2)"), "{printed}");
 }

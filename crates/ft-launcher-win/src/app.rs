@@ -29,7 +29,7 @@ use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput,
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
-    LaunchOutcome, Line, MenuItem, Notice, Power, Section, Session, Spot, Status, SummonGate, WindowItem,
+    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Power, Section, Session, Spot, Status, SummonGate, WindowItem,
 };
 use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
@@ -60,11 +60,12 @@ use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
 use crate::live::{
-    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, PasteMailbox, SettingsFileWatch, SettingsLink,
+    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink,
     WM_ACTION_SETTINGS, WM_CLIP_SETTINGS, WM_SETTINGS,
 };
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
+use crate::paste_slot::PasteSlot;
 use crate::render::{Chip, Marked, Renderer, Scene, SceneLine, CHIP_PAD, FONT, ICON_DIP};
 use crate::sources::SourceDirs;
 use crate::storage::{Flusher, Store};
@@ -194,11 +195,9 @@ struct App {
     acted: ActionMailbox,
     /// What 03 may bring in from the last copy; the clipboard thread fills it (03's REQ-325).
     tap: Arc<Tap>,
-    /// The paste key awaiting its reader: its ticket and the clipboard's number at the key. A hide or the next paste
-    /// key replaces it, so a late answer is dropped unread.
-    paste: Option<(u64, u32)>,
-    paste_tickets: u64,
-    pasted: PasteMailbox,
+    /// The paste key's request for the files on the clipboard and its one reader (03's REQ-328). A hide or the next
+    /// paste key ends the request, so a late answer is dropped unread.
+    paste: PasteSlot,
     /// The chip label the input box was last laid out for.
     chip_laid: Option<String>,
     /// Test builds only: the age the tap gave the attached copy at its summon.
@@ -429,9 +428,7 @@ pub fn run(opts: Options) -> i32 {
         system,
         acted: ActionMailbox::default(),
         tap,
-        paste: None,
-        paste_tickets: 0,
-        pasted: PasteMailbox::default(),
+        paste: PasteSlot::default(),
         chip_laid: None,
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
@@ -1029,47 +1026,43 @@ fn bring_in_then(event: Event) {
     dispatch(event);
 }
 
-/// A paste key with files on the clipboard (03's REQ-328): a reader thread reads them through 02's stages ② to ④,
-/// for the clipboard number seen now, and its answer comes back as `WM_PASTED`. The window never waits.
+/// A paste key with files on the clipboard (03's REQ-328): the request for the clipboard number seen now. When no
+/// reader is out, one starts and reads through 02's stages ② to ④; its answer comes back as `WM_PASTED`. A reader
+/// already out serves this request when its read ends. The window never waits.
 fn start_paste() {
     let number = tap::clipboard_number();
-    let Some((ticket, settings, mailbox)) = with(|a| {
-        a.paste_tickets += 1;
-        a.paste = Some((a.paste_tickets, number));
-        (a.paste_tickets, a.clip, a.pasted.clone())
-    }) else {
-        return;
-    };
+    let Some((slot, settings)) = with(|a| (a.paste.clone(), a.clip)) else { return };
+    let Some(first) = slot.want(number) else { return };
     let hwnd = handles().hwnd.0 as isize;
+    let reader = slot.clone();
     let spawned = std::thread::Builder::new().name("paste".into()).spawn(move || {
-        let files = tap::read_files_for_paste(&settings, number);
-        if !mailbox.deliver(hwnd, WM_PASTED, ticket, files) {
-            log("paste: answer queued; its message could not be posted");
+        if reader.serve(first, |n| tap::read_files_for_paste(&settings, n)) && !post_to(hwnd, WM_PASTED) {
+            log("paste: answer kept; its message could not be posted");
         }
     });
     if spawned.is_err() {
+        slot.abandon();
         log("paste: the reader could not be started");
     }
 }
 
-/// The paste readers' answers: only the one for the paste key still awaited attaches, and only while the launcher
-/// shows. Nothing of the paths is logged.
+fn post_to(hwnd: isize, msg: u32) -> bool {
+    // SAFETY: posting to a window of this process.
+    unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+/// The paste reader's answer: it attaches only while the launcher shows; taking it ends the request either way.
+/// Nothing of the paths is logged.
 fn pasted() {
-    let Some(answers) = with(|a| a.pasted.drain()) else { return };
-    for (ticket, files) in answers {
-        let awaited = with(|a| {
-            let awaited = a.paste.is_some_and(|(t, _)| t == ticket);
-            if awaited {
-                a.paste = None;
-            }
-            awaited && a.surface.shown() == Some(Mode::Launcher) && a.session.visible()
-        })
-        .unwrap_or(false);
-        if let (true, Some(paths)) = (awaited, files) {
-            #[cfg(feature = "desktop-tests")]
-            with(|a| a.brought_age = None);
-            dispatch(Event::Pasted(paths));
-        }
+    let files = with(|a| {
+        let shows = a.surface.shown() == Some(Mode::Launcher) && a.session.visible();
+        a.paste.take().filter(|_| shows)
+    })
+    .flatten();
+    if let Some(paths) = files {
+        #[cfg(feature = "desktop-tests")]
+        with(|a| a.brought_age = None);
+        dispatch(Event::Pasted(PastedPaths(paths)));
     }
 }
 
@@ -1142,8 +1135,8 @@ fn apply(effect: Effect) {
         }
         Effect::Hide { restore_previous } => {
             with(|a| {
-                // A paste key's answer that comes after the hide is dropped unread.
-                a.paste = None;
+                // A paste key's answer that comes after the hide is dropped unread, and none waits.
+                a.paste.end();
                 a.indexer.send(ToIndexer::Shown(false));
                 // The hide forgets the origin; an action run right after keeps it (REQ-306).
                 a.hidden_origin = a.surface.origin();
@@ -2572,9 +2565,13 @@ fn pre_translate(msg: &MSG) -> bool {
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
     let (shift, ctrl, alt) = (key_down(VK_SHIFT.0), key_down(VK_CONTROL.0), key_down(VK_MENU.0));
     // 03's REQ-328: a paste key with files on the clipboard attaches them; anything else is the box's, as before.
-    if paste_key(msg.message, msg.wParam.0, shift, ctrl, alt) && tap::offers_files() {
-        start_paste();
-        return true;
+    // During a composition the input method has the key, untouched. A paste key ends a paste read still out.
+    if paste_key(msg.message, msg.wParam.0, shift, ctrl, alt, || composing(h.edit)) {
+        if tap::offers_files() {
+            start_paste();
+            return true;
+        }
+        with(|a| a.paste.end());
     }
     if msg.message == WM_KEYDOWN && vk == VK_BACK {
         // 03's REQ-330: on an empty box, a fresh Backspace removes what is attached; otherwise the box has it.
@@ -2625,13 +2622,15 @@ fn pre_translate(msg: &MSG) -> bool {
 
 /// Whether a message is a paste key in the box: Ctrl+V, as the character it becomes, or Shift+Insert. The box's
 /// menu 粘贴 and a `WM_PASTE` from elsewhere paste text only, as before (the operator's item 8).
-fn paste_key(message: u32, wparam: usize, shift: bool, ctrl: bool, alt: bool) -> bool {
+fn paste_key(message: u32, wparam: usize, shift: bool, ctrl: bool, alt: bool, composing: impl FnOnce() -> bool) -> bool {
     const CTRL_V: usize = 0x16;
-    match message {
+    let key = match message {
         WM_CHAR => wparam == CTRL_V,
         WM_KEYDOWN => wparam == usize::from(VK_INSERT.0) && shift && !ctrl && !alt,
         _ => false,
-    }
+    };
+    // During a composition the input method has the key (01's REQ-54); asked only for a paste key.
+    key && !composing()
 }
 
 /// Whether a Backspace removes what is attached instead of reaching the box: the box is empty, something is
@@ -3716,15 +3715,35 @@ mod tests {
     /// REQ-328: Ctrl+V (as the character it becomes) and Shift+Insert are paste keys; nothing else is.
     #[test]
     fn paste_keys_are_ctrl_v_and_shift_insert_only() {
+        let no = || false;
         let ins = usize::from(VK_INSERT.0);
-        assert!(paste_key(WM_CHAR, 0x16, false, true, false));
-        assert!(paste_key(WM_KEYDOWN, ins, true, false, false));
-        assert!(!paste_key(WM_KEYDOWN, ins, false, false, false), "Insert alone");
-        assert!(!paste_key(WM_KEYDOWN, ins, true, true, false), "Ctrl+Shift+Insert");
-        assert!(!paste_key(WM_KEYDOWN, ins, true, false, true), "Alt+Shift+Insert");
-        assert!(!paste_key(WM_CHAR, usize::from(b'v'), false, false, false));
-        assert!(!paste_key(WM_KEYDOWN, usize::from(b'V'), false, true, false), "the key-down: its character is the paste");
-        assert!(!paste_key(WM_PASTE, 0, false, false, false), "a WM_PASTE pastes text only");
+        assert!(paste_key(WM_CHAR, 0x16, false, true, false, no));
+        assert!(paste_key(WM_KEYDOWN, ins, true, false, false, no));
+        assert!(!paste_key(WM_KEYDOWN, ins, false, false, false, no), "Insert alone");
+        assert!(!paste_key(WM_KEYDOWN, ins, true, true, false, no), "Ctrl+Shift+Insert");
+        assert!(!paste_key(WM_KEYDOWN, ins, true, false, true, no), "Alt+Shift+Insert");
+        assert!(!paste_key(WM_CHAR, usize::from(b'v'), false, false, false, no));
+        assert!(!paste_key(WM_KEYDOWN, usize::from(b'V'), false, true, false, no), "the key-down: its character is the paste");
+        assert!(!paste_key(WM_PASTE, 0, false, false, false, no), "a WM_PASTE pastes text only");
+    }
+
+    /// 01's REQ-54 for 03's REQ-328: a paste key while an input method composes goes to the box untouched, as on
+    /// `main`; the composition is asked only for a paste key.
+    #[test]
+    fn a_paste_key_during_a_composition_is_the_input_methods() {
+        let ins = usize::from(VK_INSERT.0);
+        assert!(!paste_key(WM_CHAR, 0x16, false, true, false, || true));
+        assert!(!paste_key(WM_KEYDOWN, ins, true, false, false, || true));
+        assert!(paste_key(WM_KEYDOWN, ins, true, false, false, || false));
+        assert!(!paste_key(WM_CHAR, usize::from(b'a'), false, false, false, || panic!("asked for a key that is no paste key")));
+    }
+
+    /// SAFE-303: the chip, cut from what is attached, prints its label's length, never the label.
+    #[test]
+    fn the_chips_debug_names_no_content() {
+        let chip = Chip { label: "s3cret label".into(), left: 1.0, top: 2.0, width: 3.0, height: 4.0 };
+        let printed = format!("{chip:?}");
+        assert!(!printed.contains("s3cret") && printed.contains("label_chars: 12"), "{printed}");
     }
 
     /// REQ-330 and the operator's item 5: only a fresh, plain Backspace on an empty box with something attached.

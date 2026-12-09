@@ -114,8 +114,6 @@ pub struct Mailbox<T>(Arc<Mutex<VecDeque<(u64, T)>>>);
 pub type LaunchMailbox = Mailbox<LaunchOutcome>;
 /// Action outcomes.
 pub type ActionMailbox = Mailbox<ActionOutcome>;
-/// What a paste key's reader found: the paths of the files on the clipboard, or nothing to attach (03's REQ-328).
-pub type PasteMailbox = Mailbox<Option<Vec<String>>>;
 
 impl<T> Clone for Mailbox<T> {
     fn clone(&self) -> Self {

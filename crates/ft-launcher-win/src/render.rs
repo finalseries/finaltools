@@ -84,14 +84,27 @@ pub struct Scene {
     pub chip: Option<Chip>,
 }
 
-/// The chip as it is drawn: its label and the room it has, in DIP from the left of the input row.
-#[derive(Clone, Debug, PartialEq)]
+/// The chip as it is drawn: its label and the room it has, in DIP from the left of the input row. `Debug` shows the
+/// label's length, never the label: it is cut from what is attached (03's SAFE-303).
+#[derive(Clone, PartialEq)]
 pub struct Chip {
     pub label: String,
     pub left: f32,
     pub top: f32,
     pub width: f32,
     pub height: f32,
+}
+
+impl std::fmt::Debug for Chip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chip")
+            .field("label_chars", &self.label.chars().count())
+            .field("left", &self.left)
+            .field("top", &self.top)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
 }
 
 /// The chip's inner margin left and right of its label, in DIP.
