@@ -1020,6 +1020,8 @@ pub struct Setup {
     pub work_area: Option<(i32, i32)>,
     /// 默认取用动作 is 仅复制 (02's REQ-278, CP-06).
     pub copy_only: bool,
+    /// 记录剪贴板历史 is off (02's REQ-208; 03's REQ-327).
+    pub recording_off: bool,
 }
 
 impl Setup {
@@ -1045,6 +1047,7 @@ impl Setup {
             gate,
             work_area: None,
             copy_only: false,
+            recording_off: false,
         }
     }
 
@@ -1060,7 +1063,10 @@ impl Setup {
     /// `clipboard.json` with this history hotkey and every other setting at its default, written as the file's
     /// own JSON so the tests read the format from outside.
     pub fn write_clip_settings(&self, hk: Hotkey) {
-        let take = if self.copy_only { r#", "default_take": "CopyOnly""# } else { "" };
+        let mut take = if self.copy_only { r#", "default_take": "CopyOnly""# } else { "" }.to_string();
+        if self.recording_off {
+            take.push_str(r#", "record": false"#);
+        }
         let text = format!(
             r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": {}, "alt": {}, "shift": {}, "win": {}, "virtual_key": {} }}{take} }} }}"#,
             hk.ctrl, hk.alt, hk.shift, hk.win, hk.virtual_key
@@ -1200,6 +1206,21 @@ pub struct State {
     pub ran: Vec<String>,
     /// 03: the kind of every line of the view in order (`header`, `status`, `row` or `action`), from the first.
     pub lines: Vec<String>,
+    /// 03: what is attached, as the chip shows it.
+    pub attached: Option<AttachedLine>,
+}
+
+/// 03's attached content as the state file reports it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttachedLine {
+    /// `text` or `files`.
+    pub kind: String,
+    /// Characters of the text, or the number of files.
+    pub count: usize,
+    /// The chip's label.
+    pub label: String,
+    /// The age, in ms, the tap gave the copy at its summon; `None` for a paste.
+    pub age_ms: Option<u32>,
 }
 
 /// One action line as the state file reports it.
@@ -1296,6 +1317,14 @@ fn parse(text: &str) -> Option<State> {
                 s.step_shown = f.get(3) == Some(&"shown");
             }
             "ran" => s.ran.push(f[1..].join("\t")),
+            "attached" => {
+                s.attached = Some(AttachedLine {
+                    kind: f[1].to_string(),
+                    count: f[2].parse().unwrap_or(0),
+                    label: f[3].to_string(),
+                    age_ms: f.get(4).and_then(|a| a.parse().ok()),
+                });
+            }
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -2045,4 +2074,243 @@ pub fn wheel_at(x: i32, y: i32, notches: i32) {
     i.Anonymous.mi.mouseData = (notches * 120) as u32;
     send_raw(&[i]);
     std::thread::sleep(Duration::from_millis(50));
+}
+
+// ------------------------------------------------------------------------------------------ 03's copier
+
+/// What the copier's window is asked to do.
+enum CopierJob {
+    /// Text the window owns, and whether it carries 02's mark `ExcludeClipboardContentFromMonitorProcessing`.
+    Copy { text: String, excluded: bool },
+    /// Text put as a delayed format: rendered when someone reads it, or by the window's exit.
+    Delayed(String),
+}
+
+const WM_COPIER_JOB: u32 = WM_APP + 0x61;
+const WM_COPIER_EXIT: u32 = WM_APP + 0x62;
+
+static COPIER_JOB: Mutex<Option<CopierJob>> = Mutex::new(None);
+/// The delayed text the copier renders.
+static COPIER_DELAYED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Another program that copies like a real one (03's desktop tests): a thread of the test process with a
+/// message-only window of its own class and its own message loop, so it owns what it copies, renders a delayed
+/// format when asked, and at its exit renders what it still owns, which gives the update with no owner that a
+/// program's exit gives. Each call is sent to its window and returns once the copy is on the clipboard.
+pub struct Copier {
+    hwnd: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Copier {
+    pub fn new() -> Copier {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("copier".into()).spawn(move || copier_loop(tx)).expect("the copier thread");
+        let hwnd = rx.recv_timeout(WAIT).expect("the copier's window");
+        Copier { hwnd, thread: Some(thread) }
+    }
+
+    fn send(&self, msg: u32, job: Option<CopierJob>) -> isize {
+        *COPIER_JOB.lock().unwrap() = job;
+        let mut out = 0usize;
+        // SAFETY: a message to the copier's own window; its thread answers it.
+        unsafe {
+            let _ = SendMessageTimeoutW(HWND(self.hwnd as *mut _), msg, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 10_000, Some(&mut out));
+        }
+        out as isize
+    }
+
+    /// Copies `text`, owned by the copier's window, then gives the listeners time to read it. Returns the
+    /// clipboard's sequence number after the copy.
+    pub fn copy(&self, text: &str) -> u32 {
+        let n = self.send(WM_COPIER_JOB, Some(CopierJob::Copy { text: text.into(), excluded: false }));
+        assert!(n > 0, "the copier could not copy");
+        std::thread::sleep(Duration::from_millis(150));
+        n as u32
+    }
+
+    /// Copies `text` like [`Copier::copy`] and returns at once, with this process's clock read right before the copy
+    /// was asked for and right after it was on the clipboard: the copy's update was posted between the two.
+    pub fn copy_timed(&self, text: &str) -> (Instant, Instant) {
+        let before = Instant::now();
+        let n = self.send(WM_COPIER_JOB, Some(CopierJob::Copy { text: text.into(), excluded: false }));
+        let after = Instant::now();
+        assert!(n > 0, "the copier could not copy");
+        (before, after)
+    }
+
+    /// Copies `text` with 02's mark that keeps it out of every history (REQ-210).
+    pub fn copy_excluded(&self, text: &str) -> u32 {
+        let n = self.send(WM_COPIER_JOB, Some(CopierJob::Copy { text: text.into(), excluded: true }));
+        assert!(n > 0, "the copier could not copy");
+        std::thread::sleep(Duration::from_millis(150));
+        n as u32
+    }
+
+    /// Puts `text` as a delayed format, rendered when a listener reads it, with a private format of the copier's
+    /// that no listener reads, so its exit still has a format to render, as a real program's would.
+    pub fn copy_delayed(&self, text: &str) -> u32 {
+        let n = self.send(WM_COPIER_JOB, Some(CopierJob::Delayed(text.into())));
+        assert!(n > 0, "the copier could not copy");
+        std::thread::sleep(Duration::from_millis(150));
+        n as u32
+    }
+
+    /// The copier's window goes, as at a program's exit: what it still owns as a delayed format is rendered, and
+    /// the clipboard is left with no owner.
+    pub fn exit(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.send(WM_COPIER_EXIT, None);
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Copier {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// The copier's private format, which no listener reads.
+fn copier_format() -> u32 {
+    register_format("FtDesktopTestCopierPrivate")
+}
+
+fn global_text(text: &str) -> Option<ft_launcher_win::windows::Win32::Foundation::HANDLE> {
+    use ft_launcher_win::windows::Win32::Foundation::HANDLE;
+    use ft_launcher_win::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: a movable block filled while locked; handed to the clipboard by the caller.
+    unsafe {
+        let g = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).ok()?;
+        let p = GlobalLock(g) as *mut u16;
+        if p.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+        let _ = GlobalUnlock(g);
+        Some(HANDLE(g.0))
+    }
+}
+
+/// Opens the clipboard for the copier's window, trying again while another program holds it.
+fn copier_open(hwnd: HWND) -> bool {
+    use ft_launcher_win::windows::Win32::System::DataExchange::OpenClipboard;
+    // SAFETY: opening the clipboard for our own window; the caller closes it.
+    wait_until(Duration::from_secs(3), || unsafe { OpenClipboard(Some(hwnd)) }.is_ok())
+}
+
+unsafe extern "system" fn copier_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use ft_launcher_win::windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use ft_launcher_win::windows::Win32::System::Ole::CF_UNICODETEXT;
+    let text_format = u32::from(CF_UNICODETEXT.0);
+    // SAFETY: clipboard calls on this thread with the clipboard opened for this window where they need it.
+    unsafe {
+        match msg {
+            WM_COPIER_JOB => {
+                let Some(job) = COPIER_JOB.lock().unwrap().take() else { return LRESULT(0) };
+                if !copier_open(hwnd) {
+                    return LRESULT(0);
+                }
+                let mut ok = EmptyClipboard().is_ok();
+                match job {
+                    CopierJob::Copy { text, excluded } => {
+                        ok &= global_text(&text).is_some_and(|h| SetClipboardData(text_format, Some(h)).is_ok());
+                        if excluded {
+                            let mark = RegisterClipboardFormatW(&HSTRING::from("ExcludeClipboardContentFromMonitorProcessing"));
+                            ok &= global_text("").is_some_and(|h| SetClipboardData(mark, Some(h)).is_ok());
+                        }
+                    }
+                    CopierJob::Delayed(text) => {
+                        *COPIER_DELAYED.lock().unwrap() = Some(text);
+                        // Null handles: rendered when asked for.
+                        ok &= SetClipboardData(text_format, None).is_ok();
+                        ok &= SetClipboardData(copier_format(), None).is_ok();
+                    }
+                }
+                let _ = CloseClipboard();
+                LRESULT(if ok { GetClipboardSequenceNumber() as isize } else { 0 })
+            }
+            WM_RENDERFORMAT => {
+                // The reader holds the clipboard open: the format is set without opening it.
+                let format = wp.0 as u32;
+                if format == text_format || format == copier_format() {
+                    if let Some(h) = COPIER_DELAYED.lock().unwrap().as_deref().and_then(global_text) {
+                        let _ = SetClipboardData(format, Some(h));
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_RENDERALLFORMATS => {
+                // The exit: what this window still owns is rendered, with the clipboard opened for it.
+                if copier_open(hwnd) {
+                    if GetClipboardOwner().is_ok_and(|o| o == hwnd) {
+                        for format in [text_format, copier_format()] {
+                            if let Some(h) = COPIER_DELAYED.lock().unwrap().as_deref().and_then(global_text) {
+                                let _ = SetClipboardData(format, Some(h));
+                            }
+                        }
+                    }
+                    let _ = CloseClipboard();
+                }
+                LRESULT(0)
+            }
+            WM_COPIER_EXIT => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(1)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn copier_loop(ready: std::sync::mpsc::SyncSender<isize>) {
+    use ft_launcher_win::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    *COPIER_DELAYED.lock().unwrap() = None;
+    // SAFETY: a class and a message-only window of this thread, which runs its loop until the window is gone.
+    unsafe {
+        let instance = GetModuleHandleW(None).expect("this module").into();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(copier_proc),
+            hInstance: instance,
+            lpszClassName: w!("FtDesktopTestCopier"),
+            ..Default::default()
+        };
+        // A second copier in this process finds the class registered already.
+        RegisterClassExW(&class);
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("FtDesktopTestCopier"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return;
+        };
+        let _ = ready.send(hwnd.0 as isize);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }
