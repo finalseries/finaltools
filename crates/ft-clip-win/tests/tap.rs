@@ -350,6 +350,19 @@ isolated! {
         assert_eq!(k.readouts().total, 0);
     }
 
+    /// Recording switched off while a read for the history waits: the read goes on and the history skips it, as
+    /// on `main`; the tap gets it.
+    fn a_read_waiting_when_recording_is_switched_off_still_taps() {
+        let tap = tap_with(Some(LIMIT));
+        let mut k = Kit::with_tap(ClipSettings::default(), tap.clone());
+        let n = k.writer.put_then_hold(vec![Fmt::Text("in flight".into())], 300);
+        // The update is handled and its read waits on the held clipboard before recording goes off.
+        std::thread::sleep(Duration::from_millis(100));
+        k.settings(|s| s.record = false).unwrap();
+        assert_eq!(k.update(n), UpdateOutcome::Decided(Decision::Skipped(Skip::Off)), "as on main");
+        assert_eq!(text_of(taken(&tap)).as_deref(), Some("in flight"));
+    }
+
     /// A copy whose update message never came (found by a catch-up) has no time: it is recorded, never brought in.
     fn a_copy_found_without_its_update_message_is_never_brought_in() {
         let tap = tap_with(Some(LIMIT));
