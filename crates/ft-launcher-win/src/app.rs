@@ -197,7 +197,7 @@ struct App {
     tap: Arc<Tap>,
     /// The paste key's request for the files on the clipboard and its one reader (03's REQ-328). A hide or the next
     /// paste key ends the request, so a late answer is dropped unread.
-    paste: PasteSlot,
+    paste: PasteSlot<ClipSettings>,
     /// The chip label the input box was last laid out for.
     chip_laid: Option<String>,
     /// Test builds only: the age the tap gave the attached copy at its summon.
@@ -1028,15 +1028,16 @@ fn bring_in_then(event: Event) {
 
 /// A paste key with files on the clipboard (03's REQ-328): the request for the clipboard number seen now. When no
 /// reader is out, one starts and reads through 02's stages ② to ④; its answer comes back as `WM_PASTED`. A reader
-/// already out serves this request when its read ends. The window never waits.
+/// already out serves this request, under the settings in force at this key, when its read ends. The window never
+/// waits.
 fn start_paste() {
     let number = tap::clipboard_number();
     let Some((slot, settings)) = with(|a| (a.paste.clone(), a.clip)) else { return };
-    let Some(first) = slot.want(number) else { return };
+    let Some(first) = slot.want(number, settings) else { return };
     let hwnd = handles().hwnd.0 as isize;
     let reader = slot.clone();
     let spawned = std::thread::Builder::new().name("paste".into()).spawn(move || {
-        if reader.serve(first, |n| tap::read_files_for_paste(&settings, n)) && !post_to(hwnd, WM_PASTED) {
+        if reader.serve(first, tap::read_files_for_paste) && !post_to(hwnd, WM_PASTED) {
             log("paste: answer kept; its message could not be posted");
         }
     });
