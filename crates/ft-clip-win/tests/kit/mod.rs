@@ -22,6 +22,7 @@ use ft_clip_core::history::{Clear, Readouts, Refusal};
 use ft_clip_core::model::{Entry, ItemId, Kind, Time};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_win::engine::{Clock, Engine, EngineOptions, Event, Snapshot, TakeReply, UpdateOutcome};
+use ft_clip_win::tap::Tap;
 use ft_clip_win::IoHooks;
 
 pub use clip::{Fmt, Writer};
@@ -109,6 +110,8 @@ pub struct Kit {
     /// Every event seen, in order.
     pub seen: Vec<Event>,
     settings: ClipSettings,
+    /// 03's tap the engine hands copies to, if any; kept across a restart.
+    pub tap: Option<Arc<Tap>>,
 }
 
 impl Kit {
@@ -127,12 +130,21 @@ impl Kit {
     }
 
     pub fn with_hooks(settings: ClipSettings, more: IoHooks) -> Kit {
+        Kit::with_all(settings, more, None)
+    }
+
+    /// The engine with 03's `tap`.
+    pub fn with_tap(settings: ClipSettings, tap: Arc<Tap>) -> Kit {
+        Kit::with_all(settings, IoHooks::default(), Some(tap))
+    }
+
+    fn with_all(settings: ClipSettings, more: IoHooks, tap: Option<Arc<Tap>>) -> Kit {
         assert!(station::on_private() || station::join_thread(), "the kit runs on the private desktop");
         let data = TempDir::new("data");
         let clock = Arc::new(AtomicI64::new(T0.0));
         let writer = Writer::new();
-        let (engine, events) = start(data.path(), settings, clock.clone(), more);
-        Kit { data, engine: Some(engine), events, writer, clock, labels: HashMap::new(), seen: Vec::new(), settings }
+        let (engine, events) = start(data.path(), settings, clock.clone(), more, tap.clone());
+        Kit { data, engine: Some(engine), events, writer, clock, labels: HashMap::new(), seen: Vec::new(), settings, tap }
     }
 
     pub fn engine(&self) -> &Engine {
@@ -310,7 +322,7 @@ impl Kit {
         if let Some(e) = self.engine.take() {
             e.stop();
         }
-        let (engine, events) = start(self.data.path(), self.settings, self.clock.clone(), more);
+        let (engine, events) = start(self.data.path(), self.settings, self.clock.clone(), more, self.tap.clone());
         self.engine = Some(engine);
         self.events = events;
     }
@@ -332,8 +344,8 @@ impl Drop for Kit {
     }
 }
 
-fn start(data: &Path, settings: ClipSettings, clock: Arc<AtomicI64>, more: IoHooks) -> (Engine, Receiver<Event>) {
-    let options = EngineOptions { settings, clock: Box::new(TestClock(clock)), io: hooks(more), ..EngineOptions::default() };
+fn start(data: &Path, settings: ClipSettings, clock: Arc<AtomicI64>, more: IoHooks, tap: Option<Arc<Tap>>) -> (Engine, Receiver<Event>) {
+    let options = EngineOptions { settings, clock: Box::new(TestClock(clock)), io: hooks(more), tap, ..EngineOptions::default() };
     let engine = Engine::start(data, options).expect("the engine starts");
     let events = engine.subscribe();
     (engine, events)

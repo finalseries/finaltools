@@ -92,7 +92,7 @@ pub fn dib(width: u32, height: i32, bpp: u16, compression: u32, top_down_rows: &
     b
 }
 
-fn global(bytes: &[u8]) -> HANDLE {
+pub fn global(bytes: &[u8]) -> HANDLE {
     // SAFETY: a movable block filled while locked; handed to the clipboard by the caller.
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).expect("a global block");
