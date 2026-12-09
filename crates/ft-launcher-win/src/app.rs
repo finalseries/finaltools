@@ -21,14 +21,17 @@ use ft_clip_core::settings::ClipSettings;
 use ft_clip_win::engine::{Engine, EngineOptions};
 use ft_clip_win::ops::{Done, Op, Ops};
 use ft_clip_win::paste::Delivered;
+use ft_clip_win::tap::{self, Brought, Tap};
 use ft_common::summon::{EqualHotkeys, Hotkeys};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
+use ft_launcher_core::chip;
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Choice, Command, Confirm, Effect, Event, Failure, Key, LaunchOutcome, Line,
-    MenuItem, Notice, Power, Section, Session, Spot, Status, SummonGate, WindowItem,
+    Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
+    LaunchOutcome, Line, MenuItem, Notice, Power, Section, Session, Spot, Status, SummonGate, WindowItem,
 };
+use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
 use ft_launcher_core::user::UserItem;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -46,7 +49,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, 
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -56,12 +60,12 @@ use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
 use crate::live::{
-    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink, WM_ACTION_SETTINGS,
-    WM_CLIP_SETTINGS, WM_SETTINGS,
+    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, PasteMailbox, SettingsFileWatch, SettingsLink,
+    WM_ACTION_SETTINGS, WM_CLIP_SETTINGS, WM_SETTINGS,
 };
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
-use crate::render::{Marked, Renderer, Scene, SceneLine, FONT, ICON_DIP};
+use crate::render::{Chip, Marked, Renderer, Scene, SceneLine, CHIP_PAD, FONT, ICON_DIP};
 use crate::sources::SourceDirs;
 use crate::storage::{Flusher, Store};
 use crate::theme::{self, Palette};
@@ -83,6 +87,8 @@ const WM_ACTED: u32 = WM_APP + 12;
 /// A confirm step is painted and on the screen: `wParam` is its number. Posted, it is taken before any input already
 /// queued, and its message time is the step's shown moment (03's REQ-311).
 const WM_STEP_SHOWN: u32 = WM_APP + 13;
+/// A paste key's reader finished (03's REQ-328).
+const WM_PASTED: u32 = WM_APP + 14;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
@@ -186,6 +192,18 @@ struct App {
     /// What actions run against: the real system, or in test builds the recorder.
     system: Arc<dyn System>,
     acted: ActionMailbox,
+    /// What 03 may bring in from the last copy; the clipboard thread fills it (03's REQ-325).
+    tap: Arc<Tap>,
+    /// The paste key awaiting its reader: its ticket and the clipboard's number at the key. A hide or the next paste
+    /// key replaces it, so a late answer is dropped unread.
+    paste: Option<(u64, u32)>,
+    paste_tickets: u64,
+    pasted: PasteMailbox,
+    /// The chip label the input box was last laid out for.
+    chip_laid: Option<String>,
+    /// Test builds only: the age the tap gave the attached copy at its summon.
+    #[cfg(feature = "desktop-tests")]
+    brought_age: Option<u32>,
     /// The window the focus went back to before the launcher's last hide, as the surface had it then.
     hidden_origin: Option<HWND>,
     /// For each action that runs, the window in front at its summon: a failure gives it the focus back (REQ-306).
@@ -356,6 +374,8 @@ pub fn run(opts: Options) -> i32 {
         let _ = WORK_AREA.set(cut);
     }
     let monitors = enumerate_monitors();
+    let tap = Arc::new(Tap::default());
+    tap.want(action_settings.bring_in.limit());
     let session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
     let hotkeys = Hotkeys::new(settings.hotkey, clip_settings.hotkey);
     let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
@@ -408,6 +428,13 @@ pub fn run(opts: Options) -> i32 {
         _actions_watch: actions_watch,
         system,
         acted: ActionMailbox::default(),
+        tap,
+        paste: None,
+        paste_tickets: 0,
+        pasted: PasteMailbox::default(),
+        chip_laid: None,
+        #[cfg(feature = "desktop-tests")]
+        brought_age: None,
         hidden_origin: None,
         running: HashMap::new(),
         showings: 0,
@@ -585,6 +612,7 @@ fn drain_mailboxes() {
     for (ticket, outcome) in acted {
         action_finished(ticket, outcome);
     }
+    pasted();
     if let Some(s) = settings {
         apply_settings(s);
     }
@@ -686,6 +714,8 @@ fn is_showing(event: &surface::Event<HWND>) -> bool {
 
 /// 03's settings, from the link or `actions.json`, applied without a restart (spec 2.8).
 fn apply_action_settings(s: ActionSettings) {
+    // The tap follows the bring-in time at once: off drops what it keeps, a shorter time drops what is now too old.
+    with(|a| a.tap.want(s.bring_in.limit()));
     if with(|a| *a.session.action_settings() != s).unwrap_or(false) {
         dispatch(Event::ActionSettingsChanged(s));
     }
@@ -852,8 +882,29 @@ fn dispatch(event: Event) {
             break;
         }
     }
+    sync_chip();
     show_step();
     write_test_state();
+}
+
+/// Lays the input box out again when the chip changed: added, removed or relabelled.
+fn sync_chip() {
+    let changed = with(|a| a.surface.shown() != Some(Mode::History) && a.chip_laid != chip_label(a)).unwrap_or(false);
+    if changed {
+        let h = handles();
+        let mut rc = RECT::default();
+        // SAFETY: plain queries and invalidation on our window.
+        unsafe {
+            let _ = GetWindowRect(h.hwnd, &mut rc);
+            layout_edit(rc.right - rc.left, GetDpiForWindow(h.hwnd));
+            let _ = InvalidateRect(Some(h.hwnd), None, false);
+        }
+    }
+}
+
+/// The chip's label for what is attached.
+fn chip_label(a: &App) -> Option<String> {
+    a.session.attachment().map(chip::label)
 }
 
 /// A confirm step that opened and has not been reported shown is painted now, before any more input is taken. The
@@ -928,7 +979,7 @@ fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
                     return;
                 }
             };
-            dispatch(event);
+            bring_in_then(event);
         }
         surface::Effect::Deliver { mode: Mode::History, input } => {
             let hidden = !with(|a| a.history.session.visible()).unwrap_or(false);
@@ -955,6 +1006,70 @@ fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
         }
         surface::Effect::Refused { .. } => log("hotkey: the summon gate refused"),
         surface::Effect::Hide(how) => hide_window(how),
+    }
+}
+
+/// 03's REQ-325: for a summon that may bring the last copy in, the copy is taken from the tap and handed to the
+/// session right before the summon. The summon's moment is the time of the message being handled (`WM_HOTKEY` or
+/// `WM_SECOND_INSTANCE`, both posted), on the clock the copy's update message carries.
+fn bring_in_then(event: Event) {
+    let summons = matches!(event, Event::Hotkey { .. } | Event::SecondInstance { .. });
+    let tap = with(|a| (summons && a.session.may_bring_in()).then(|| a.tap.clone())).flatten();
+    // SAFETY: a plain query about the message this thread is handling.
+    let summon = unsafe { GetMessageTime() } as u32;
+    if let Some(offered) = tap.and_then(|t| t.take(summon)) {
+        let content = match offered.content {
+            Brought::Text(t) => Attachment::text(t),
+            Brought::Files(p) => Attachment::Files(p),
+        };
+        #[cfg(feature = "desktop-tests")]
+        with(|a| a.brought_age = Some(offered.age_ms));
+        dispatch(Event::LastCopy(Copied { age_ms: offered.age_ms, content }));
+    }
+    dispatch(event);
+}
+
+/// A paste key with files on the clipboard (03's REQ-328): a reader thread reads them through 02's stages ② to ④,
+/// for the clipboard number seen now, and its answer comes back as `WM_PASTED`. The window never waits.
+fn start_paste() {
+    let number = tap::clipboard_number();
+    let Some((ticket, settings, mailbox)) = with(|a| {
+        a.paste_tickets += 1;
+        a.paste = Some((a.paste_tickets, number));
+        (a.paste_tickets, a.clip, a.pasted.clone())
+    }) else {
+        return;
+    };
+    let hwnd = handles().hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("paste".into()).spawn(move || {
+        let files = tap::read_files_for_paste(&settings, number);
+        if !mailbox.deliver(hwnd, WM_PASTED, ticket, files) {
+            log("paste: answer queued; its message could not be posted");
+        }
+    });
+    if spawned.is_err() {
+        log("paste: the reader could not be started");
+    }
+}
+
+/// The paste readers' answers: only the one for the paste key still awaited attaches, and only while the launcher
+/// shows. Nothing of the paths is logged.
+fn pasted() {
+    let Some(answers) = with(|a| a.pasted.drain()) else { return };
+    for (ticket, files) in answers {
+        let awaited = with(|a| {
+            let awaited = a.paste.is_some_and(|(t, _)| t == ticket);
+            if awaited {
+                a.paste = None;
+            }
+            awaited && a.surface.shown() == Some(Mode::Launcher) && a.session.visible()
+        })
+        .unwrap_or(false);
+        if let (true, Some(paths)) = (awaited, files) {
+            #[cfg(feature = "desktop-tests")]
+            with(|a| a.brought_age = None);
+            dispatch(Event::Pasted(paths));
+        }
     }
 }
 
@@ -1027,6 +1142,8 @@ fn apply(effect: Effect) {
         }
         Effect::Hide { restore_previous } => {
             with(|a| {
+                // A paste key's answer that comes after the hide is dropped unread.
+                a.paste = None;
                 a.indexer.send(ToIndexer::Shown(false));
                 // The hide forgets the origin; an action run right after keeps it (REQ-306).
                 a.hidden_origin = a.surface.origin();
@@ -1198,9 +1315,11 @@ fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) 
     let (tx, answer) = std::sync::mpsc::channel();
     #[cfg(feature = "desktop-tests")]
     let fault = with(|a| a.write_fault.clone());
+    // 03's tap: the clipboard thread hands it each copy it reads, with recording on or off (03's REQ-327).
+    let tap = with(|a| a.tap.clone());
     let thread = std::thread::Builder::new().name("clip-start".into()).spawn(move || {
         #[cfg_attr(not(feature = "desktop-tests"), allow(unused_mut))]
-        let mut options = EngineOptions { settings, ..EngineOptions::default() };
+        let mut options = EngineOptions { settings, tap, ..EngineOptions::default() };
         #[cfg(feature = "desktop-tests")]
         {
             options.io.write_fault = fault;
@@ -1929,6 +2048,20 @@ fn notice_text(n: &Notice) -> String {
             "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
             n.row().display
         ),
+        Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
+    }
+}
+
+/// 03's REQ-307 for an action run on what was attached: the kind, the engine, and why; never the attached text,
+/// address or path, which the session no longer holds.
+fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failure) -> String {
+    const NO_BROWSER: &str = "系统没有可用的默认浏览器，或拒绝了打开。";
+    match (kind, failure) {
+        (ContentKind::WebSearch, _) => format!("无法用{}搜索附带的文字：{NO_BROWSER}", engine.unwrap_or("网页")),
+        (ContentKind::OpenUrl, _) => format!("无法打开附带的网址：{NO_BROWSER}"),
+        (ContentKind::GoToPath, Failure::Missing) => "无法前往附带的路径：路径不存在，或没有访问权限。".to_string(),
+        (ContentKind::GoToPath, _) => "无法前往附带的路径：系统拒绝了打开这个位置。".to_string(),
+        (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => format!("无法执行「{}」。", kind.row().display),
     }
 }
 
@@ -1983,6 +2116,21 @@ fn action_face(action: &Action) -> (String, char) {
         ContentAction::WebSearch(s) => (s.query().to_owned(), '\u{E721}'),
         ContentAction::CopyPath(p) => (p.text().unwrap_or_default().to_owned(), '\u{E8C8}'),
         ContentAction::OpenInTerminal(t) => (t.folder().unwrap_or_default().to_owned(), '\u{E756}'),
+    }
+}
+
+/// How many characters of an attached target the second line shows.
+const TARGET_CHARS: usize = 200;
+
+/// The target as its line shows it: an attached one on one line and cut at [`TARGET_CHARS`]; a typed one as typed.
+fn shown_target(target: String, one_line: bool) -> String {
+    if !one_line {
+        return target;
+    }
+    let line = chip::one_line(&target);
+    match line.char_indices().nth(TARGET_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
     }
 }
 
@@ -2110,18 +2258,64 @@ fn resize(p: ft_launcher_core::placement::Placement) {
 
 fn layout_edit(width: i32, dpi: u32) {
     let h = handles();
+    let room = with(|a| {
+        let label = chip_label(a);
+        let room = chip_px(a, label.as_deref(), width, dpi).map_or(0, |c| c.room);
+        a.chip_laid = label;
+        room
+    })
+    .unwrap_or(0);
+    let (x, y, w, ht) = edit_rect(width, dpi, room);
     // SAFETY: moving our own control.
     unsafe {
-        let _ = SetWindowPos(
-            h.edit,
-            None,
-            px(dpi, EDIT_LEFT),
-            px(dpi, EDIT_TOP),
-            width - 2 * px(dpi, EDIT_LEFT),
-            px(dpi, EDIT_HEIGHT),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        let _ = SetWindowPos(h.edit, None, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+}
+
+/// The input box's rectangle in the input row: `room` pixels on its left hold the chip.
+fn edit_rect(width: i32, dpi: u32, room: i32) -> (i32, i32, i32, i32) {
+    (px(dpi, EDIT_LEFT) + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - room, px(dpi, EDIT_HEIGHT))
+}
+
+/// The chip's widest box, in DIP (the operator's item 12).
+const CHIP_MAX_DIP: f32 = 160.0;
+/// The gap between the chip and the input box, in DIP.
+const CHIP_GAP_DIP: f32 = 8.0;
+
+/// The room the chip takes in an input row `row_dip` wide, gap included, for a label `label_dip` wide: the label
+/// and its margins, at most [`CHIP_MAX_DIP`], and never more than half the row, so the input box keeps at least the
+/// other half (REQ-329: the chip does not get in the way of typing).
+fn chip_room(label_dip: f32, row_dip: f32) -> f32 {
+    let chip = (label_dip + 2.0 * CHIP_PAD).min(CHIP_MAX_DIP).min(row_dip / 2.0 - CHIP_GAP_DIP);
+    if chip <= 2.0 * CHIP_PAD {
+        return 0.0;
+    }
+    chip + CHIP_GAP_DIP
+}
+
+/// The chip in a window `width` pixels wide: its box in DIP, and the room it takes in pixels.
+struct ChipBox {
+    chip: Chip,
+    room: i32,
+}
+
+fn chip_px(a: &App, label: Option<&str>, width: i32, dpi: u32) -> Option<ChipBox> {
+    let label = label?;
+    let scale = dpi as f32 / 96.0;
+    let row_dip = (width - 2 * px(dpi, EDIT_LEFT)) as f32 / scale;
+    let label_dip = a.renderer.as_ref().map_or(label.chars().count() as f32 * 12.0, |r| r.label_width(label));
+    let room_dip = chip_room(label_dip, row_dip);
+    if room_dip <= 0.0 {
+        return None;
+    }
+    let chip = Chip {
+        label: label.to_string(),
+        left: EDIT_LEFT as f32,
+        top: EDIT_TOP as f32 + 4.0,
+        width: room_dip - CHIP_GAP_DIP,
+        height: EDIT_HEIGHT as f32 - 8.0,
+    };
+    Some(ChipBox { chip, room: (room_dip * scale).round() as i32 })
 }
 
 /// The input box font for this DPI, made again only when the DPI changes.
@@ -2250,9 +2444,19 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
 }
 
 fn scene(a: &App, dpi: u32) -> Scene {
+    let chip = {
+        let h = handles();
+        let mut rc = RECT::default();
+        // SAFETY: plain query on our window.
+        unsafe {
+            let _ = GetWindowRect(h.hwnd, &mut rc);
+        }
+        chip_px(a, chip_label(a).as_deref(), rc.right - rc.left, dpi).map(|c| c.chip)
+    };
     if let Some(c) = a.session.confirm() {
-        return Scene { palette: a.palette, dpi, lines: confirm_scene(c) };
+        return Scene { palette: a.palette, dpi, lines: confirm_scene(c), chip };
     }
+    let one_line = a.session.attachment().is_some();
     let v = a.session.view();
     let icon_px = px(dpi, ICON_DIP) as u32;
     let n = shown_lines(a);
@@ -2270,7 +2474,12 @@ fn scene(a: &App, dpi: u32) -> Scene {
             Line::Header(Section::Results | Section::Recognized | Section::WebSearch) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Action(j) => {
-                let (name, second, glyph) = action_text(&v.actions[*j]);
+                let row = &v.actions[*j];
+                let (name, mut second, glyph) = action_text(row);
+                // A target from what was attached may hold line breaks and run long: one line, cut short.
+                if row.matched.is_none() {
+                    second.text = shown_target(second.text, one_line);
+                }
                 SceneLine::Action { selected, name, second: Some(second), glyph }
             }
             Line::Row(r) => {
@@ -2304,7 +2513,7 @@ fn scene(a: &App, dpi: u32) -> Scene {
             }
         });
     }
-    Scene { palette: a.palette, dpi, lines }
+    Scene { palette: a.palette, dpi, lines, chip }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -2312,6 +2521,7 @@ pub fn status_text(s: Status) -> String {
     match s {
         Status::NoMatch { loading: l } => format!("没有匹配的条目{}", loading(l)),
         Status::Guide { loading: l } => format!("输入名称、拼音或首字母来搜索{}", loading(l)),
+        Status::NoActions => "没有适用于附带内容的动作；输入名称可照常搜索".to_string(),
     }
 }
 
@@ -2360,6 +2570,23 @@ fn pre_translate(msg: &MSG) -> bool {
         return pre_translate_history(msg);
     }
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let (shift, ctrl, alt) = (key_down(VK_SHIFT.0), key_down(VK_CONTROL.0), key_down(VK_MENU.0));
+    // 03's REQ-328: a paste key with files on the clipboard attaches them; anything else is the box's, as before.
+    if paste_key(msg.message, msg.wParam.0, shift, ctrl, alt) && tap::offers_files() {
+        start_paste();
+        return true;
+    }
+    if msg.message == WM_KEYDOWN && vk == VK_BACK {
+        // 03's REQ-330: on an empty box, a fresh Backspace removes what is attached; otherwise the box has it.
+        let attached = with(|a| a.session.attachment().is_some()).unwrap_or(false);
+        // SAFETY: a plain query on our own control.
+        let len = unsafe { GetWindowTextLengthW(h.edit) };
+        if backspace_removes(len, attached, composing(h.edit), ctrl || alt, held(msg.lParam)) {
+            dispatch(Event::KeyMade { key: Key::Backspace, composing: false, held: false, made: msg.time });
+            return true;
+        }
+        return false;
+    }
     match msg.message {
         WM_KEYDOWN => {
             let key = match vk {
@@ -2394,6 +2621,23 @@ fn pre_translate(msg: &MSG) -> bool {
         WM_SYSKEYUP => vk == VK_F10,
         _ => false,
     }
+}
+
+/// Whether a message is a paste key in the box: Ctrl+V, as the character it becomes, or Shift+Insert. The box's
+/// menu 粘贴 and a `WM_PASTE` from elsewhere paste text only, as before (the operator's item 8).
+fn paste_key(message: u32, wparam: usize, shift: bool, ctrl: bool, alt: bool) -> bool {
+    const CTRL_V: usize = 0x16;
+    match message {
+        WM_CHAR => wparam == CTRL_V,
+        WM_KEYDOWN => wparam == usize::from(VK_INSERT.0) && shift && !ctrl && !alt,
+        _ => false,
+    }
+}
+
+/// Whether a Backspace removes what is attached instead of reaching the box: the box is empty, something is
+/// attached, no input method composes, no Ctrl or Alt is down, and the key is a fresh press (the operator's item 5).
+fn backspace_removes(len: i32, attached: bool, composing: bool, ctrl_or_alt: bool, held: bool) -> bool {
+    len == 0 && attached && !composing && !ctrl_or_alt && !held
 }
 
 /// Whether a key-down message repeats a key already down: bit 30 of its `lParam`, the key's previous state.
@@ -2843,7 +3087,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_icons();
             Some(LRESULT(0))
         }
-        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS => {
+        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS | WM_PASTED => {
             drain_mailboxes();
             Some(LRESULT(0))
         }
@@ -3043,6 +3287,16 @@ fn write_test_state() {
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));
         }
+        // 03: what is attached, its count (characters or files), the chip's label, and the age the tap gave it at
+        // its summon (`-` for a paste).
+        if let Some(at) = a.session.attachment() {
+            let (kind, n) = match at {
+                Attachment::Text(_) => ("text", at.as_text().map_or(0, |t| t.chars().count())),
+                Attachment::Files(p) => ("files", p.len()),
+            };
+            let age = a.brought_age.map_or("-".to_string(), |ms| ms.to_string());
+            out.push_str(&format!("attached\t{kind}\t{n}\t{}\t{age}\n", chip::label(at)));
+        }
         out.push_str(&format!("selected\t{}\n", v.selected.map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("top\t{}\n", v.top));
         for line in &v.lines {
@@ -3068,6 +3322,7 @@ fn write_test_state() {
                         Action::Named(n) => n.row().id,
                     };
                     let (target, _) = action_face(&row.action);
+                    let target = shown_target(target, a.session.attachment().is_some());
                     out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, row.action.display()));
                 }
             }
@@ -3454,5 +3709,88 @@ mod tests {
         let (mut s, _) = shown_session();
         let same = Event::SettingsChanged(s.settings().clone());
         assert_eq!(drain_effects(&mut s, 10, vec![same], || false), (vec![], false));
+    }
+
+    // ---- 03's attached content (PR 4) ------------------------------------------------------------------------
+
+    /// REQ-328: Ctrl+V (as the character it becomes) and Shift+Insert are paste keys; nothing else is.
+    #[test]
+    fn paste_keys_are_ctrl_v_and_shift_insert_only() {
+        let ins = usize::from(VK_INSERT.0);
+        assert!(paste_key(WM_CHAR, 0x16, false, true, false));
+        assert!(paste_key(WM_KEYDOWN, ins, true, false, false));
+        assert!(!paste_key(WM_KEYDOWN, ins, false, false, false), "Insert alone");
+        assert!(!paste_key(WM_KEYDOWN, ins, true, true, false), "Ctrl+Shift+Insert");
+        assert!(!paste_key(WM_KEYDOWN, ins, true, false, true), "Alt+Shift+Insert");
+        assert!(!paste_key(WM_CHAR, usize::from(b'v'), false, false, false));
+        assert!(!paste_key(WM_KEYDOWN, usize::from(b'V'), false, true, false), "the key-down: its character is the paste");
+        assert!(!paste_key(WM_PASTE, 0, false, false, false), "a WM_PASTE pastes text only");
+    }
+
+    /// REQ-330 and the operator's item 5: only a fresh, plain Backspace on an empty box with something attached.
+    #[test]
+    fn backspace_removes_only_on_an_empty_box() {
+        assert!(backspace_removes(0, true, false, false, false));
+        assert!(!backspace_removes(1, true, false, false, false), "text in the box");
+        assert!(!backspace_removes(0, false, false, false, false), "nothing attached");
+        assert!(!backspace_removes(0, true, true, false, false), "an input method composes");
+        assert!(!backspace_removes(0, true, false, true, false), "Ctrl or Alt");
+        assert!(!backspace_removes(0, true, false, false, true), "held");
+    }
+
+    /// REQ-329: the chip never takes more than half the input row, nor more than its widest; a label that leaves it
+    /// no room for itself gives no chip.
+    #[test]
+    fn chip_room_leaves_the_edit_at_least_half_the_row() {
+        for row in [100.0, 300.0, 568.0, 1200.0] {
+            for label in [0.0, 20.0, 90.0, 400.0] {
+                let room = chip_room(label, row);
+                assert!(room <= row / 2.0, "row {row}, label {label}: {room}");
+                assert!(room <= CHIP_MAX_DIP + CHIP_GAP_DIP);
+            }
+        }
+        assert_eq!(chip_room(40.0, 568.0), 40.0 + 2.0 * CHIP_PAD + CHIP_GAP_DIP);
+        assert_eq!(chip_room(400.0, 568.0), CHIP_MAX_DIP + CHIP_GAP_DIP);
+        assert_eq!(chip_room(40.0, 2.0 * (2.0 * CHIP_PAD + CHIP_GAP_DIP)), 0.0, "no room for the chip itself");
+    }
+
+    /// With no chip the input box is where it was before PR 4, at every scale.
+    #[test]
+    fn without_a_chip_the_edit_rect_is_mains() {
+        for dpi in [96, 120, 144, 192] {
+            let width = 600 * dpi as i32 / 96;
+            let main = (px(dpi, EDIT_LEFT), px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT), px(dpi, EDIT_HEIGHT));
+            assert_eq!(edit_rect(width, dpi, 0), main, "dpi {dpi}");
+            let (x, _, w, _) = edit_rect(width, dpi, 50);
+            assert_eq!((x, w), (main.0 + 50, main.2 - 50));
+        }
+    }
+
+    /// An attached text with line breaks shows on one line, cut short; a typed target shows as typed.
+    #[test]
+    fn an_attached_web_search_shows_one_line() {
+        assert_eq!(shown_target("first
+ second	third".into(), true), "first second third");
+        let long = "x".repeat(TARGET_CHARS + 5);
+        let shown = shown_target(long.clone(), true);
+        assert_eq!(shown.chars().count(), TARGET_CHARS + 1);
+        assert!(shown.ends_with('…'));
+        assert_eq!(shown_target("a  b".into(), false), "a  b", "typed text unchanged");
+        assert_eq!(shown_target(long.clone(), false), long);
+    }
+
+    /// The failure notice of an action run on what was attached names its kind and engine, never a target.
+    #[test]
+    fn attached_failure_text_names_no_target() {
+        let t = notice_text(&Notice::AttachedFailed { kind: ContentKind::WebSearch, engine: Some("必应".into()), failure: Failure::Refused });
+        assert_eq!(t, "无法用必应搜索附带的文字：系统没有可用的默认浏览器，或拒绝了打开。");
+        for kind in [ContentKind::OpenUrl, ContentKind::GoToPath, ContentKind::WebSearch, ContentKind::CopyPath, ContentKind::OpenInTerminal] {
+            for failure in [Failure::Missing, Failure::Refused] {
+                let t = attached_failed_text(kind, None, failure);
+                assert!(t.contains("附带") || t.contains(kind.row().display), "{t}");
+                assert!(!t.contains("「」"), "{t}");
+            }
+        }
+        assert_eq!(status_text(Status::NoActions), "没有适用于附带内容的动作；输入名称可照常搜索");
     }
 }
