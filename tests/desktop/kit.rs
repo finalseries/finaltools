@@ -2236,10 +2236,17 @@ unsafe extern "system" fn copier_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                     }
                     CopierJob::Delayed(text) => {
+                        use ft_launcher_win::windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
                         *COPIER_DELAYED.lock().unwrap() = Some(text);
-                        // Null handles: rendered when asked for.
-                        ok &= SetClipboardData(text_format, None).is_ok();
-                        ok &= SetClipboardData(copier_format(), None).is_ok();
+                        // Null handles: rendered when asked for. Success returns no handle, so the error code tells
+                        // success from failure, as in ft-clip-win's write.
+                        for format in [text_format, copier_format()] {
+                            SetLastError(WIN32_ERROR(0));
+                            ok &= match SetClipboardData(format, None) {
+                                Ok(_) => true,
+                                Err(e) => e.code().is_ok(),
+                            };
+                        }
                     }
                 }
                 let _ = CloseClipboard();
