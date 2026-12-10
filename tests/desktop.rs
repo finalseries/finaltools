@@ -4209,16 +4209,30 @@ mod front_and_files {
         l.wait_shown("the folder attached", |s| s.attached.as_ref().is_some_and(|a| a.kind == "files" && a.count == 1))
     }
 
-    /// Moves the highlight to the action named `name` and presses Enter; returns once the window hid.
+    /// Moves the highlight to the action named `name` and presses Enter; returns once the window hid. At most one
+    /// Down per pick in the view and one more: a highlight that never gets there fails the test.
     fn run_action(l: &Launcher, name: &str) {
         let s = l.state();
         let i = s.actions.iter().position(|a| a.name == name).unwrap_or_else(|| panic!("{name} in {:?}", s.actions));
+        let most = s.actions.len() + s.rows.len() + 1;
+        let mut downs = 0;
         while l.state().pick != Some(("action".to_string(), i)) {
+            assert!(downs < most, "the highlight did not reach {name} after {downs} Down presses: {:?}", l.state().pick);
             press(VK_DOWN);
+            downs += 1;
             std::thread::sleep(Duration::from_millis(50));
         }
         press(VK_RETURN);
         l.wait_hidden("the action hides the window");
+    }
+
+    /// Closes the helper windows a test started, when it ends, pass or fail.
+    struct Targets;
+
+    impl Drop for Targets {
+        fn drop(&mut self) {
+            close_targets();
+        }
     }
 
     /// What the helper wrote at its start: its start folder and its arguments.
@@ -4242,6 +4256,7 @@ mod front_and_files {
     fn k17_attached_folder_opens_the_custom_terminal_in_it() {
         let _one = serial();
         let _clip = Clipboard::save();
+        let _targets = Targets;
         let mut setup = Setup::new("k17-custom");
         helper(&mut setup);
         let folder = setup.root.dir("工程 A&B");
@@ -4257,18 +4272,20 @@ mod front_and_files {
         let s = l.state();
         assert!(s.started.is_empty(), "the helper was started, not recorded: {:?}", s.started);
         assert!(!l.notice_shown(), "no failure");
-        close_targets();
     }
 
     /// K-17: each preset is looked for in its places; the first one installed is asked to start in the folder (the
-    /// test build records it and starts nothing). Command Prompt is always there. Then the custom line
-    /// `wt -d {path}`: its bare name finds the same app execution alias the Windows Terminal preset found.
+    /// test build records it and starts nothing). Command Prompt is always there, so the system default always
+    /// starts: the first of the three presets before it that was installed. Then the custom line `wt -d {path}`: its
+    /// bare name finds the same app execution alias the Windows Terminal preset found.
     #[test]
     fn k17_each_preset_is_found_and_asked_to_start_in_the_folder() {
         let _one = serial();
         let _clip = Clipboard::save();
         let mut desk = None;
         let mut wt_alias = None;
+        // What the first three presets started, in their order: the system default's choice is the first.
+        let mut installed: Vec<String> = Vec::new();
         let presets: [(&str, &str, &[&str]); 5] = [
             ("windows-terminal", "", &["wt.exe"]),
             ("powershell", "", &["pwsh.exe", "powershell.exe"]),
@@ -4291,6 +4308,7 @@ mod front_and_files {
             let s = l.state();
             let Some(start) = s.started.first() else {
                 assert_ne!(terminal, "command-prompt", "Command Prompt is always installed");
+                assert_ne!(terminal, "system-default", "the system default starts the first installed terminal");
                 assert!(terminal != "custom" || wt_alias.is_none(), "REQ-333: the bare name wt finds the alias the preset found");
                 println!("{terminal}: not installed here");
                 continue;
@@ -4307,7 +4325,13 @@ mod front_and_files {
             match terminal {
                 "windows-terminal" => wt_alias = Some(start.exe.to_lowercase()),
                 "custom" => assert_eq!(Some(start.exe.to_lowercase()), wt_alias, "REQ-333: the same alias as the preset"),
+                "system-default" => {
+                    assert_eq!(installed.first(), Some(&start.exe.to_lowercase()), "REQ-332: the first installed terminal")
+                }
                 _ => {}
+            }
+            if matches!(terminal, "windows-terminal" | "powershell" | "command-prompt") {
+                installed.push(start.exe.to_lowercase());
             }
         }
     }
@@ -4412,13 +4436,15 @@ mod front_and_files {
     fn k26_a_chained_name_in_the_folder_starts_nothing_else() {
         let _one = serial();
         let _clip = Clipboard::save();
+        let _targets = Targets;
         let mut setup = Setup::new("k26");
         helper(&mut setup);
         let folders = [setup.root.dir("a & ftchain"), setup.root.dir("a&ftchain")];
         let l = start(&setup);
         let _desk = Desk::new();
         for folder in &folders {
-            ftchain(&[&setup.root.0, folder]);
+            let marked = [setup.root.0.as_path(), folder.as_path()];
+            ftchain(&marked);
             let _ = std::fs::remove_file(&setup.record);
             attach(&l, folder);
             run_action(&l, TERMINAL);
@@ -4426,7 +4452,8 @@ mod front_and_files {
             let (cwd, args) = helper_record(&setup).unwrap();
             assert!(same_path(Path::new(&cwd), folder), "K-26: started in the folder: {cwd}");
             assert_eq!(args, [folder.display().to_string()], "K-26: one argument, the folder");
-            assert!(!wait_until(Duration::from_secs(2), ftchain_ran), "K-26: nothing named in the folder started");
+            // A run leaves a file that stays, so a short-lived one is seen too.
+            assert!(!wait_until(Duration::from_secs(2), || ftchain_ran(&marked)), "K-26: nothing named in the folder started");
             assert!(l.state().started.is_empty(), "one start, the helper's");
             close_targets();
         }

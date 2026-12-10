@@ -2072,10 +2072,16 @@ pub struct OwnExplorer {
 }
 
 impl OwnExplorer {
+    /// The process that asks File Explorer for the window is waited for at most this long, and never killed: it
+    /// may be the shell itself.
+    const ASK_WAIT: Duration = Duration::from_secs(10);
+
     pub fn open(folder: &Path) -> OwnExplorer {
         let before = windows_of("CabinetWClass", "");
         let fresh = || windows_of("CabinetWClass", "").into_iter().filter(|h| !before.contains(h)).collect::<Vec<_>>();
-        let _ = Command::new("explorer.exe").arg(folder).spawn().map(|mut c| c.wait());
+        if let Ok(mut asker) = Command::new("explorer.exe").arg(folder).spawn() {
+            let _ = wait_until(Self::ASK_WAIT, || !matches!(asker.try_wait(), Ok(None)));
+        }
         if wait_until(Duration::from_secs(10), || !fresh().is_empty()) {
             // A second window would show by now.
             std::thread::sleep(Duration::from_secs(1));
@@ -2083,15 +2089,17 @@ impl OwnExplorer {
         let [hwnd] = fresh()[..] else {
             panic!("File Explorer did not open exactly one new window for k19; nothing was read or closed; close what it opened by hand")
         };
+        // From here the window is closed when the test ends, pass or fail, if it still shows this folder.
+        let own = OwnExplorer { hwnd, folder: folder.to_path_buf() };
         assert!(
             wait_until(WAIT, || folder_of_window(hwnd).is_some_and(|f| same_path(&f, folder))),
-            "the new File Explorer window shows {}; nothing was closed; close it by hand",
+            "the new File Explorer window shows {}; it is closed only if it comes to show that folder",
             folder.display()
         );
         allow_window(hwnd);
         // The window settles before it takes input.
         std::thread::sleep(Duration::from_millis(800));
-        OwnExplorer { hwnd, folder: folder.to_path_buf() }
+        own
     }
 
     /// Raises it and clicks the middle of its item view, so it is the window in front.
@@ -2149,18 +2157,17 @@ pub fn folder_of_window(hwnd: HWND) -> Option<PathBuf> {
 }
 
 /// K-26's marker: a copy of the probe named `ftchain.exe` in each of `dirs`. A shell that read a folder name as a
-/// command would start it from the start folder or the folder above.
+/// command would start it from the start folder or the folder above. A run of it leaves `ftchain.ran` beside it.
 pub fn ftchain(dirs: &[&Path]) {
     for d in dirs {
+        let _ = std::fs::remove_file(d.join("ftchain.ran"));
         probe_copy(&d.join("ftchain.exe"));
     }
 }
 
-/// Whether a copy named `ftchain.exe` runs: a top-level probe window of a process with that file name.
-pub fn ftchain_ran() -> bool {
-    windows_of("FtProbe", "").into_iter().any(|h| {
-        image_of(pid_of(h)).and_then(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("ftchain.exe"))).unwrap_or(false)
-    })
+/// Whether a copy named `ftchain.exe` in one of `dirs` ever ran: the file it leaves stays after it ended.
+pub fn ftchain_ran(dirs: &[&Path]) -> bool {
+    dirs.iter().any(|d| d.join("ftchain.ran").exists())
 }
 
 /// The file manager windows the program opens on one of the test's folders. When this is dropped, even by a panic,
