@@ -2516,7 +2516,7 @@ fn scene(a: &App, dpi: u32) -> Scene {
         lines.push(match line {
             Line::Header(Section::Pinned) => SceneLine::Header("固定".into()),
             Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
-            Line::Header(Section::Results | Section::Recognized | Section::WebSearch) => SceneLine::Header(String::new()),
+            Line::Header(Section::Results | Section::Recognized | Section::WebSearch | Section::Front) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Action(j) => {
                 let row = &v.actions[*j];
