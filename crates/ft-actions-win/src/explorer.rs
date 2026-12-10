@@ -15,9 +15,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible};
 
 /// The file-system folder the File Explorer window `hwnd` shows, which belongs to process `pid` and thread `tid`.
-/// With several tabs, the one view of that window that is visible is the tab in front; none or several give
-/// `NoPath`, as does a place with no file-system path (This PC, Home, a search, a zip). `Gone` when the window is not
-/// in the shell's list, or no longer belongs to that thread once read.
+/// Only a window with exactly one view in the shell's list (one tab) is read, and only when that view is visible and a
+/// child of the window. A window with several views gives `NoPath`, whatever their visibility, and no folder is read
+/// from any of them: measured (probe R5), every tab's view reports visible and a child of the window, so visibility
+/// cannot tell the tab in front from the others. `NoPath` too for a view that cannot be read and for a place with no
+/// file-system path (This PC, Home, a search, a zip). `Gone` when the window is not in the shell's list, or no longer
+/// belongs to that thread once read.
 pub fn folder_of(hwnd: isize, pid: u32, tid: u32) -> Result<String, Unread> {
     // SAFETY: COM is set up and torn down on this thread around the read; every interface is released before.
     let folder = unsafe {
@@ -44,24 +47,30 @@ pub fn folder_of(hwnd: isize, pid: u32, tid: u32) -> Result<String, Unread> {
 unsafe fn read(window: HWND) -> Result<String, Unread> {
     let list: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).map_err(|_| Unread::NoPath)?;
     let count = list.Count().map_err(|_| Unread::NoPath)?;
-    let mut found = false;
-    let mut visible = Vec::new();
+    let mut views = Vec::new();
     for i in 0..count {
         let Some(app) = list.Item(&VARIANT::from(i)).ok().and_then(|d| d.cast::<IWebBrowserApp>().ok()) else { continue };
         if !app.HWND().is_ok_and(|h| h.0 == window.0 as isize) {
             continue;
         }
-        found = true;
         // A view of this window that cannot be read could be the tab in front: the tabs cannot be told apart.
         let view = view_of(&app).ok_or(Unread::NoPath)?;
         let shown = IUnknown_GetWindow(&view).map_err(|_| Unread::NoPath)?;
-        if IsWindowVisible(shown).as_bool() && IsChild(window, shown).as_bool() {
-            visible.push(view);
-        }
+        let guard = IsWindowVisible(shown).as_bool() && IsChild(window, shown).as_bool();
+        views.push((view, guard));
     }
-    match visible.as_slice() {
-        [view] => path_of(view),
-        _ if !found => Err(Unread::Gone),
+    match the_only(views)? {
+        (view, true) => path_of(&view),
+        (_, false) => Err(Unread::NoPath),
+    }
+}
+
+/// The one view of a window: none in the shell's list is `Gone`, several (tabs, which cannot be told apart) are
+/// `NoPath`.
+fn the_only<T>(mut views: Vec<T>) -> Result<T, Unread> {
+    match views.len() {
+        0 => Err(Unread::Gone),
+        1 => Ok(views.remove(0)),
         _ => Err(Unread::NoPath),
     }
 }
@@ -83,4 +92,22 @@ unsafe fn path_of(view: &IShellView) -> Result<String, Unread> {
     let path = name.to_string().map_err(|_| Unread::NoPath);
     CoTaskMemFree(Some(name.0 as _));
     path.and_then(|p| if p.is_empty() { Err(Unread::NoPath) } else { Ok(p) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_window_with_one_view_is_read() {
+        // One view, met or not by the visible-and-child guard: that one, which the guard then decides on.
+        assert_eq!(the_only(vec![("one", true)]), Ok(("one", true)));
+        assert_eq!(the_only(vec![("one", false)]), Ok(("one", false)));
+        // Several views: no folder from any of them, whatever their visibility, all shown or one shown.
+        assert_eq!(the_only(vec![("one", true), ("two", true), ("three", true)]), Err(Unread::NoPath));
+        assert_eq!(the_only(vec![("one", false), ("two", true)]), Err(Unread::NoPath));
+        assert_eq!(the_only(vec![("one", false), ("two", false)]), Err(Unread::NoPath));
+        // None: the window is not in the shell's list.
+        assert_eq!(the_only(Vec::<(&str, bool)>::new()), Err(Unread::Gone));
+    }
 }
