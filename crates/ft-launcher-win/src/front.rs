@@ -1,5 +1,5 @@
 //! The window in front at summon (03's REQ-303, K-19, K-20): what kind of window it is, read from its class and its
-//! process's file name with no message sent to it, and when File Explorer's folder is read. A folder is read on a
+//! process's program path with no message sent to it, and when File Explorer's folder is read. A folder is read on a
 //! helper thread, one read at a time; this file decides which showing gets which answer.
 
 use std::sync::Mutex;
@@ -26,7 +26,8 @@ pub enum Classified {
     FileManager { program: String, key: Key },
 }
 
-/// The kind of `hwnd`: a File Explorer window is of class `CabinetWClass` in a process whose file is `explorer.exe`.
+/// The kind of `hwnd`: a File Explorer window is of class `CabinetWClass` in a process whose program is the
+/// system's own File Explorer, `explorer.exe` in the Windows folder.
 pub fn classify(hwnd: HWND) -> Classified {
     let mut buf = [0u16; 64];
     // SAFETY: plain queries on a window handle; the buffer outlives the call.
@@ -36,15 +37,32 @@ pub fn classify(hwnd: HWND) -> Classified {
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         (String::from_utf16_lossy(&buf[..n]), pid, tid)
     };
-    let program = program_of(pid).unwrap_or_default();
-    if class == "CabinetWClass" && program.eq_ignore_ascii_case("explorer.exe") && tid != 0 {
+    let image = program_of(pid).unwrap_or_default();
+    let explorer = windows_folder().is_some_and(|w| is_system_explorer(&image, &w));
+    let program = image.rsplit(['\\', '/']).next().unwrap_or_default().to_owned();
+    if class == "CabinetWClass" && explorer && tid != 0 {
         Classified::FileManager { program, key: (hwnd.0 as isize, pid, tid) }
     } else {
         Classified::Other(FrontWindow { program, kind: WindowKind::Other })
     }
 }
 
-/// The file name of process `pid`'s program, with no message to any of its windows.
+/// Whether `image`, a process's full program path, is `explorer.exe` in the Windows folder `windows`, compared
+/// without case.
+fn is_system_explorer(image: &str, windows: &str) -> bool {
+    let windows = windows.trim_end_matches('\\');
+    !windows.is_empty() && image.to_lowercase() == format!("{windows}\\explorer.exe").to_lowercase()
+}
+
+/// The Windows folder, as recorded.
+fn windows_folder() -> Option<String> {
+    use windows::Win32::UI::Shell::{FOLDERID_Windows, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
+    // SAFETY: the returned string is ours and freed by `take_co_string`.
+    let p = unsafe { SHGetKnownFolderPath(&FOLDERID_Windows, KF_FLAG_DONT_VERIFY, None) }.ok()?;
+    Some(unsafe { crate::util::take_co_string(p) }).filter(|w| !w.is_empty())
+}
+
+/// The full path of process `pid`'s program, with no message to any of its windows.
 fn program_of(pid: u32) -> Option<String> {
     // SAFETY: a query-only handle, closed once; the buffer outlives the call.
     unsafe {
@@ -54,8 +72,7 @@ fn program_of(pid: u32) -> Option<String> {
         let named = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(process);
         named.ok()?;
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit(['\\', '/']).next().map(str::to_owned)
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
 
@@ -214,6 +231,31 @@ impl Reads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explorer_in_the_windows_folder_is_file_explorer() {
+        for windows in [r"C:\Windows", r"C:\WINDOWS\", r"c:\windows"] {
+            for image in [r"C:\Windows\explorer.exe", r"c:\windows\EXPLORER.EXE", r"C:\WINDOWS\Explorer.exe"] {
+                assert!(is_system_explorer(image, windows), "{image} in {windows}");
+            }
+            for image in [
+                "explorer.exe",
+                r"C:\Users\x\Downloads\explorer.exe",
+                r"C:\Windows\System32\explorer.exe",
+                r"C:\Windows\explorer.exe.exe",
+                r"C:\Windows\explorer.exe ",
+                r"C:\Windows\xexplorer.exe",
+                r"C:\Windowsexplorer.exe",
+                r"D:\Windows\explorer.exe",
+                r"\\host\share\Windows\explorer.exe",
+                "",
+            ] {
+                assert!(!is_system_explorer(image, windows), "{image} in {windows}");
+            }
+        }
+        assert!(!is_system_explorer(r"\explorer.exe", ""));
+        assert!(!is_system_explorer(r"\explorer.exe", r"\"));
+    }
 
     const A: Key = (1, 10, 100);
     const B: Key = (2, 20, 200);
