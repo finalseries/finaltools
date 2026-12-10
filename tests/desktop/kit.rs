@@ -1235,13 +1235,20 @@ pub struct State {
     pub started: Vec<StartedLine>,
 }
 
-/// A terminal start the test build recorded.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A terminal start the test build recorded. Its `Debug` prints only whether it was the custom command and how many
+/// arguments it had; tests compare its fields.
+#[derive(Clone, Default, PartialEq)]
 pub struct StartedLine {
     pub custom: bool,
     pub exe: String,
     pub dir: String,
     pub args: Vec<String>,
+}
+
+impl std::fmt::Debug for StartedLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartedLine").field("custom", &self.custom).field("args", &self.args.len()).finish_non_exhaustive()
+    }
 }
 
 /// 03's attached content as the state file reports it.

@@ -288,9 +288,9 @@ impl System for Shell {
     }
 }
 
-/// What a [`Recorder`] was handed instead of a browser or Explorer.
+/// What a [`Recorder`] was handed instead of a browser or Explorer. Its `Debug` names the kind only.
 #[cfg(feature = "desktop-tests")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Handed {
     Address(String),
     Explorer(String),
@@ -298,6 +298,18 @@ pub enum Handed {
     /// A terminal start that was not a test helper's: the file, the arguments, the start folder, and whether it
     /// came from the custom command.
     Start { exe: String, args: Vec<String>, dir: String, custom: bool },
+}
+
+#[cfg(feature = "desktop-tests")]
+impl std::fmt::Debug for Handed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Handed::Address(_) => f.write_str("Address(..)"),
+            Handed::Explorer(_) => f.write_str("Explorer(..)"),
+            Handed::Power(p) => write!(f, "Power({p:?})"),
+            Handed::Start { custom, .. } => f.debug_struct("Start").field("custom", custom).finish_non_exhaustive(),
+        }
+    }
 }
 
 /// The system of a `desktop-tests` build: real reads and real file manager windows on local paths, and a record in

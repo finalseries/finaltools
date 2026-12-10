@@ -9,6 +9,11 @@ fn programs(list: &[Launch]) -> Vec<&str> {
     list.iter().map(|l| l.program.as_str()).collect()
 }
 
+/// A launch's fields, compared without its `Debug`, which prints none of them.
+fn fields(l: &Launch) -> (String, Vec<String>, String) {
+    (l.program.clone(), l.args.clone(), l.dir.clone())
+}
+
 fn strings(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
@@ -52,15 +57,15 @@ fn req_332_each_preset_and_its_fallbacks() {
 #[test]
 fn req_332_windows_terminal_opens_in_its_start_folder() {
     let list = launches(Terminal::WindowsTerminal, r"D:\a;b", true);
-    assert_eq!(list, [Launch { program: "wt.exe".into(), args: strings(&["-d", "."]), dir: r"D:\a;b".into() }]);
-    assert_eq!(launches(Terminal::WindowsTerminal, r"D:\a;b", false), []);
+    assert_eq!(list.iter().map(fields).collect::<Vec<_>>(), [("wt.exe".into(), strings(&["-d", "."]), r"D:\a;b".into())]);
+    assert!(launches(Terminal::WindowsTerminal, r"D:\a;b", false).is_empty());
     assert_eq!(programs(&launches(Terminal::SystemDefault, r"D:\a;b", false)), ["pwsh.exe", "powershell.exe", "cmd.exe"]);
 }
 
 #[test]
 fn req_332_presets_ignore_the_custom_command() {
     assert_eq!(programs(&launches(Terminal::CommandPrompt, r"D:\x", true)), ["cmd.exe"]);
-    assert_eq!(launches(Terminal::Custom, r"D:\x", true), []);
+    assert!(launches(Terminal::Custom, r"D:\x", true).is_empty());
     assert_eq!(CustomCommand::parse("term.exe"), Err(CommandError::NoPlaceholder));
 }
 
@@ -88,7 +93,7 @@ fn k26_a_folder_with_an_ampersand_stays_one_argument() {
         let line = r#""C:\Program Files\Term\term.exe" --cwd {path}"#;
         let launch = CustomCommand::parse(line).unwrap().plan(&Started { path: program, name: "term.exe" }, dir, true);
         let expected = Launch { program: program.into(), args: strings(&["--cwd", dir]), dir: dir.into() };
-        assert_eq!(launch.as_ref(), Ok(&expected));
+        assert_eq!(launch.as_ref().map(fields), Ok(fields(&expected)));
         let line = expected.command_line();
         assert_eq!(split_command_line(&line), strings(&[program, "--cwd", dir]), "{dir:?}");
     }
@@ -231,7 +236,7 @@ fn plan_known_readers() {
 fn plan_unknown_program_keeps_one_argument() {
     let dir = r"D:\a & calc";
     let launch = plan("term.exe --cwd {path}", "term.exe", dir, true).unwrap();
-    assert_eq!(launch, Launch { program: tool("term.exe"), args: strings(&["--cwd", dir]), dir: dir.into() });
+    assert_eq!(fields(&launch), (tool("term.exe"), strings(&["--cwd", dir]), dir.into()));
 }
 
 #[test]
@@ -278,7 +283,7 @@ fn wt_walk_places() {
 fn wt_exact_shape_when_dot_fails() {
     for (line, flag) in [("wt -d {path}", "-d"), ("wt.exe --startingDirectory {path}", "--startingDirectory")] {
         let launch = plan(line, "wt.exe", r"D:\工程 A&B", false).unwrap();
-        assert_eq!(launch, Launch { program: tool("wt.exe"), args: strings(&[flag, r"D:\工程 A&B"]), dir: r"D:\工程 A&B".into() });
+        assert_eq!(fields(&launch), (tool("wt.exe"), strings(&[flag, r"D:\工程 A&B"]), r"D:\工程 A&B".into()));
         assert_eq!(plan(line, "wt.exe", r"D:\a;b", false), Err(Refusal::Semicolon), "{line}");
     }
     for line in ["wt -d {path} pwsh", "wt nt -d {path}", "wt -w 0 -d {path}", "wt -d {path} -d {path}"] {
@@ -339,6 +344,16 @@ fn req_333_a_custom_command_with_a_line_break_is_refused() {
 }
 
 /// An empty program is written as `""`, so the first argument stays an argument.
+#[test]
+fn a_launch_debug_prints_no_program_argument_or_folder() {
+    let launch = plan(r"term.exe --label secret-word {path}", "term.exe", r"D:\私人 folder", true).unwrap();
+    let shown = format!("{launch:?} {:?} {:?}", Ok::<_, Refusal>(&launch), [&launch]);
+    for word in ["term", "secret-word", "私人", "folder", "--label", r"D:\"] {
+        assert!(!shown.contains(word), "{word} in {shown}");
+    }
+    assert!(shown.contains("Launch"), "{shown}");
+}
+
 #[test]
 fn joining_an_empty_program_keeps_the_arguments_in_place() {
     let args = strings(&["a", "b c"]);

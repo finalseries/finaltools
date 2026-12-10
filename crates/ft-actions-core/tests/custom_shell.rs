@@ -63,6 +63,8 @@ fn req_333_the_folder_outside_a_shell_or_as_pwsh_working_directory_is_kept() {
         let path = format!(r"C:\Tools\{name}");
         let launch = CustomCommand::parse(line).map(|c| c.plan(&Started { path: &path, name }, dir, true));
         let expected = args.map(|a| Launch { program: path.clone(), args: a.iter().map(|w| (*w).to_owned()).collect(), dir: dir.into() });
-        assert_eq!(launch, Ok(expected), "{line:?}");
+        // Compared by fields: a launch's `Debug` prints none of them.
+        let fields = |l: Launch| (l.program, l.args, l.dir);
+        assert_eq!(launch.map(|r| r.map(fields)), Ok(expected.map(fields)), "{line:?}");
     }
 }

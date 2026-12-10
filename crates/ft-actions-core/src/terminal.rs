@@ -24,14 +24,20 @@ pub enum Terminal {
 }
 
 /// One way to start the terminal. The caller tries a list of them in order and starts the first whose
-/// program is installed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// program is installed. Its `Debug` prints neither the program, the arguments nor the folder.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Launch {
     /// A file name to find on the system, or the path the custom command gives.
     pub program: String,
     pub args: Vec<String>,
     /// The process's start folder.
     pub dir: String,
+}
+
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch").field("args", &self.args.len()).finish_non_exhaustive()
+    }
 }
 
 impl Launch {
