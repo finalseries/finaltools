@@ -2075,6 +2075,8 @@ impl OwnExplorer {
     /// The process that asks File Explorer for the window is waited for at most this long, and never killed: it
     /// may be the shell itself.
     const ASK_WAIT: Duration = Duration::from_secs(10);
+    /// One read of the window's folder is waited for at most this long.
+    const READ_WAIT: Duration = Duration::from_secs(2);
 
     pub fn open(folder: &Path) -> OwnExplorer {
         let before = windows_of("CabinetWClass", "");
@@ -2092,7 +2094,7 @@ impl OwnExplorer {
         // From here the window is closed when the test ends, pass or fail, if it still shows this folder.
         let own = OwnExplorer { hwnd, folder: folder.to_path_buf() };
         assert!(
-            wait_until(WAIT, || folder_of_window(hwnd).is_some_and(|f| same_path(&f, folder))),
+            wait_until(WAIT, || folder_within(hwnd, Self::READ_WAIT).is_some_and(|f| same_path(&f, folder))),
             "the new File Explorer window shows {}; it is closed only if it comes to show that folder",
             folder.display()
         );
@@ -2119,10 +2121,21 @@ impl OwnExplorer {
 
 impl Drop for OwnExplorer {
     fn drop(&mut self) {
-        if folder_of_window(self.hwnd).is_some_and(|f| same_path(&f, &self.folder)) {
+        if folder_within(self.hwnd, Self::READ_WAIT).is_some_and(|f| same_path(&f, &self.folder)) {
             close(self.hwnd);
         }
     }
+}
+
+/// [`folder_of_window`] on a helper thread, waited for at most `within`: a File Explorer that does not answer gives
+/// `None`, and the call left blocked ends with the test process.
+fn folder_within(hwnd: HWND, within: Duration) -> Option<PathBuf> {
+    let h = hwnd.0 as isize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(folder_of_window(HWND(h as *mut _)));
+    });
+    rx.recv_timeout(within).ok().flatten()
 }
 
 /// The folder one File Explorer window shows: the shell's list is searched by handle, and only that entry's folder
