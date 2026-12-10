@@ -2030,38 +2030,64 @@ mod history_actions {
                 })
                 .collect()
         };
-        // Per take, from the trace: the write's close and the keys' send on one monotonic clock (`Instant`, printed as
-        // `mono`), and each hold after the write as (who, from, to) in ms after that same close. The watch's offsets
-        // count from the very instant its line prints as `mono` (ft-clip-win's diag.rs, `mono_of(start)`), and the
-        // keys' line reads the same clock (paste.rs, `sent_mono`), so the two sides share one clock and one zero.
-        type Watch = (f64, Vec<(String, f64, f64)>);
-        let trace = |l: &Launcher| -> Result<(Vec<Watch>, Vec<f64>), String> {
-            let mono = |line: &str| -> Result<f64, String> {
-                let at = line.find("(mono ").ok_or_else(|| format!("no mono time: {line:?}"))?;
-                let v = line[at + "(mono ".len()..].split(')').next().and_then(|v| v.parse().ok());
-                v.ok_or_else(|| format!("a mono time that is not a number: {line:?}"))
+        // The trace on one monotonic clock (`Instant`, printed as `mono`; ft-clip-win's diag.rs, `mono_of`): each
+        // watch prints the instant its hold offsets count from (`mono_of(start)`, taken on the clipboard thread after
+        // the take's write closed the clipboard) and its last look; each hold line carries its watch's zero as a key;
+        // the paste's decision and its keys print their own readings (paste.rs, `decided`, `sent_mono`).
+        struct Watch {
+            zero: f64,
+            declared: usize,
+            last_look: f64,
+            holds: Vec<(u32, f64, f64)>,
+        }
+        struct Trace {
+            watches: Vec<Watch>,
+            decided: Vec<f64>,
+            sent: Vec<f64>,
+        }
+        let trace = |l: &Launcher| -> Result<Trace, String> {
+            let after = |line: &str, key: &str, end: char| -> Result<String, String> {
+                let at = line.find(key).ok_or_else(|| format!("no {key:?} in {line:?}"))?;
+                Ok(line[at + key.len()..].split(end).next().unwrap_or("").to_string())
             };
-            let (mut writes, mut sent, mut holds) = (Vec::new(), Vec::new(), Vec::new());
+            let num = |line: &str, key: &str, end: char| -> Result<f64, String> {
+                after(line, key, end)?.parse().map_err(|_| format!("{key:?} not followed by a number in {line:?}"))
+            };
+            let (mut watches, mut decided, mut sent) = (Vec::new(), Vec::new(), Vec::new());
+            let mut holds: std::collections::HashMap<String, Vec<(u32, f64, f64)>> = Default::default();
             for line in l.log_text().lines() {
                 if let Some(i) = line.find("diag: watch: hold by ") {
-                    let rest = &line[i + "diag: watch: hold by ".len()..];
+                    let rest = &line[i..];
                     let j = rest.rfind(" from +").ok_or_else(|| format!("a hold without its start: {line:?}"))?;
-                    let (a, b) = rest[j + " from +".len()..].split_once(" to +").ok_or_else(|| format!("a hold without its end: {line:?}"))?;
-                    match (a.parse(), b.split(' ').next().unwrap_or("").parse()) {
-                        (Ok(a), Ok(b)) => holds.push((rest[..j].to_string(), a, b)),
-                        _ => return Err(format!("hold times that are not numbers: {line:?}")),
-                    }
+                    let who = &rest[..j];
+                    let pid = who.rfind(" pid ").and_then(|p| who[p + " pid ".len()..].split(' ').next()?.parse().ok());
+                    let pid: u32 = pid.ok_or_else(|| format!("a hold without a pid: {line:?}"))?;
+                    let hold = (pid, num(&rest[j..], " from +", ' ')?, num(&rest[j..], " to +", ' ')?);
+                    holds.entry(after(line, "(watch mono ", ')')?).or_default().push(hold);
                 } else if line.contains("diag: watch: the take's write closed at ") {
-                    writes.push((mono(line)?, std::mem::take(&mut holds)));
+                    let zero = after(line, "(mono ", ')')?;
+                    let declared = after(line, "); ", ' ')?.parse().map_err(|_| format!("no hold count in {line:?}"))?;
+                    let last_look = num(line, "the last look at +", ' ')?;
+                    watches.push((zero, declared, last_look));
+                } else if line.contains("diag: paste moment ") {
+                    decided.push(num(line, "(mono ", ')')?);
                 } else if line.contains("diag: paste keys ") {
-                    sent.push(mono(line)?);
+                    sent.push(num(line, "(mono ", ')')?);
                 }
             }
-            if holds.is_empty() {
-                Ok((writes, sent))
-            } else {
-                Err(format!("holds without their watch's close line: {holds:?}"))
+            let mut out = Vec::new();
+            for (zero, declared, last_look) in watches {
+                let found = holds.remove(&zero).unwrap_or_default();
+                let zero = zero.parse().map_err(|_| format!("a watch zero that is not a number: {zero:?}"))?;
+                out.push(Watch { zero, declared, last_look, holds: found });
             }
+            if !holds.is_empty() {
+                return Err(format!("hold lines whose watch printed no close line: {:?}", holds.keys().collect::<Vec<_>>()));
+            }
+            out.sort_by(|a, b| a.zero.total_cmp(&b.zero));
+            decided.sort_by(f64::total_cmp);
+            sent.sort_by(f64::total_cmp);
+            Ok(Trace { watches: out, decided, sent })
         };
         let take_second_row = |what: &str| -> String {
             desk.focus_editor();
@@ -2092,21 +2118,36 @@ mod history_actions {
             for (moment, at) in &m {
                 assert!(moment == "Send" && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
             }
-            // The rival really held before the keys, and the keys went strictly later than the end of every hold that
-            // began before them, on the one clock and zero of `trace`. The watch looks about every 0.5 ms and a hold's
-            // end is its last look: a pass proves the keys went after the last look that saw each holder, not finer
-            // than a look, and a hold shorter than a look can go unseen.
-            assert!(wait_until(WAIT, || trace(&l).is_ok_and(|(w, _)| w.len() >= 5)), "a watch per take: {:?}", trace(&l));
-            let (writes, sent) = trace(&l).unwrap_or_else(|e| panic!("the takes' trace: {e}"));
-            assert_eq!((writes.len(), sent.len()), (5, 5), "one watch and one keys line per take: {writes:?} {sent:?}");
-            for (k, ((closed, holds), keys)) in writes.iter().zip(&sent).enumerate() {
-                let at = (keys - closed) * 1000.0;
+            // Each take is paired with its watch by the monotonic order of write, decision, keys and the next write.
+            // The floor: the decision, counted from the watch's zero, at least 150 ms. That zero is taken on the
+            // clipboard thread before the write's reply reaches the take (io/mod.rs, `watch_after_write` before
+            // `reply.send`), so it is never later than the moment's own zero, stamped after the take returns
+            // (ops.rs): this floor rejects every decision the moment's floor rejected, except when that zero was late.
+            // On top of it: the spawned rival (by its process id) was seen holding at a look before the keys' stamp;
+            // the stamp, read just before the keys are built and injected, is strictly later than the last look that
+            // saw each holder seen before it, and earlier than the watch's last look, so no holder seen before it was
+            // still held at that last look. A release is only placed between a hold's last look and the next look,
+            // about 0.5 ms later unless the watcher was delayed; a hold shorter than a look, a hold that began after
+            // the stamp, and whether the rival's hold answered this write or an earlier change are not shown.
+            let rival = _rival.0.id();
+            assert!(wait_until(WAIT, || trace(&l).is_ok_and(|t| t.watches.len() >= 5)), "a watch per take: {:?}", trace(&l).err());
+            let Trace { watches, decided, sent } = trace(&l).unwrap_or_else(|e| panic!("the takes' trace: {e}"));
+            assert_eq!((watches.len(), decided.len(), sent.len()), (5, 5, 5), "one watch, one decision and one keys line per take");
+            for (k, w) in watches.iter().enumerate() {
+                let next = watches.get(k + 1).map_or(f64::INFINITY, |n| n.zero);
+                assert!(w.zero < decided[k] && decided[k] <= sent[k] && sent[k] < next, "take {k}: write, decision, keys and the next write out of order");
+                assert_eq!(w.holds.len(), w.declared, "take {k}: the watch declared {} holds, {} hold lines found", w.declared, w.holds.len());
+                let (decision, at) = ((decided[k] - w.zero) * 1000.0, (sent[k] - w.zero) * 1000.0);
+                assert!(decision >= 150.0, "take {k}: decided at +{decision:.3} ms after the write's close; moments {m:?}");
+                assert!(at < w.last_look, "take {k}: the keys at +{at:.3} ms went after the watch's last look at +{:.3} ms", w.last_look);
                 assert!(
-                    holds.iter().any(|(who, a, _)| who.ends_with("ft-probe.exe") && *a < at),
-                    "take {k}: the rival held before the keys at +{at:.3} ms: {holds:?}; moments {m:?}"
+                    w.holds.iter().any(|(pid, a, _)| *pid == rival && *a < at),
+                    "take {k}: the rival (pid {rival}) held before the keys at +{at:.3} ms: {:?}; moments {m:?}",
+                    w.holds
                 );
-                for (who, a, b) in holds.iter().filter(|(_, a, _)| *a < at) {
-                    assert!(at > *b, "take {k}: the keys at +{at:.3} ms while {who} held from +{a} to +{b} ms; moments {m:?}");
+                for (pid, a, b) in w.holds.iter().filter(|(_, a, _)| *a < at) {
+                    assert!(*b < w.last_look, "take {k}: pid {pid}, holding from +{a} ms, still held at the watch's last look");
+                    assert!(at > *b, "take {k}: the keys at +{at:.3} ms while pid {pid} held from +{a} to +{b} ms; moments {m:?}");
                 }
             }
         }

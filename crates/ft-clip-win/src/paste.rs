@@ -169,9 +169,11 @@ pub fn deliver(origin: Option<isize>, paste: bool, written: Option<Instant>) -> 
         std::thread::sleep(PASTE_POLL);
     };
     crate::diag::line(|| {
+        // The decision on the trace's monotonic clock, read right before the moment below.
+        let decided = crate::diag::mono();
+        let at = written.elapsed().as_secs_f64() * 1000.0;
         format!(
-            "diag: paste moment {moment:?} at +{:.1} ms after the write, {looks} looks from the floor, {held_looks} saw a holder",
-            written.elapsed().as_secs_f64() * 1000.0
+            "diag: paste moment {moment:?} at +{at:.1} ms after the write, {looks} looks from the floor, {held_looks} saw a holder (mono {decided:.6})"
         )
     });
     let held: Vec<u16> = MODIFIERS.iter().copied().filter(|k| key_down(*k)).collect();
