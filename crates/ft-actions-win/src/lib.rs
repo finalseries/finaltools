@@ -383,3 +383,73 @@ impl System for Recorder {
         self.keep(Handed::Start { exe, args: s.launch.args.clone(), dir: s.launch.dir.clone(), custom: s.custom })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The real identification, and a count of start requests in place of starting anything.
+    #[derive(Default)]
+    struct Counting {
+        starts: AtomicUsize,
+    }
+
+    impl System for Counting {
+        fn home(&self) -> Option<String> {
+            None
+        }
+        fn variable(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn kind(&self, _: &Path) -> Option<Kind> {
+            None
+        }
+        fn open_address(&self, _: &str) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn open_folder(&self, _: &Path) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn select_in_folder(&self, _: &Path) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn select_in_explorer(&self, _: &Path) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn identify(&self, word: &str) -> Result<(PathBuf, String), Failure> {
+            shell::identify(word)
+        }
+        fn start(&self, _: &Start) -> Outcome {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Outcome::Done
+        }
+    }
+
+    #[test]
+    fn a_folder_named_like_a_program_is_refused_with_no_start() {
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let temp = PathBuf::from(temp.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let root = temp.join(format!("ft-folder-program-{}", std::process::id()));
+        let folder = root.join("x.exe");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut programs = vec![folder.clone()];
+        if std::os::windows::fs::symlink_dir(&folder, root.join("link.exe")).is_ok() {
+            programs.push(root.join("link.exe"));
+        }
+        let dir = root.to_str().unwrap();
+        for program in &programs {
+            let word = program.to_str().unwrap();
+            assert_eq!(refused_spelling(word), None, "the spelling passes, so identification decides: {word}");
+            assert_eq!(shell::identify(word).map(|_| ()), Err(Failure::CommandRefused), "{word}");
+            let system = Counting::default();
+            let outcome = custom(&format!("\"{word}\" {{path}}"), dir, &system);
+            assert_eq!(outcome, Outcome::Failed(Failure::CommandRefused), "{word}");
+            assert_eq!(system.starts.load(Ordering::SeqCst), 0, "{word}: no start request");
+        }
+        // A real program file passes identification.
+        let exe = std::env::current_exe().unwrap();
+        assert!(shell::identify(exe.to_str().unwrap()).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

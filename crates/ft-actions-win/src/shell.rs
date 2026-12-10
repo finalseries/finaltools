@@ -42,23 +42,54 @@ pub(crate) fn find(file: &str) -> Option<PathBuf> {
     places.into_iter().flatten().find(|p| present(p))
 }
 
-/// Whether a program file is there. An app execution alias is a reparse point that `metadata` cannot follow, so
-/// presence is read with `symlink_metadata`; a folder is not a program file.
+/// What a candidate program path leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    /// A file, directly or through links.
+    File,
+    /// An app execution alias: a reparse point `metadata` cannot follow (error 1920).
+    Alias,
+    /// A folder, directly or through links.
+    Folder,
+    /// A link whose target is not there.
+    Dangling,
+    Missing,
+}
+
+fn entry(p: &Path) -> Entry {
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_file() => Entry::File,
+        Ok(_) => Entry::Folder,
+        Err(e) if e.raw_os_error() == Some(1920) && is_reparse_point(p) => Entry::Alias,
+        Err(_) if std::fs::symlink_metadata(p).is_ok() => Entry::Dangling,
+        Err(_) => Entry::Missing,
+    }
+}
+
+/// Whether an entry can be a program: it leads to a file, or is an app execution alias that cannot be followed. A
+/// dangling link, a folder and a link to a folder are skipped, and the lookup goes on to the next place.
+fn is_program(e: Entry) -> bool {
+    matches!(e, Entry::File | Entry::Alias)
+}
+
+/// Whether a program file is there, by [`is_program`]; the preset's `find` and the bare-name lookup share it.
 fn present(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
+    is_program(entry(p))
 }
 
 /// The file a custom command's program word names, without starting it (REQ-333): a bare name is looked for in
 /// the system folder, the Windows folder and each local absolute `PATH` folder (never the current folder, ours, or
 /// a network folder), with `.exe` added when it has none; then the path is resolved through links, short names and
 /// alternate spellings. An app execution alias cannot be resolved (error 1920); it is taken as its resolved folder
-/// and its own name. A file that resolves to anything but a drive path (a link to a share) is refused. The word was
+/// and its own name. A file that resolves to anything but a drive path (a link to a share) is refused, and so is a
+/// resolved path that is not a file (a folder, or a link to one), before anything is asked to start. The word was
 /// checked by `refused_spelling` before.
 pub(crate) fn identify(word: &str) -> Result<(PathBuf, String), Failure> {
     let found = if word.contains(['\\', '/']) { Some(PathBuf::from(word)) } else { look_up(word) };
     let Some(path) = found else { return Err(Failure::NotInstalled) };
     let resolved = match std::fs::canonicalize(&path) {
-        Ok(p) => p,
+        Ok(p) if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) => p,
+        Ok(_) => return Err(Failure::CommandRefused),
         Err(e) if e.raw_os_error() == Some(1920) && is_reparse_point(&path) => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(Failure::NotInstalled) };
             std::fs::canonicalize(parent).map_err(|_| Failure::NotInstalled)?.join(name)
@@ -90,14 +121,15 @@ fn look_up(name: &str) -> Option<PathBuf> {
         let local_absolute = text.len() > 2 && text.as_bytes()[1] == b':' && text[2..].starts_with(['\\', '/']);
         local_absolute && Some(f) != ours.as_ref()
     }));
-    first_present(&folders, name, &present)
+    first_present(&folders, name, &entry)
 }
 
-/// The first of `folders` holding `name`, with `.exe` tried first when it has none, by `present`.
-fn first_present(folders: &[PathBuf], name: &str, present: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+/// The first of `folders` holding a program `name`, with `.exe` tried first when it has none: what `entry` says of
+/// each candidate is judged by [`is_program`].
+fn first_present(folders: &[PathBuf], name: &str, entry: &dyn Fn(&Path) -> Entry) -> Option<PathBuf> {
     let names: Vec<String> =
         if name.to_ascii_lowercase().ends_with(".exe") { vec![name.to_owned()] } else { vec![format!("{name}.exe"), name.to_owned()] };
-    folders.iter().flat_map(|f| names.iter().map(move |n| f.join(n))).find(|p| present(p))
+    folders.iter().flat_map(|f| names.iter().map(move |n| f.join(n))).find(|p| is_program(entry(p)))
 }
 
 fn is_reparse_point(path: &Path) -> bool {
@@ -219,15 +251,16 @@ mod tests {
 
     #[test]
     fn a_bare_name_finds_an_alias_metadata_cannot_follow() {
-        // The alias is there for `symlink_metadata` only; nothing at these paths exists for `metadata`.
+        // The alias is an entry `metadata` cannot follow; nothing at these paths exists on disk.
         let folders = [PathBuf::from(r"Q:\nowhere\System32"), PathBuf::from(r"Q:\nowhere\WindowsApps")];
         let alias = PathBuf::from(r"Q:\nowhere\WindowsApps\wt.exe");
-        let only_the_alias = |p: &Path| p == alias;
-        assert_eq!(first_present(&folders, "wt", &only_the_alias), Some(alias.clone()));
-        assert_eq!(first_present(&folders, "WT.EXE", &|p: &Path| p == Path::new(r"Q:\nowhere\WindowsApps\WT.EXE")), Some(PathBuf::from(r"Q:\nowhere\WindowsApps\WT.EXE")));
-        assert_eq!(first_present(&folders, "pwsh", &only_the_alias), None);
+        let only = |hit: PathBuf, e: Entry| move |p: &Path| if p == hit { e } else { Entry::Missing };
+        assert_eq!(first_present(&folders, "wt", &only(alias.clone(), Entry::Alias)), Some(alias.clone()));
+        let upper = PathBuf::from(r"Q:\nowhere\WindowsApps\WT.EXE");
+        assert_eq!(first_present(&folders, "WT.EXE", &only(upper.clone(), Entry::Alias)), Some(upper));
+        assert_eq!(first_present(&folders, "pwsh", &only(alias.clone(), Entry::Alias)), None);
         // `.exe` is tried before the name as typed, folder by folder.
-        let both = |p: &Path| p == Path::new(r"Q:\nowhere\System32\wt") || p == alias;
+        let both = |p: &Path| if p == Path::new(r"Q:\nowhere\System32\wt") || p == alias { Entry::File } else { Entry::Missing };
         assert_eq!(first_present(&folders, "wt", &both), Some(PathBuf::from(r"Q:\nowhere\System32\wt")));
         // The lookup's check is the preset's: a folder is no program, a missing file is not there.
         let dir = std::env::temp_dir();
@@ -235,5 +268,35 @@ mod tests {
         assert!(!present(&dir.join("ft-no-such-program-4f1c.exe")));
         let exe = std::env::current_exe().unwrap();
         assert!(present(&exe));
+    }
+
+    #[test]
+    fn what_cannot_be_a_program_is_skipped_and_the_lookup_goes_on() {
+        let folders = [PathBuf::from(r"Q:\early"), PathBuf::from(r"Q:\late")];
+        let early = PathBuf::from(r"Q:\early\term.exe");
+        let late = PathBuf::from(r"Q:\late\term.exe");
+        // A dangling entry, a folder or a link to one in an earlier place: the working program in the later one.
+        for skipped in [Entry::Dangling, Entry::Folder, Entry::Missing] {
+            let e = |p: &Path| if p == early { skipped } else if p == late { Entry::File } else { Entry::Missing };
+            assert_eq!(first_present(&folders, "term", &e), Some(late.clone()), "{skipped:?}");
+        }
+        // A link to a folder named `x.exe`, alone: not found.
+        let folder_link = |p: &Path| if p == Path::new(r"Q:\early\x.exe") { Entry::Folder } else { Entry::Missing };
+        assert_eq!(first_present(&folders, "x", &folder_link), None);
+        assert!(is_program(Entry::File) && is_program(Entry::Alias));
+        // On disk: a folder named `x.exe` is a folder; links when this account may make them.
+        let root = std::env::temp_dir().join(format!("ft-entry-{}", std::process::id()));
+        let folder = root.join("x.exe");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(entry(&folder), Entry::Folder);
+        assert_eq!(entry(&root.join("none.exe")), Entry::Missing);
+        assert_eq!(entry(&std::env::current_exe().unwrap()), Entry::File);
+        if std::os::windows::fs::symlink_dir(&folder, root.join("link.exe")).is_ok() {
+            assert_eq!(entry(&root.join("link.exe")), Entry::Folder);
+        }
+        if std::os::windows::fs::symlink_file(root.join("gone.exe"), root.join("dangling.exe")).is_ok() {
+            assert_eq!(entry(&root.join("dangling.exe")), Entry::Dangling);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
