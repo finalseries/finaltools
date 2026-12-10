@@ -4,6 +4,12 @@
 use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -57,31 +63,26 @@ pub(crate) enum Entry {
     Missing,
 }
 
-/// The reparse tag of an app execution alias.
+/// The reparse tag of an app execution alias. Spelled here: the binding's constant is in
+/// `Win32::System::SystemServices`, a feature this crate does not enable.
 pub(crate) const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
-
-// The `windows` crate's own import macro: this call is in no feature this crate enables.
-windows::core::link!("kernel32.dll" "system" fn GetFileInformationByHandleEx(file: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32);
 
 /// The reparse tag of the entry at `p` itself, not followed: read from its attribute-and-tag information on a handle
 /// opened for its attributes only. `None` when it is no reparse point or cannot be read.
 fn reparse_tag(p: &Path) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    #[repr(C)]
-    struct TagInfo {
-        attributes: u32,
-        tag: u32,
-    }
     let file = attributes_only(p, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
-    let mut info = TagInfo { attributes: 0, tag: 0 };
-    // SAFETY: a handle `file` owns for the call; the structure is the documented layout and outlives the call.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ATTRIBUTE_TAG_INFO, (&mut info as *mut TagInfo).cast(), std::mem::size_of::<TagInfo>() as u32)
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: a handle `file` owns for the call; the structure is the one this class fills and outlives the call.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
     };
-    (ok != 0 && info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.tag)
+    (read.is_ok() && info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0).then_some(info.ReparseTag)
 }
 
 /// What a candidate is, from what following it gave (`Ok(is_file)` or the error), its own reparse tag and whether
@@ -97,22 +98,19 @@ fn classify(followed: std::io::Result<bool>, tag: impl FnOnce() -> Option<u32>, 
 }
 
 /// The entry at `p` opened for its attributes only (a folder too), with `flags` added.
-fn attributes_only(p: &Path, flags: u32) -> std::io::Result<std::fs::File> {
+fn attributes_only(p: &Path, flags: FILE_FLAGS_AND_ATTRIBUTES) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const SHARE_ALL: u32 = 0x7;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | flags).0)
         .open(p)
 }
 
 /// Follows the entry by opening it, so an entry that cannot be opened through gives its error (1920). Not
 /// `std::fs::metadata`: for such an entry that is no link it reports the entry's own attributes, an empty file.
 fn follow(p: &Path) -> std::io::Result<bool> {
-    attributes_only(p, 0)?.metadata().map(|m| m.is_file())
+    attributes_only(p, FILE_FLAGS_AND_ATTRIBUTES(0))?.metadata().map(|m| m.is_file())
 }
 
 fn entry(p: &Path) -> Entry {
