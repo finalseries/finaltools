@@ -2315,6 +2315,7 @@ fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
     let name = kind.row().display;
     match failure {
         Failure::NoFolder => format!("无法{name}：这个文件资源管理器窗口显示的位置没有文件夹路径。"),
+        Failure::SeveralTabs => format!("无法{name}：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。"),
         Failure::NoAnswer => format!("无法{name}：文件资源管理器没有及时响应。"),
         Failure::Gone => format!("无法{name}：文件资源管理器窗口已关闭。"),
         Failure::Missing => format!("无法{name}：文件或文件夹不存在，或没有访问权限。"),
@@ -2337,6 +2338,7 @@ fn file_target(target: Result<&str, Unread>) -> String {
     match target {
         Ok(path) => path.to_owned(),
         Err(Unread::NoPath) => "此位置没有文件夹路径".to_string(),
+        Err(Unread::SeveralTabs) => "打开了多个标签页".to_string(),
         Err(Unread::NoAnswer) => "文件资源管理器没有响应".to_string(),
         Err(Unread::Gone) => "窗口已关闭".to_string(),
     }
@@ -2371,6 +2373,7 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
         Failure::Missing
         | Failure::Refused
         | Failure::NoFolder
+        | Failure::SeveralTabs
         | Failure::NoAnswer
         | Failure::Gone
         | Failure::NotInstalled
@@ -4209,6 +4212,7 @@ mod tests {
     fn every_file_action_failure_has_its_own_notice() {
         let failures = [
             Failure::NoFolder,
+            Failure::SeveralTabs,
             Failure::NoAnswer,
             Failure::Gone,
             Failure::Missing,
@@ -4234,7 +4238,13 @@ mod tests {
         assert_eq!(copy(Failure::ClipboardLate), "复制路径没有及时完成，剪贴板可能稍后改变。");
         assert_eq!(copy(Failure::ClipboardEmptied), "复制路径没有完成，剪贴板已被清空。");
         assert_eq!(file_failed_text(ContentKind::OpenInTerminal, Failure::Semicolon), "文件夹名含有「;」，Windows Terminal 无法在此打开。");
+        assert_eq!(copy(Failure::SeveralTabs), "无法复制路径：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。");
+        assert_eq!(
+            file_failed_text(ContentKind::OpenInTerminal, Failure::SeveralTabs),
+            "无法在终端打开：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。"
+        );
         assert_eq!(file_target(Err(Unread::NoPath)), "此位置没有文件夹路径");
+        assert_eq!(file_target(Err(Unread::SeveralTabs)), "打开了多个标签页");
         assert_eq!(file_target(Err(Unread::NoAnswer)), "文件资源管理器没有响应");
         assert_eq!(file_target(Err(Unread::Gone)), "窗口已关闭");
         let long: String = "长".repeat(300);

@@ -31,8 +31,10 @@ pub enum ItemKind {
 /// Why a file manager window gave no folder (REQ-331).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unread {
-    /// It shows a place with no file-system path, or several tabs could not be told apart.
+    /// It shows a place with no file-system path, or its view could not be read.
     NoPath,
+    /// It has several tabs, and which one is in front cannot be told.
+    SeveralTabs,
     /// File Explorer did not answer in time.
     NoAnswer,
     /// The window closed, or was handed to another thread, while it was read.

@@ -16,11 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild,
 
 /// The file-system folder the File Explorer window `hwnd` shows, which belongs to process `pid` and thread `tid`.
 /// Only a window with exactly one view in the shell's list (one tab) is read, and only when that view is visible and a
-/// child of the window. A window with several views gives `NoPath`, whatever their visibility, and no folder is read
-/// from any of them: measured (probe R5), every tab's view reports visible and a child of the window, so visibility
-/// cannot tell the tab in front from the others. `NoPath` too for a view that cannot be read and for a place with no
-/// file-system path (This PC, Home, a search, a zip). `Gone` when the window is not in the shell's list, or no longer
-/// belongs to that thread once read.
+/// child of the window (`NoPath` when not). A window with several views gives `SeveralTabs`, whatever their visibility,
+/// and no folder is read from any of them: measured (probe R5), every tab's view reports visible and a child of the
+/// window, so visibility cannot tell the tab in front from the others. `NoPath` for a view that cannot be read and for
+/// a place with no file-system path (This PC, Home, a search, a zip). `Gone` when the window is not in the shell's
+/// list, or no longer belongs to that thread once read.
 pub fn folder_of(hwnd: isize, pid: u32, tid: u32) -> Result<String, Unread> {
     // SAFETY: COM is set up and torn down on this thread around the read; every interface is released before.
     let folder = unsafe {
@@ -66,12 +66,12 @@ unsafe fn read(window: HWND) -> Result<String, Unread> {
 }
 
 /// The one view of a window: none in the shell's list is `Gone`, several (tabs, which cannot be told apart) are
-/// `NoPath`.
+/// `SeveralTabs`.
 fn the_only<T>(mut views: Vec<T>) -> Result<T, Unread> {
     match views.len() {
         0 => Err(Unread::Gone),
         1 => Ok(views.remove(0)),
-        _ => Err(Unread::NoPath),
+        _ => Err(Unread::SeveralTabs),
     }
 }
 
@@ -104,9 +104,9 @@ mod tests {
         assert_eq!(the_only(vec![("one", true)]), Ok(("one", true)));
         assert_eq!(the_only(vec![("one", false)]), Ok(("one", false)));
         // Several views: no folder from any of them, whatever their visibility, all shown or one shown.
-        assert_eq!(the_only(vec![("one", true), ("two", true), ("three", true)]), Err(Unread::NoPath));
-        assert_eq!(the_only(vec![("one", false), ("two", true)]), Err(Unread::NoPath));
-        assert_eq!(the_only(vec![("one", false), ("two", false)]), Err(Unread::NoPath));
+        assert_eq!(the_only(vec![("one", true), ("two", true), ("three", true)]), Err(Unread::SeveralTabs));
+        assert_eq!(the_only(vec![("one", false), ("two", true)]), Err(Unread::SeveralTabs));
+        assert_eq!(the_only(vec![("one", false), ("two", false)]), Err(Unread::SeveralTabs));
         // None: the window is not in the shell's list.
         assert_eq!(the_only(Vec::<(&str, bool)>::new()), Err(Unread::Gone));
     }

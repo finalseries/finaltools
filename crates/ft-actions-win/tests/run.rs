@@ -411,7 +411,12 @@ fn copy_path_hands_the_text_over() {
 /// REQ-331, REQ-307: a window that gave no folder fails each action with its reason and touches nothing.
 #[test]
 fn window_row_without_folder_fails_each_way() {
-    for (unread, failure) in [(Unread::NoPath, Failure::NoFolder), (Unread::NoAnswer, Failure::NoAnswer), (Unread::Gone, Failure::Gone)] {
+    for (unread, failure) in [
+        (Unread::NoPath, Failure::NoFolder),
+        (Unread::SeveralTabs, Failure::SeveralTabs),
+        (Unread::NoAnswer, Failure::NoAnswer),
+        (Unread::Gone, Failure::Gone),
+    ] {
         for kind in [ContentKind::CopyPath, ContentKind::OpenInTerminal] {
             let fake = Fake::new().found("cmd.exe", CMD);
             let action = file_action(None, explorer(Err(unread)), kind, Terminal::CommandPrompt, "");

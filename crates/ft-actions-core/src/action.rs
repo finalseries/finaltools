@@ -55,8 +55,10 @@ pub enum Failure {
     Unsaved,
     /// This copy of the program sits in a build folder of the development tools: it runs no power action.
     DevelopmentBuild,
-    /// The file manager window shows a place with no folder, or several tabs that cannot be told apart (REQ-331).
+    /// The file manager window shows a place with no folder (REQ-331).
     NoFolder,
+    /// The file manager window has several tabs, and which one is in front cannot be told (REQ-331).
+    SeveralTabs,
     /// File Explorer did not say which folder it showed in time.
     NoAnswer,
     /// The file manager window closed while it was read.

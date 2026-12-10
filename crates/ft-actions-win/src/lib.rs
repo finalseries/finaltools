@@ -146,6 +146,7 @@ pub fn run(action: &Action, system: &dyn System) -> Outcome {
 fn unread(u: Unread) -> Failure {
     match u {
         Unread::NoPath => Failure::NoFolder,
+        Unread::SeveralTabs => Failure::SeveralTabs,
         Unread::NoAnswer => Failure::NoAnswer,
         Unread::Gone => Failure::Gone,
     }
@@ -393,6 +394,14 @@ mod tests {
     fn say_skipped(what: std::fmt::Arguments) {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "skipped: {what}");
+    }
+
+    #[test]
+    fn each_reason_a_window_gave_no_folder_is_its_own_failure() {
+        assert_eq!(unread(Unread::NoPath), Failure::NoFolder);
+        assert_eq!(unread(Unread::SeveralTabs), Failure::SeveralTabs);
+        assert_eq!(unread(Unread::NoAnswer), Failure::NoAnswer);
+        assert_eq!(unread(Unread::Gone), Failure::Gone);
     }
 
     /// The real identification, and a count of start requests in place of starting anything.
