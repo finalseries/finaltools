@@ -1,0 +1,86 @@
+//! Which folder a File Explorer window shows (REQ-331, REQ-332, K-19), read on a thread of its own through the
+//! shell's window list. Other windows' handles are compared, never their folders.
+
+use ft_actions_core::content::Unread;
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Shell::{
+    IFolderView, IPersistFolder2, IShellBrowser, IShellView, IShellWindows, IUnknown_GetWindow, IWebBrowserApp, SHGetNameFromIDList,
+    ShellWindows, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible};
+
+/// The file-system folder the File Explorer window `hwnd` shows, which belongs to process `pid` and thread `tid`.
+/// With several tabs, the one view of that window that is visible is the tab in front; none or several give
+/// `NoPath`, as does a place with no file-system path (This PC, Home, a search, a zip). `Gone` when the window is not
+/// in the shell's list, or no longer belongs to that thread once read.
+pub fn folder_of(hwnd: isize, pid: u32, tid: u32) -> Result<String, Unread> {
+    // SAFETY: COM is set up and torn down on this thread around the read; every interface is released before.
+    let folder = unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let folder = read(HWND(hwnd as _));
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        folder
+    };
+    let window = HWND(hwnd as _);
+    let mut owner = 0;
+    // SAFETY: plain queries on a window handle.
+    let same = unsafe { IsWindow(Some(window)).as_bool() && GetWindowThreadProcessId(window, Some(&mut owner)) == tid && owner == pid };
+    if same {
+        folder
+    } else {
+        Err(Unread::Gone)
+    }
+}
+
+/// # Safety
+/// COM is initialized on this thread.
+unsafe fn read(window: HWND) -> Result<String, Unread> {
+    let list: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).map_err(|_| Unread::NoPath)?;
+    let count = list.Count().map_err(|_| Unread::NoPath)?;
+    let mut found = false;
+    let mut visible = Vec::new();
+    for i in 0..count {
+        let Some(app) = list.Item(&VARIANT::from(i)).ok().and_then(|d| d.cast::<IWebBrowserApp>().ok()) else { continue };
+        if !app.HWND().is_ok_and(|h| h.0 == window.0 as isize) {
+            continue;
+        }
+        found = true;
+        // A view of this window that cannot be read could be the tab in front: the tabs cannot be told apart.
+        let view = view_of(&app).ok_or(Unread::NoPath)?;
+        let shown = IUnknown_GetWindow(&view).map_err(|_| Unread::NoPath)?;
+        if IsWindowVisible(shown).as_bool() && IsChild(window, shown).as_bool() {
+            visible.push(view);
+        }
+    }
+    match visible.as_slice() {
+        [view] => path_of(view),
+        _ if !found => Err(Unread::Gone),
+        _ => Err(Unread::NoPath),
+    }
+}
+
+/// One entry's active view.
+unsafe fn view_of(app: &IWebBrowserApp) -> Option<IShellView> {
+    let services: IServiceProvider = app.cast().ok()?;
+    let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser).ok()?;
+    browser.QueryActiveShellView().ok()
+}
+
+/// The view's folder as a file-system path.
+unsafe fn path_of(view: &IShellView) -> Result<String, Unread> {
+    let folder: IPersistFolder2 = view.cast::<IFolderView>().and_then(|v| v.GetFolder()).map_err(|_| Unread::NoPath)?;
+    let pidl = folder.GetCurFolder().map_err(|_| Unread::NoPath)?;
+    let name = SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH);
+    CoTaskMemFree(Some(pidl as _));
+    let name = name.map_err(|_| Unread::NoPath)?;
+    let path = name.to_string().map_err(|_| Unread::NoPath);
+    CoTaskMemFree(Some(name.0 as _));
+    path.and_then(|p| if p.is_empty() { Err(Unread::NoPath) } else { Ok(p) })
+}

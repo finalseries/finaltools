@@ -3393,6 +3393,13 @@ fn write_test_state() {
                     let id = ft_actions_core::registry::NAMED.iter().find(|r| r.action.power() == Some(p)).map_or("?", |r| r.id);
                     format!("ran\t{id}\n")
                 }
+                // A terminal start that was recorded, not made: preset or custom, the file, the start folder, then
+                // each argument.
+                ft_actions_win::Handed::Start { exe, args, dir, custom } => {
+                    let from = if custom { "custom" } else { "preset" };
+                    let args: String = args.iter().map(|a| format!("\t{a}")).collect();
+                    format!("started\t{from}\t{exe}\t{dir}{args}\n")
+                }
             });
         }
         if let Some(c) = a.session.confirm() {

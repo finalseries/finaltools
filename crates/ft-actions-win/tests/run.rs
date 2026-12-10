@@ -3,14 +3,15 @@
 //! real profile, the environment or the disk, and nothing is opened.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ft_actions_core::content::{Attached, Context, FileRef, ItemKind};
-use ft_actions_core::offer::{offer, ContentAction, Offer};
+use ft_actions_core::content::{Attached, Context, FileRef, FrontWindow, ItemKind, Unread, WindowKind};
+use ft_actions_core::offer::{offer, Offer};
 use ft_actions_core::registry::ContentKind;
-use ft_actions_core::settings::ActionSettings;
-use ft_actions_win::{run, Action, Failure, Kind, Outcome, System};
+use ft_actions_core::settings::{ActionSettings, TerminalSetting};
+use ft_actions_core::terminal::Terminal;
+use ft_actions_win::{is_test_helper, run, Action, Failure, Kind, Outcome, Start, System};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
@@ -19,6 +20,10 @@ enum Call {
     Folder(String),
     Select(String),
     Explorer(String),
+    Copy(String),
+    Find(String),
+    Identify(String),
+    Start { exe: String, args: Vec<String>, dir: String, custom: bool },
 }
 
 #[derive(Default)]
@@ -29,6 +34,16 @@ struct Fake {
     calls: Mutex<Vec<Call>>,
     /// What every call that opens something answers.
     answer: Option<Outcome>,
+    /// Preset program files and where they are found.
+    found: HashMap<String, String>,
+    /// Program words and the file each identifies, with its name.
+    identified: HashMap<String, (String, String)>,
+    /// What each start answers in turn; `Done` once they run out.
+    starts: Mutex<Vec<Outcome>>,
+    /// `go_ahead` says no.
+    stopped: bool,
+    /// `wt_dot` is false.
+    no_dot: bool,
 }
 
 impl Fake {
@@ -59,6 +74,22 @@ impl Fake {
         self.calls.lock().unwrap().push(c);
         self.answer.unwrap_or(Outcome::Done)
     }
+
+    fn found(mut self, file: &str, at: &str) -> Fake {
+        self.found.insert(file.into(), at.into());
+        self
+    }
+
+    fn identifies(mut self, word: &str, path: &str) -> Fake {
+        let name = path.rsplit('\\').next().unwrap().to_owned();
+        self.identified.insert(word.into(), (path.into(), name));
+        self
+    }
+
+    /// Only the start requests, in order.
+    fn starts(&self) -> Vec<Call> {
+        self.calls().into_iter().filter(|c| matches!(c, Call::Start { .. })).collect()
+    }
 }
 
 fn text(p: &Path) -> String {
@@ -87,6 +118,33 @@ impl System for Fake {
     }
     fn select_in_explorer(&self, path: &Path) -> Outcome {
         self.record(Call::Explorer(text(path)))
+    }
+    fn copy_text(&self, t: &str) -> Outcome {
+        self.record(Call::Copy(t.into()))
+    }
+    fn find(&self, file: &str) -> Option<PathBuf> {
+        self.calls.lock().unwrap().push(Call::Find(file.into()));
+        self.found.get(file).map(PathBuf::from)
+    }
+    fn identify(&self, word: &str) -> Result<(PathBuf, String), Failure> {
+        self.calls.lock().unwrap().push(Call::Identify(word.into()));
+        self.identified.get(word).map(|(p, n)| (PathBuf::from(p), n.clone())).ok_or(Failure::NotInstalled)
+    }
+    fn start(&self, s: &Start) -> Outcome {
+        let call = Call::Start { exe: text(&s.exe), args: s.launch.args.clone(), dir: s.launch.dir.clone(), custom: s.custom };
+        self.calls.lock().unwrap().push(call);
+        let mut answers = self.starts.lock().unwrap();
+        if answers.is_empty() {
+            Outcome::Done
+        } else {
+            answers.remove(0)
+        }
+    }
+    fn go_ahead(&self) -> bool {
+        !self.stopped
+    }
+    fn wt_dot(&self) -> bool {
+        !self.no_dot
     }
 }
 
@@ -230,21 +288,6 @@ fn what_the_system_answers_is_the_outcome() {
     assert_eq!(run(&go(r"D:\资料"), &refused), Outcome::Failed(Failure::Refused));
 }
 
-/// Nothing offers these before PRs 4 and 5; run refuses them rather than guess, and reaches no system call.
-#[test]
-fn the_file_actions_are_refused_until_they_are_built() {
-    let files = Attached::Files(vec![FileRef { path: r"D:\资料".into(), kind: ItemKind::Folder }]);
-    let Offer::Attached(list) = offer(&Context { attached: Some(&files), typed: "", window: None }, &ActionSettings::default()) else {
-        panic!("attached files");
-    };
-    assert_eq!(list.iter().map(ContentAction::kind).collect::<Vec<_>>(), [ContentKind::CopyPath, ContentKind::OpenInTerminal]);
-    let fake = Fake::new().folder(r"D:\资料");
-    for c in list {
-        assert_eq!(run(&Action::Content(c), &fake), Outcome::Failed(Failure::Refused));
-    }
-    assert_eq!(fake.calls(), []);
-}
-
 /// A system that answers power calls and keeps what it was asked; every other call fails the test.
 #[derive(Default)]
 struct PowerFake {
@@ -315,4 +358,239 @@ fn the_other_named_actions_never_reach_the_system() {
         assert_eq!(run(&Action::Named(n), &fake), Outcome::Failed(Failure::Refused), "{n:?}");
     }
     assert!(fake.asked.lock().unwrap().is_empty());
+}
+
+/// A file action offered for what is attached or for the window in front, with this terminal setting.
+fn file_action(attached: Option<Attached>, window: Option<FrontWindow>, kind: ContentKind, terminal: Terminal, custom: &str) -> Action {
+    let settings = ActionSettings { terminal: TerminalSetting::new(terminal, custom).expect("a setting the settings keep"), ..Default::default() };
+    let list = match offer(&Context { attached: attached.as_ref(), typed: "", window: window.as_ref() }, &settings) {
+        Offer::Attached(list) | Offer::Idle(list) => list,
+        other => panic!("{other:?}"),
+    };
+    Action::Content(list.into_iter().find(|c| c.kind() == kind).unwrap_or_else(|| panic!("no {kind:?}")))
+}
+
+fn items(paths: &[&str], kind: ItemKind) -> Option<Attached> {
+    Some(Attached::Files(paths.iter().map(|p| FileRef { path: (*p).into(), kind }).collect()))
+}
+
+/// Open in terminal on one attached item whose kind is read when it runs.
+fn terminal_on(path: &str, terminal: Terminal, custom: &str) -> Action {
+    file_action(items(&[path], ItemKind::Unknown), None, ContentKind::OpenInTerminal, terminal, custom)
+}
+
+/// Open in terminal on one attached folder.
+fn terminal_in(folder: &str, terminal: Terminal, custom: &str) -> Action {
+    file_action(items(&[folder], ItemKind::Folder), None, ContentKind::OpenInTerminal, terminal, custom)
+}
+
+fn explorer(folder: Result<String, Unread>) -> Option<FrontWindow> {
+    Some(FrontWindow { program: "explorer.exe".into(), kind: WindowKind::FileManager { folder } })
+}
+
+fn start(exe: &str, args: &[&str], dir: &str, custom: bool) -> Call {
+    Call::Start { exe: exe.into(), args: args.iter().map(|a| (*a).to_owned()).collect(), dir: dir.into(), custom }
+}
+
+const CMD: &str = r"C:\Windows\System32\cmd.exe";
+const WT: &str = r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\wt.exe";
+const PWSH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
+const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+/// REQ-331, K-18: the paths, one per line, or the window's folder, are handed over as they are.
+#[test]
+fn copy_path_hands_the_text_over() {
+    let fake = Fake::new();
+    let two = file_action(items(&[r"D:\a.txt", r"E:\工程 A&B"], ItemKind::Unknown), None, ContentKind::CopyPath, Terminal::SystemDefault, "");
+    assert_eq!(run(&two, &fake), Outcome::Done);
+    let window = file_action(None, explorer(Ok(r"D:\资料".into())), ContentKind::CopyPath, Terminal::SystemDefault, "");
+    assert_eq!(run(&window, &fake), Outcome::Done);
+    assert_eq!(fake.calls(), [Call::Copy("D:\\a.txt\r\nE:\\工程 A&B".into()), Call::Copy(r"D:\资料".into())]);
+}
+
+/// REQ-331, REQ-307: a window that gave no folder fails each action with its reason and touches nothing.
+#[test]
+fn window_row_without_folder_fails_each_way() {
+    for (unread, failure) in [(Unread::NoPath, Failure::NoFolder), (Unread::NoAnswer, Failure::NoAnswer), (Unread::Gone, Failure::Gone)] {
+        for kind in [ContentKind::CopyPath, ContentKind::OpenInTerminal] {
+            let fake = Fake::new().found("cmd.exe", CMD);
+            let action = file_action(None, explorer(Err(unread)), kind, Terminal::CommandPrompt, "");
+            assert_eq!(run(&action, &fake), Outcome::Failed(failure), "{unread:?} {kind:?}");
+            assert_eq!(fake.calls(), [], "{unread:?} {kind:?}");
+        }
+    }
+}
+
+/// REQ-332: an attached file's terminal starts in the folder that holds it; a folder starts in itself.
+#[test]
+fn terminal_on_a_file_starts_in_its_parent() {
+    let fake = Fake::new().file(r"D:\资料\周报.txt").found("cmd.exe", CMD);
+    assert_eq!(run(&terminal_on(r"D:\资料\周报.txt", Terminal::CommandPrompt, ""), &fake), Outcome::Done);
+    let file = r"D:\资料\周报.txt";
+    assert_eq!(fake.calls(), [Call::Kind(file.into()), Call::Find("cmd.exe".into()), start(CMD, &[], r"D:\资料", false)]);
+    let fake = Fake::new().folder(r"D:\工程 A&B").found("cmd.exe", CMD);
+    assert_eq!(run(&terminal_on(r"D:\工程 A&B", Terminal::CommandPrompt, ""), &fake), Outcome::Done);
+    assert_eq!(fake.starts(), [start(CMD, &[], r"D:\工程 A&B", false)]);
+}
+
+#[test]
+fn missing_item_fails_missing() {
+    let fake = Fake::new().found("cmd.exe", CMD);
+    assert_eq!(run(&terminal_on(r"D:\不存在", Terminal::CommandPrompt, ""), &fake), Outcome::Failed(Failure::Missing));
+    assert_eq!(fake.calls(), [Call::Kind(r"D:\不存在".into())]);
+}
+
+/// REQ-332: each preset's programs are looked for in order, and the first found is started.
+#[test]
+fn presets_are_looked_for_in_order() {
+    let fake = Fake::new().found("powershell.exe", POWERSHELL).found("cmd.exe", CMD);
+    assert_eq!(run(&terminal_in(r"D:\x", Terminal::SystemDefault, ""), &fake), Outcome::Done);
+    let finds = |f: &Fake| f.calls().into_iter().filter(|c| matches!(c, Call::Find(_))).collect::<Vec<_>>();
+    assert_eq!(finds(&fake), [Call::Find("wt.exe".into()), Call::Find("pwsh.exe".into()), Call::Find("powershell.exe".into())]);
+    assert_eq!(fake.starts(), [start(POWERSHELL, &[], r"D:\x", false)]);
+
+    let fake = Fake::new().found("pwsh.exe", PWSH).found("powershell.exe", POWERSHELL);
+    assert_eq!(run(&terminal_in(r"D:\x", Terminal::PowerShell, ""), &fake), Outcome::Done);
+    assert_eq!(fake.starts(), [start(PWSH, &[], r"D:\x", false)]);
+
+    let fake = Fake::new().found("wt.exe", WT);
+    assert_eq!(run(&terminal_in(r"D:\a;b", Terminal::WindowsTerminal, ""), &fake), Outcome::Done);
+    assert_eq!(fake.starts(), [start(WT, &["-d", "."], r"D:\a;b", false)]);
+}
+
+#[test]
+fn system_default_falls_through_a_failed_start() {
+    let fake = Fake { starts: Mutex::new(vec![Outcome::Failed(Failure::Refused)]), ..Fake::new().found("wt.exe", WT).found("pwsh.exe", PWSH) };
+    assert_eq!(run(&terminal_in(r"D:\x", Terminal::SystemDefault, ""), &fake), Outcome::Done);
+    assert_eq!(fake.starts(), [start(WT, &["-d", "."], r"D:\x", false), start(PWSH, &[], r"D:\x", false)]);
+    let fake = Fake { starts: Mutex::new(vec![Outcome::Failed(Failure::Refused)]), ..Fake::new().found("wt.exe", WT) };
+    assert_eq!(run(&terminal_in(r"D:\x", Terminal::WindowsTerminal, ""), &fake), Outcome::Failed(Failure::Refused));
+}
+
+#[test]
+fn nothing_found_is_not_installed() {
+    for terminal in [Terminal::SystemDefault, Terminal::WindowsTerminal, Terminal::PowerShell, Terminal::CommandPrompt] {
+        let fake = Fake::new();
+        assert_eq!(run(&terminal_in(r"D:\x", terminal, ""), &fake), Outcome::Failed(Failure::NotInstalled), "{terminal:?}");
+        assert_eq!(fake.starts(), [], "{terminal:?}");
+    }
+}
+
+/// Operator items 9 and 10: a network folder is refused before anything touches it, so Command Prompt, which cannot
+/// start there, never does; no kind is asked and no program looked for.
+#[test]
+fn cmd_never_in_a_unc_folder() {
+    let unc = r"\\host\share\x";
+    for action in [
+        terminal_in(unc, Terminal::CommandPrompt, ""),
+        terminal_in(unc, Terminal::SystemDefault, ""),
+        terminal_on(unc, Terminal::CommandPrompt, ""),
+        file_action(None, explorer(Ok(unc.into())), ContentKind::OpenInTerminal, Terminal::CommandPrompt, ""),
+    ] {
+        let fake = Fake::new().found("cmd.exe", CMD).found("wt.exe", WT).folder(unc);
+        assert_eq!(run(&action, &fake), Outcome::Failed(Failure::Unsupported));
+        assert_eq!(fake.calls(), []);
+    }
+}
+
+/// Probe R1: 258 UTF-16 units start, 259 do not.
+#[test]
+fn long_folder_is_too_long() {
+    let longest = format!(r"D:\{}", "x".repeat(255));
+    assert_eq!(longest.encode_utf16().count(), 258);
+    let fake = Fake::new().found("cmd.exe", CMD);
+    assert_eq!(run(&terminal_in(&longest, Terminal::CommandPrompt, ""), &fake), Outcome::Done);
+    let fake = Fake::new().found("cmd.exe", CMD);
+    let longer = format!("{longest}y");
+    assert_eq!(run(&terminal_in(&longer, Terminal::CommandPrompt, ""), &fake), Outcome::Failed(Failure::TooLong));
+    assert_eq!(fake.calls(), []);
+}
+
+/// Once the run's time is over or the launcher was summoned again, nothing is written and nothing started.
+#[test]
+fn no_start_and_no_write_once_go_ahead_is_false() {
+    let fake = Fake { stopped: true, ..Fake::new().found("cmd.exe", CMD).identifies("term.exe", r"C:\Tools\term.exe") };
+    let copy = file_action(items(&[r"D:\x"], ItemKind::Unknown), None, ContentKind::CopyPath, Terminal::SystemDefault, "");
+    assert_eq!(run(&copy, &fake), Outcome::Failed(Failure::TooLate));
+    assert_eq!(run(&terminal_in(r"D:\x", Terminal::CommandPrompt, ""), &fake), Outcome::Failed(Failure::TooLate));
+    assert_eq!(run(&terminal_in(r"D:\x", Terminal::Custom, "term.exe --cwd {path}"), &fake), Outcome::Failed(Failure::TooLate));
+    assert!(fake.calls().iter().all(|c| !matches!(c, Call::Copy(_) | Call::Start { .. })), "{:?}", fake.calls());
+}
+
+/// The start says whether it came from a preset or from the custom command, and the custom one starts the file
+/// its word identified, with the line planned for it.
+#[test]
+fn start_says_preset_or_custom() {
+    let fake = Fake::new().found("cmd.exe", CMD).identifies("term.exe", r"C:\Tools\term.exe");
+    assert_eq!(run(&terminal_in(r"D:\a & calc", Terminal::CommandPrompt, ""), &fake), Outcome::Done);
+    assert_eq!(run(&terminal_in(r"D:\a & calc", Terminal::Custom, "term.exe --cwd {path}"), &fake), Outcome::Done);
+    assert_eq!(
+        fake.starts(),
+        [start(CMD, &[], r"D:\a & calc", false), start(r"C:\Tools\term.exe", &["--cwd", r"D:\a & calc"], r"D:\a & calc", true)]
+    );
+}
+
+/// REQ-333, SAFE-302: every refusal of a custom line, and a folder Windows Terminal cannot be handed, starts nothing
+/// and says why.
+#[test]
+fn every_refusal_starts_nothing() {
+    let setup = || {
+        Fake::new()
+            .var("TOOLS", r"C:\Tools")
+            .identifies("term.exe", r"C:\Tools\term.exe")
+            .identifies("go", r"C:\Tools\go.bat")
+            .identifies("c.exe", CMD)
+            .identifies("wt.exe", WT)
+            .identifies(r"C:\Tools\term.exe", r"C:\Tools\term.exe")
+            .found("wt.exe", WT)
+            .found("pwsh.exe", PWSH)
+    };
+    let refused = Outcome::Failed(Failure::CommandRefused);
+    let cases: [(&str, &str, bool, Outcome); 12] = [
+        ("cmd.exe. /k {path}", r"D:\x", true, refused),
+        ("C:x.exe --cwd {path}", r"D:\x", true, refused),
+        ("term.exe --x a\0b {path}", r"D:\x", true, refused),
+        ("go --cwd {path}", r"D:\x", true, refused),
+        ("%NOPE%\\t.exe --cwd {path}", r"D:\x", true, refused),
+        ("c.exe /k {path}", r"D:\x", true, refused),
+        ("wt.exe nt x{path}", r"D:\x", true, refused),
+        ("wt.exe -d={path}", r"D:\x", true, refused),
+        ("wt.exe -d {path} pwsh", r"D:\x", false, refused),
+        ("wt.exe -d {path}", r"D:\a;b", false, Outcome::Failed(Failure::Semicolon)),
+        ("missing.exe --cwd {path}", r"D:\x", true, Outcome::Failed(Failure::NotInstalled)),
+        ("%TOOLS%\\term.exe --cwd {path}", r"D:\x", true, Outcome::Done),
+    ];
+    for (line, dir, dot, outcome) in cases {
+        let fake = Fake { no_dot: !dot, ..setup() };
+        assert_eq!(run(&terminal_in(dir, Terminal::Custom, line), &fake), outcome, "{line:?}");
+        let started = if outcome == Outcome::Done { 1 } else { 0 };
+        assert_eq!(fake.starts().len(), started, "{line:?}");
+    }
+    let fake = Fake { no_dot: true, ..setup() };
+    assert_eq!(run(&terminal_in(r"D:\a;b", Terminal::WindowsTerminal, ""), &fake), Outcome::Failed(Failure::Semicolon));
+    assert_eq!(fake.calls(), []);
+    let fake = Fake { no_dot: true, ..setup() };
+    assert_eq!(run(&terminal_in(r"D:\a;b", Terminal::SystemDefault, ""), &fake), Outcome::Done);
+    assert_eq!(fake.starts(), [start(PWSH, &[], r"D:\a;b", false)]);
+}
+
+/// A desktop-tests build starts a terminal only when its file is exactly one of the test's helpers.
+#[test]
+fn is_test_helper_needs_an_exact_handed_path() {
+    let dir = std::env::temp_dir().join(format!("ft-actions-win-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("helper.exe");
+    let other = dir.join("other.exe");
+    let longer = dir.join("helper.exe2");
+    for f in [&helper, &other, &longer] {
+        std::fs::write(f, b"").unwrap();
+    }
+    let helpers = [helper.clone()];
+    assert!(is_test_helper(&helper, &helpers), "the handed path");
+    assert!(is_test_helper(&dir.join(".").join("helper.exe"), &helpers), "the same file spelled otherwise");
+    assert!(!is_test_helper(&other, &helpers), "same folder, other file");
+    assert!(!is_test_helper(&longer, &helpers), "a path the helper's starts");
+    assert!(!is_test_helper(&helper, std::slice::from_ref(&dir)), "its folder");
+    assert!(!is_test_helper(&dir.join("absent.exe"), &[dir.join("absent.exe")]), "a file that does not exist");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
