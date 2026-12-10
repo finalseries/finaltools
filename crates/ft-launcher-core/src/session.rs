@@ -601,7 +601,7 @@ impl Session {
         let end = v.lines.len().min(v.top.saturating_add(lines));
         let rows = v.lines.get(v.top..end).into_iter().flatten().fold(0u8, |rows, l| match *l {
             Line::Action(j) => match self.front_row(&v.actions[j]) {
-                Some(b) if self.front.shown_at[b].is_none() => rows | 1 << b,
+                Some(b) if self.front.shown_at[b].is_none() => rows | (1 << b),
                 _ => rows,
             },
             _ => rows,
@@ -739,7 +739,7 @@ impl Session {
             Event::FrontShown { front, rows, at } => {
                 if front == self.front.generation {
                     for (b, shown) in self.front.shown_at.iter_mut().enumerate() {
-                        if rows & 1 << b != 0 && shown.is_none() {
+                        if rows & (1 << b) != 0 && shown.is_none() {
                             *shown = Some(at);
                         }
                     }
