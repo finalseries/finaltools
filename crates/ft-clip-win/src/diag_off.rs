@@ -9,6 +9,10 @@ pub(crate) fn now() -> f64 {
     0.0
 }
 
+pub(crate) fn mono() -> f64 {
+    0.0
+}
+
 pub(crate) fn line(_text: impl FnOnce() -> String) {}
 
 pub(crate) fn held(_why: &str, _from: f64) {}

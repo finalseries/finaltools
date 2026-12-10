@@ -2030,6 +2030,39 @@ mod history_actions {
                 })
                 .collect()
         };
+        // Per take, from the trace: the write's close and the keys' send on one monotonic clock (`Instant`, printed as
+        // `mono`), and each hold after the write as (who, from, to) in ms after that same close. The watch's offsets
+        // count from the very instant its line prints as `mono` (ft-clip-win's diag.rs, `mono_of(start)`), and the
+        // keys' line reads the same clock (paste.rs, `sent_mono`), so the two sides share one clock and one zero.
+        type Watch = (f64, Vec<(String, f64, f64)>);
+        let trace = |l: &Launcher| -> Result<(Vec<Watch>, Vec<f64>), String> {
+            let mono = |line: &str| -> Result<f64, String> {
+                let at = line.find("(mono ").ok_or_else(|| format!("no mono time: {line:?}"))?;
+                let v = line[at + "(mono ".len()..].split(')').next().and_then(|v| v.parse().ok());
+                v.ok_or_else(|| format!("a mono time that is not a number: {line:?}"))
+            };
+            let (mut writes, mut sent, mut holds) = (Vec::new(), Vec::new(), Vec::new());
+            for line in l.log_text().lines() {
+                if let Some(i) = line.find("diag: watch: hold by ") {
+                    let rest = &line[i + "diag: watch: hold by ".len()..];
+                    let j = rest.rfind(" from +").ok_or_else(|| format!("a hold without its start: {line:?}"))?;
+                    let (a, b) = rest[j + " from +".len()..].split_once(" to +").ok_or_else(|| format!("a hold without its end: {line:?}"))?;
+                    match (a.parse(), b.split(' ').next().unwrap_or("").parse()) {
+                        (Ok(a), Ok(b)) => holds.push((rest[..j].to_string(), a, b)),
+                        _ => return Err(format!("hold times that are not numbers: {line:?}")),
+                    }
+                } else if line.contains("diag: watch: the take's write closed at ") {
+                    writes.push((mono(line)?, std::mem::take(&mut holds)));
+                } else if line.contains("diag: paste keys ") {
+                    sent.push(mono(line)?);
+                }
+            }
+            if holds.is_empty() {
+                Ok((writes, sent))
+            } else {
+                Err(format!("holds without their watch's close line: {holds:?}"))
+            }
+        };
         let take_second_row = |what: &str| -> String {
             desk.focus_editor();
             send_to(edit_of(desk.editor), 0x000C, 0);
@@ -2057,8 +2090,24 @@ mod history_actions {
             let m = moments(&l);
             assert_eq!(m.len(), 5, "one paste moment per take: {m:?}");
             for (moment, at) in &m {
-                // The rival opens about 60 ms after the change and holds 100 ms: the keys wait for it to let go.
-                assert!(moment == "Send" && *at >= 150.0 && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
+                assert!(moment == "Send" && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
+            }
+            // The rival really held before the keys, and the keys went strictly later than the end of every hold that
+            // began before them, on the one clock and zero of `trace`. The watch looks about every 0.5 ms and a hold's
+            // end is its last look: a pass proves the keys went after the last look that saw each holder, not finer
+            // than a look, and a hold shorter than a look can go unseen.
+            assert!(wait_until(WAIT, || trace(&l).is_ok_and(|(w, _)| w.len() >= 5)), "a watch per take: {:?}", trace(&l));
+            let (writes, sent) = trace(&l).unwrap_or_else(|e| panic!("the takes' trace: {e}"));
+            assert_eq!((writes.len(), sent.len()), (5, 5), "one watch and one keys line per take: {writes:?} {sent:?}");
+            for (k, ((closed, holds), keys)) in writes.iter().zip(&sent).enumerate() {
+                let at = (keys - closed) * 1000.0;
+                assert!(
+                    holds.iter().any(|(who, a, _)| who.ends_with("ft-probe.exe") && *a < at),
+                    "take {k}: the rival held before the keys at +{at:.3} ms: {holds:?}; moments {m:?}"
+                );
+                for (who, a, b) in holds.iter().filter(|(_, a, _)| *a < at) {
+                    assert!(at > *b, "take {k}: the keys at +{at:.3} ms while {who} held from +{a} to +{b} ms; moments {m:?}");
+                }
             }
         }
         {
