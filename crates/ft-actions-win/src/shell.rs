@@ -299,6 +299,12 @@ pub(crate) fn select_in_explorer(path: &Path) -> Outcome {
 mod tests {
     use super::*;
 
+    /// One line on stderr past the test harness's capture, so a passing run shows which case did not run.
+    fn say_skipped(what: std::fmt::Arguments) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "skipped: {what}");
+    }
+
     #[test]
     fn only_a_verbatim_drive_path_loses_its_prefix() {
         assert_eq!(on_a_drive(r"\\?\C:\Tools\term.exe"), Some(r"C:\Tools\term.exe"));
@@ -365,11 +371,13 @@ mod tests {
         assert_eq!(entry(&folder), Entry::Folder);
         assert_eq!(entry(&root.join("none.exe")), Entry::Missing);
         assert_eq!(entry(&std::env::current_exe().unwrap()), Entry::File);
-        if std::os::windows::fs::symlink_dir(&folder, root.join("link.exe")).is_ok() {
-            assert_eq!(entry(&root.join("link.exe")), Entry::Folder);
+        match std::os::windows::fs::symlink_dir(&folder, root.join("link.exe")) {
+            Ok(()) => assert_eq!(entry(&root.join("link.exe")), Entry::Folder),
+            Err(e) => say_skipped(format_args!("the on-disk link to a folder case (no link could be made: {e})")),
         }
-        if std::os::windows::fs::symlink_file(root.join("gone.exe"), root.join("dangling.exe")).is_ok() {
-            assert_eq!(entry(&root.join("dangling.exe")), Entry::Unfollowable);
+        match std::os::windows::fs::symlink_file(root.join("gone.exe"), root.join("dangling.exe")) {
+            Ok(()) => assert_eq!(entry(&root.join("dangling.exe")), Entry::Unfollowable),
+            Err(e) => say_skipped(format_args!("the on-disk dangling link case (no link could be made: {e})")),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -404,12 +412,12 @@ mod tests {
     fn the_real_windows_terminal_alias_is_an_alias() {
         // Reads only file metadata of the alias; starts nothing.
         let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-            eprintln!("skipped: the real Windows Terminal alias case (LOCALAPPDATA is not set)");
+            say_skipped(format_args!("the real Windows Terminal alias case (LOCALAPPDATA is not set)"));
             return;
         };
         let alias = Path::new(&local).join(r"Microsoft\WindowsApps\wt.exe");
         if std::fs::symlink_metadata(&alias).is_err() {
-            eprintln!("skipped: the real Windows Terminal alias case (no wt.exe in the WindowsApps folder)");
+            say_skipped(format_args!("the real Windows Terminal alias case (no wt.exe in the WindowsApps folder)"));
             return;
         }
         assert_eq!(reparse_tag(&alias), Some(IO_REPARSE_TAG_APPEXECLINK));

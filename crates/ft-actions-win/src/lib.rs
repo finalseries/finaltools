@@ -389,6 +389,12 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// One line on stderr past the test harness's capture, so a passing run shows which case did not run.
+    fn say_skipped(what: std::fmt::Arguments) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "skipped: {what}");
+    }
+
     /// The real identification, and a count of start requests in place of starting anything.
     #[derive(Default)]
     struct Counting {
@@ -434,8 +440,9 @@ mod tests {
         let folder = root.join("x.exe");
         std::fs::create_dir_all(&folder).unwrap();
         let mut programs = vec![folder.clone()];
-        if std::os::windows::fs::symlink_dir(&folder, root.join("link.exe")).is_ok() {
-            programs.push(root.join("link.exe"));
+        match std::os::windows::fs::symlink_dir(&folder, root.join("link.exe")) {
+            Ok(()) => programs.push(root.join("link.exe")),
+            Err(e) => say_skipped(format_args!("the on-disk link to a folder named x.exe case (no link could be made: {e})")),
         }
         let dir = root.to_str().unwrap();
         for program in &programs {
