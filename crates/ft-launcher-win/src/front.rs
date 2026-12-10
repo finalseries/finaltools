@@ -2,9 +2,10 @@
 //! process's file name with no message sent to it, and when File Explorer's folder is read. A folder is read on a
 //! helper thread, one read at a time; this file decides which showing gets which answer.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ft_actions_core::content::{FrontWindow, WindowKind};
+use ft_actions_core::content::{FrontWindow, Unread, WindowKind};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -84,11 +85,45 @@ pub enum OnSummon {
     NoAnswer,
 }
 
+/// A finished read as its thread leaves it: the folder, until it is taken or dropped, and when the read finished.
+pub struct Done {
+    pub folder: Option<Result<String, Unread>>,
+    pub at: Instant,
+}
+
+/// The read's thread: leaves its answer and the time it finished, then `post`s the message that takes it. When the
+/// message cannot be posted the folder is dropped at once, and the finished read is ended at the next look: its
+/// deadline, or the next summon from File Explorer. Whether the message was posted.
+pub fn leave(slot: &Mutex<Option<Done>>, folder: Result<String, Unread>, at: Instant, post: impl FnOnce() -> bool) -> bool {
+    if let Ok(mut s) = slot.lock() {
+        *s = Some(Done { folder: Some(folder), at });
+    }
+    let posted = post();
+    if !posted {
+        if let Ok(mut s) = slot.lock() {
+            if let Some(d) = s.as_mut() {
+                d.folder = None;
+            }
+        }
+    }
+    posted
+}
+
+/// What the showing a read was made for gets when the read ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Give {
+    /// The read's folder: it finished before its deadline, and the showing still shows with no answer.
+    Folder,
+    /// File Explorer did not answer: the read finished at or after its deadline, or its folder was dropped.
+    NoAnswer,
+    /// Nothing: the showing ended, already has its answer, or was told File Explorer did not answer.
+    Nothing,
+}
+
 /// What ending a read does now.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Ended {
-    /// The read's answer goes to the showing it was made for.
-    pub apply: bool,
+    pub give: Give,
     /// Start the waiting showing's read now, of this window.
     pub next: Option<Key>,
 }
@@ -105,8 +140,12 @@ pub struct Reads {
 }
 
 impl Reads {
-    /// Showing `showing` has File Explorer window `key` in front.
-    pub fn summon(&mut self, showing: u64, key: Key, now: Instant) -> OnSummon {
+    /// Showing `showing` has File Explorer window `key` in front. `finished` is a read that finished and was not
+    /// taken yet (its message may be lost): it is ended first, for an older showing, so nothing waits for it.
+    pub fn summon(&mut self, showing: u64, key: Key, now: Instant, finished: Option<&Done>) -> OnSummon {
+        if let Some(done) = finished {
+            self.ended(done, showing, false, now);
+        }
         match &self.reading {
             None => {
                 self.reading = Some(Reading { showing, key, deadline: now + READ_WITHIN, timed_out: false });
@@ -123,18 +162,25 @@ impl Reads {
         }
     }
 
-    /// The running read ended. `current` is the showing now, `shown` whether the launcher shows.
-    pub fn ended(&mut self, current: u64, shown: bool, now: Instant) -> Ended {
-        let Some(r) = self.reading.take() else { return Ended { apply: false, next: None } };
-        let apply = !r.timed_out && r.showing == current && shown && self.answered != Some(current);
-        if apply {
+    /// The running read ended as `done` says. `current` is the showing now, `shown` whether the launcher shows. Its
+    /// deadline is judged by the time the read finished, not by when this is called, so the order of the messages
+    /// does not matter.
+    pub fn ended(&mut self, done: &Done, current: u64, shown: bool, now: Instant) -> Ended {
+        let Some(r) = self.reading.take() else { return Ended { give: Give::Nothing, next: None } };
+        let mine = !r.timed_out && r.showing == current && shown && self.answered != Some(current);
+        let give = match (mine, done.at < r.deadline && done.folder.is_some()) {
+            (false, _) => Give::Nothing,
+            (true, true) => Give::Folder,
+            (true, false) => Give::NoAnswer,
+        };
+        if mine {
             self.answered = Some(current);
         }
         let next = self.pending.take().filter(|p| p.showing == current && shown).map(|p| {
             self.reading = Some(Reading { showing: p.showing, key: p.key, deadline: now + READ_WITHIN, timed_out: false });
             p.key
         });
-        Ended { apply, next }
+        Ended { give, next }
     }
 
     /// The running read's deadline may have passed: its own showing, when it is still the one shown and has no
@@ -172,29 +218,38 @@ mod tests {
     const A: Key = (1, 10, 100);
     const B: Key = (2, 20, 200);
 
+    /// A read that finished at `at` with a folder.
+    fn done(at: Instant) -> Done {
+        Done { folder: Some(Ok("x".to_owned())), at }
+    }
+
+    fn ended(give: Give, next: Option<Key>) -> Ended {
+        Ended { give, next }
+    }
+
     #[test]
     fn one_result_per_showing() {
         let t = Instant::now();
         let mut r = Reads::default();
-        assert_eq!(r.summon(1, A, t), OnSummon::Start);
-        assert_eq!(r.ended(1, true, t), Ended { apply: true, next: None });
+        assert_eq!(r.summon(1, A, t, None), OnSummon::Start);
+        assert_eq!(r.ended(&done(t), 1, true, t), ended(Give::Folder, None));
         // A second answer for the same showing (a stray end) applies nothing.
-        assert_eq!(r.ended(1, true, t), Ended { apply: false, next: None });
+        assert_eq!(r.ended(&done(t), 1, true, t), ended(Give::Nothing, None));
         // A timed-out showing takes no late answer.
-        assert_eq!(r.summon(2, A, t), OnSummon::Start);
+        assert_eq!(r.summon(2, A, t, None), OnSummon::Start);
         assert_eq!(r.timeout(2, true, t + READ_WITHIN), Some(2));
-        assert_eq!(r.ended(2, true, t + READ_WITHIN), Ended { apply: false, next: None });
+        assert_eq!(r.ended(&done(t + READ_WITHIN), 2, true, t + READ_WITHIN), ended(Give::Nothing, None));
         // An answer for an older showing is dropped.
-        assert_eq!(r.summon(3, A, t), OnSummon::Start);
-        assert_eq!(r.ended(4, true, t), Ended { apply: false, next: None });
+        assert_eq!(r.summon(3, A, t, None), OnSummon::Start);
+        assert_eq!(r.ended(&done(t), 4, true, t), ended(Give::Nothing, None));
     }
 
     #[test]
     fn a_waiting_showing_has_no_rows_and_no_timeout() {
         let t = Instant::now();
         let mut r = Reads::default();
-        assert_eq!(r.summon(1, A, t), OnSummon::Start);
-        assert_eq!(r.summon(2, A, t + Duration::from_millis(10)), OnSummon::Wait);
+        assert_eq!(r.summon(1, A, t, None), OnSummon::Start);
+        assert_eq!(r.summon(2, A, t + Duration::from_millis(10), None), OnSummon::Wait);
         // The running read's deadline is its showing's, not the waiting one's.
         assert_eq!(r.timeout(2, true, t + READ_WITHIN), None);
         assert_eq!(r.deadline(), None);
@@ -204,28 +259,28 @@ mod tests {
     fn each_read_has_its_own_deadline() {
         let t = Instant::now();
         let mut r = Reads::default();
-        r.summon(1, A, t);
-        r.summon(2, B, t + Duration::from_secs(2));
+        r.summon(1, A, t, None);
+        r.summon(2, B, t + Duration::from_secs(2), None);
         let later = t + Duration::from_millis(2900);
-        assert_eq!(r.ended(2, true, later), Ended { apply: false, next: Some(B) });
+        assert_eq!(r.ended(&done(later), 2, true, later), ended(Give::Nothing, Some(B)));
         assert_eq!(r.deadline(), Some(later + READ_WITHIN));
         assert_eq!(r.timeout(2, true, later + Duration::from_secs(2)), None);
-        assert_eq!(r.ended(2, true, later + Duration::from_secs(2)), Ended { apply: true, next: None });
+        assert_eq!(r.ended(&done(later + Duration::from_secs(2)), 2, true, later + Duration::from_secs(2)), ended(Give::Folder, None));
     }
 
     #[test]
     fn pending_of_an_ended_showing_is_dropped() {
         let t = Instant::now();
         let mut r = Reads::default();
-        r.summon(1, A, t);
-        r.summon(2, B, t);
+        r.summon(1, A, t, None);
+        r.summon(2, B, t, None);
         // Showing 3 came from another window and was answered at once; showing 2's wait is over.
-        assert_eq!(r.ended(3, true, t), Ended { apply: false, next: None });
+        assert_eq!(r.ended(&done(t), 3, true, t), ended(Give::Nothing, None));
         assert!(!r.running());
-        r.summon(4, A, t);
-        r.summon(5, B, t);
+        r.summon(4, A, t, None);
+        r.summon(5, B, t, None);
         r.hide();
-        assert_eq!(r.ended(5, false, t), Ended { apply: false, next: None });
+        assert_eq!(r.ended(&done(t), 5, false, t), ended(Give::Nothing, None));
         assert!(!r.running());
     }
 
@@ -233,14 +288,74 @@ mod tests {
     fn stuck_same_window_is_no_answer_other_window_waits() {
         let t = Instant::now();
         let mut r = Reads::default();
-        r.summon(1, A, t);
+        r.summon(1, A, t, None);
         let late = t + READ_WITHIN + Duration::from_secs(1);
         assert_eq!(r.timeout(1, true, late), Some(1));
-        assert_eq!(r.summon(2, A, late), OnSummon::NoAnswer);
-        assert_eq!(r.summon(3, B, late), OnSummon::Wait);
+        assert_eq!(r.summon(2, A, late, None), OnSummon::NoAnswer);
+        assert_eq!(r.summon(3, B, late, None), OnSummon::Wait);
         // Inside its deadline, the same window waits too.
         let mut fresh = Reads::default();
-        fresh.summon(1, A, t);
-        assert_eq!(fresh.summon(2, A, t + Duration::from_secs(1)), OnSummon::Wait);
+        fresh.summon(1, A, t, None);
+        assert_eq!(fresh.summon(2, A, t + Duration::from_secs(1), None), OnSummon::Wait);
+    }
+
+    #[test]
+    fn a_read_that_finished_at_or_after_its_deadline_is_no_answer_in_either_order() {
+        let t = Instant::now();
+        // The completion's message is dispatched before the timer's.
+        for finished in [t + READ_WITHIN, t + READ_WITHIN + Duration::from_millis(1)] {
+            let mut r = Reads::default();
+            r.summon(1, A, t, None);
+            assert_eq!(r.ended(&done(finished), 1, true, finished), ended(Give::NoAnswer, None));
+            assert_eq!(r.timeout(1, true, finished + Duration::from_millis(5)), None);
+            assert_eq!(r.ended(&done(finished), 1, true, finished), ended(Give::Nothing, None));
+        }
+        // The completion finished late but its message is handled while the timer is still queued: judged by when
+        // it finished, not by the time of handling.
+        let mut r = Reads::default();
+        r.summon(1, A, t, None);
+        let late = done(t + READ_WITHIN);
+        assert_eq!(r.ended(&late, 1, true, t + Duration::from_millis(2_999)), ended(Give::NoAnswer, None));
+        // The timer's message first: no answer, and the folder after it is not applied.
+        let mut r = Reads::default();
+        r.summon(1, A, t, None);
+        assert_eq!(r.timeout(1, true, t + READ_WITHIN), Some(1));
+        let after = t + READ_WITHIN + Duration::from_millis(1);
+        assert_eq!(r.ended(&done(after), 1, true, after), ended(Give::Nothing, None));
+        // One unit before the deadline, the folder applies.
+        let mut r = Reads::default();
+        r.summon(1, A, t, None);
+        let just = t + READ_WITHIN - Duration::from_nanos(1);
+        assert_eq!(r.ended(&done(just), 1, true, t + READ_WITHIN + Duration::from_millis(1)), ended(Give::Folder, None));
+    }
+
+    #[test]
+    fn a_completion_that_cannot_be_posted_drops_the_folder_and_holds_up_nothing() {
+        let t = Instant::now();
+        let slot = Mutex::new(None);
+        assert!(!leave(&slot, Ok("x".to_owned()), t, || false));
+        let left = slot.lock().unwrap().take().unwrap();
+        assert!(left.folder.is_none(), "the folder is dropped at once");
+        // Another window at the next summon starts its own read instead of waiting; so does the same window.
+        for key in [B, A] {
+            let mut r = Reads::default();
+            r.summon(1, A, t, None);
+            assert_eq!(r.summon(2, key, t + Duration::from_secs(1), Some(&left)), OnSummon::Start);
+            assert_eq!(r.deadline(), Some(t + Duration::from_secs(1) + READ_WITHIN));
+        }
+        // Also after its showing was told File Explorer did not answer, when no timer is left to end it.
+        let mut r = Reads::default();
+        r.summon(1, A, t, None);
+        assert_eq!(r.timeout(1, true, t + READ_WITHIN), Some(1));
+        assert_eq!(r.deadline(), None);
+        assert_eq!(r.summon(2, B, t + READ_WITHIN * 2, Some(&left)), OnSummon::Start);
+        // Ended at its deadline while its showing still shows: no answer, never the dropped folder.
+        let mut r = Reads::default();
+        r.summon(1, A, t, None);
+        assert_eq!(r.ended(&left, 1, true, t + READ_WITHIN), ended(Give::NoAnswer, None));
+        // A posted completion keeps its folder for the message.
+        let slot = Mutex::new(None);
+        assert!(leave(&slot, Ok("x".to_owned()), t, || true));
+        assert!(slot.lock().unwrap().as_ref().is_some_and(|d| d.folder.is_some()));
     }
 }

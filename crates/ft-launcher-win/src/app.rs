@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
 use crate::dialogs::{ask_alias, ask_clear, modal_open, ours, pick_path, text_of, track_menu};
-use crate::front::{classify, Classified, OnSummon, Reads};
+use crate::front::{classify, Classified, Give, OnSummon, Reads};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
@@ -239,7 +239,7 @@ struct App {
     /// Which showing gets which answer of File Explorer's folder (03's REQ-303).
     reads: Reads,
     /// The answer of the read that ended, until the window thread takes it.
-    front_answer: Arc<Mutex<Option<Result<String, Unread>>>>,
+    front_answer: Arc<Mutex<Option<crate::front::Done>>>,
     /// The clipboard history's engine as copy path sees it (03's REQ-331).
     engine_slot: Arc<EngineSlot<Engine>>,
     /// Test builds only: what direct clipboard writes saw.
@@ -1048,7 +1048,12 @@ fn front_at_summon(w: HWND) {
         }
         Classified::FileManager { key, .. } => key,
     };
-    let Some(decided) = with(|a| a.reads.summon(a.showings, key, Instant::now())) else { return };
+    let Some(decided) = with(|a| {
+        let finished = a.front_answer.lock().ok().and_then(|mut s| s.take());
+        a.reads.summon(a.showings, key, Instant::now(), finished.as_ref())
+    }) else {
+        return;
+    };
     match decided {
         OnSummon::Start => start_read(key),
         OnSummon::Wait => {}
@@ -1070,16 +1075,13 @@ fn start_read(key: crate::front::Key) {
     let spawned = std::thread::Builder::new().name("front-read".into()).spawn(move || {
         let (h, pid, tid) = key;
         let folder = guarded("front read", || ft_actions_win::folder_of(h, pid, tid)).unwrap_or(Err(Unread::NoPath));
-        if let Ok(mut s) = slot.lock() {
-            *s = Some(folder);
-        }
-        if !post_to(window, WM_FRONT_READ) {
-            log("front read: answer kept; its message could not be posted");
+        if !crate::front::leave(&slot, folder, Instant::now(), || post_to(window, WM_FRONT_READ)) {
+            log("front read: its message could not be posted; the answer is dropped");
         }
     });
     if spawned.is_err() {
         if let Ok(mut s) = answer.lock() {
-            *s = Some(Err(Unread::NoAnswer));
+            *s = Some(crate::front::Done { folder: Some(Err(Unread::NoAnswer)), at: Instant::now() });
         }
         front_read();
         return;
@@ -1105,17 +1107,22 @@ fn arm_read_timer() {
 }
 
 /// A read ended: its answer goes to its showing when that showing still shows and has none, and the showing waiting
-/// for it starts its own read.
+/// for it starts its own read. With no finished read left (its answer was taken at a summon or a deadline), a late
+/// message does nothing.
 fn front_read() {
-    let Some((answer, ended)) = with(|a| {
-        let answer = a.front_answer.lock().ok().and_then(|mut s| s.take());
+    let Some((done, ended)) = with(|a| {
+        let done = a.front_answer.lock().ok().and_then(|mut s| s.take())?;
         let shown = a.surface.shown() == Some(Mode::Launcher) && a.session.visible();
-        (answer, a.reads.ended(a.showings, shown, Instant::now()))
-    }) else {
+        let ended = a.reads.ended(&done, a.showings, shown, Instant::now());
+        Some((done, ended))
+    })
+    .flatten() else {
         return;
     };
-    if let (true, Some(folder)) = (ended.apply, answer) {
-        dispatch(Event::Front(Some(file_manager(folder))));
+    match (ended.give, done.folder) {
+        (Give::Folder, Some(folder)) => dispatch(Event::Front(Some(file_manager(folder)))),
+        (Give::Folder | Give::NoAnswer, _) => dispatch(Event::Front(Some(file_manager(Err(Unread::NoAnswer))))),
+        (Give::Nothing, _) => {}
     }
     match ended.next {
         Some(key) => start_read(key),
@@ -1123,8 +1130,13 @@ fn front_read() {
     }
 }
 
-/// The running read's deadline came: its showing is told File Explorer did not answer.
+/// The running read's deadline came: its showing is told File Explorer did not answer, unless the read finished and
+/// its message is still queued or lost; then it ends now, judged by the time it finished.
 fn front_read_late() {
+    if with(|a| a.front_answer.lock().is_ok_and(|s| s.is_some())).unwrap_or(false) {
+        front_read();
+        return;
+    }
     let late = with(|a| {
         let shown = a.surface.shown() == Some(Mode::Launcher) && a.session.visible();
         a.reads.timeout(a.showings, shown, Instant::now())
