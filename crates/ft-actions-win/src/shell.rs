@@ -44,30 +44,83 @@ pub(crate) fn find(file: &str) -> Option<PathBuf> {
 
 /// What a candidate program path leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Entry {
+pub(crate) enum Entry {
     /// A file, directly or through links.
     File,
-    /// An app execution alias: a reparse point `metadata` cannot follow (error 1920).
+    /// An app execution alias: an entry that cannot be opened through (error 1920) whose reparse tag is
+    /// [`IO_REPARSE_TAG_APPEXECLINK`].
     Alias,
     /// A folder, directly or through links.
     Folder,
-    /// A link whose target is not there.
-    Dangling,
+    /// An entry that is there but cannot be followed: a dangling link, or a reparse point of any other kind.
+    Unfollowable,
     Missing,
 }
 
-fn entry(p: &Path) -> Entry {
-    match std::fs::metadata(p) {
-        Ok(m) if m.is_file() => Entry::File,
-        Ok(_) => Entry::Folder,
-        Err(e) if e.raw_os_error() == Some(1920) && is_reparse_point(p) => Entry::Alias,
-        Err(_) if std::fs::symlink_metadata(p).is_ok() => Entry::Dangling,
+/// The reparse tag of an app execution alias.
+pub(crate) const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+// The `windows` crate's own import macro: this call is in no feature this crate enables.
+windows::core::link!("kernel32.dll" "system" fn GetFileInformationByHandleEx(file: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32);
+
+/// The reparse tag of the entry at `p` itself, not followed: read from its attribute-and-tag information on a handle
+/// opened for its attributes only. `None` when it is no reparse point or cannot be read.
+fn reparse_tag(p: &Path) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    #[repr(C)]
+    struct TagInfo {
+        attributes: u32,
+        tag: u32,
+    }
+    let file = attributes_only(p, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
+    let mut info = TagInfo { attributes: 0, tag: 0 };
+    // SAFETY: a handle `file` owns for the call; the structure is the documented layout and outlives the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ATTRIBUTE_TAG_INFO, (&mut info as *mut TagInfo).cast(), std::mem::size_of::<TagInfo>() as u32)
+    };
+    (ok != 0 && info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.tag)
+}
+
+/// What a candidate is, from what following it gave (`Ok(is_file)` or the error), its own reparse tag and whether
+/// the entry itself is there; the last two are read only when needed.
+fn classify(followed: std::io::Result<bool>, tag: impl FnOnce() -> Option<u32>, there: impl FnOnce() -> bool) -> Entry {
+    match followed {
+        Ok(true) => Entry::File,
+        Ok(false) => Entry::Folder,
+        Err(e) if e.raw_os_error() == Some(1920) && tag() == Some(IO_REPARSE_TAG_APPEXECLINK) => Entry::Alias,
+        Err(_) if there() => Entry::Unfollowable,
         Err(_) => Entry::Missing,
     }
 }
 
-/// Whether an entry can be a program: it leads to a file, or is an app execution alias that cannot be followed. A
-/// dangling link, a folder and a link to a folder are skipped, and the lookup goes on to the next place.
+/// The entry at `p` opened for its attributes only (a folder too), with `flags` added.
+fn attributes_only(p: &Path, flags: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SHARE_ALL: u32 = 0x7;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
+        .open(p)
+}
+
+/// Follows the entry by opening it, so an entry that cannot be opened through gives its error (1920). Not
+/// `std::fs::metadata`: for such an entry that is no link it reports the entry's own attributes, an empty file.
+fn follow(p: &Path) -> std::io::Result<bool> {
+    attributes_only(p, 0)?.metadata().map(|m| m.is_file())
+}
+
+fn entry(p: &Path) -> Entry {
+    classify(follow(p), || reparse_tag(p), || std::fs::symlink_metadata(p).is_ok())
+}
+
+/// Whether an entry can be a program: it leads to a file, or is an app execution alias. A dangling link, any other
+/// reparse point that cannot be followed, a folder and a link to a folder are skipped, and the lookup goes on.
 fn is_program(e: Entry) -> bool {
     matches!(e, Entry::File | Entry::Alias)
 }
@@ -81,18 +134,44 @@ fn present(p: &Path) -> bool {
 /// the system folder, the Windows folder and each local absolute `PATH` folder (never the current folder, ours, or
 /// a network folder), with `.exe` added when it has none; then the path is resolved through links, short names and
 /// alternate spellings. An app execution alias cannot be resolved (error 1920); it is taken as its resolved folder
-/// and its own name. A file that resolves to anything but a drive path (a link to a share) is refused, and so is a
-/// resolved path that is not a file (a folder, or a link to one), before anything is asked to start. The word was
-/// checked by `refused_spelling` before.
+/// and its own name. Any other entry that cannot be followed with error 1920 (its reparse tag is not the alias's) is
+/// refused, as is a file that resolves to anything but a drive path (a link to a share) and a resolved path that is
+/// not a file (a folder, or a link to one), before anything is asked to start. The word was checked by
+/// `refused_spelling` before.
 pub(crate) fn identify(word: &str) -> Result<(PathBuf, String), Failure> {
-    let found = if word.contains(['\\', '/']) { Some(PathBuf::from(word)) } else { look_up(word) };
+    identify_on(word, &Disk::REAL)
+}
+
+/// The disk as identification reads it; tests give their own.
+pub(crate) struct Disk<'a> {
+    pub canonicalize: &'a dyn Fn(&Path) -> std::io::Result<PathBuf>,
+    pub is_file: &'a dyn Fn(&Path) -> bool,
+    pub tag: &'a dyn Fn(&Path) -> Option<u32>,
+    pub entry: &'a dyn Fn(&Path) -> Entry,
+}
+
+impl Disk<'static> {
+    const REAL: Disk<'static> = Disk {
+        canonicalize: &|p| std::fs::canonicalize(p),
+        is_file: &|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()),
+        tag: &reparse_tag,
+        entry: &entry,
+    };
+}
+
+/// [`identify`] on `disk`.
+pub(crate) fn identify_on(word: &str, disk: &Disk) -> Result<(PathBuf, String), Failure> {
+    let found = if word.contains(['\\', '/']) { Some(PathBuf::from(word)) } else { look_up(word, disk.entry) };
     let Some(path) = found else { return Err(Failure::NotInstalled) };
-    let resolved = match std::fs::canonicalize(&path) {
-        Ok(p) if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) => p,
+    let resolved = match (disk.canonicalize)(&path) {
+        Ok(p) if (disk.is_file)(&p) => p,
         Ok(_) => return Err(Failure::CommandRefused),
-        Err(e) if e.raw_os_error() == Some(1920) && is_reparse_point(&path) => {
+        Err(e) if e.raw_os_error() == Some(1920) => {
+            if (disk.tag)(&path) != Some(IO_REPARSE_TAG_APPEXECLINK) {
+                return Err(Failure::CommandRefused);
+            }
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(Failure::NotInstalled) };
-            std::fs::canonicalize(parent).map_err(|_| Failure::NotInstalled)?.join(name)
+            (disk.canonicalize)(parent).map_err(|_| Failure::NotInstalled)?.join(name)
         }
         Err(_) => return Err(Failure::NotInstalled),
     };
@@ -111,7 +190,7 @@ fn on_a_drive(text: &str) -> Option<&str> {
 }
 
 /// A bare program name in the folders Windows itself would look in, then `PATH`.
-fn look_up(name: &str) -> Option<PathBuf> {
+fn look_up(name: &str, entry: &dyn Fn(&Path) -> Entry) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_System, FOLDERID_Windows};
     let ours = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -121,7 +200,7 @@ fn look_up(name: &str) -> Option<PathBuf> {
         let local_absolute = text.len() > 2 && text.as_bytes()[1] == b':' && text[2..].starts_with(['\\', '/']);
         local_absolute && Some(f) != ours.as_ref()
     }));
-    first_present(&folders, name, &entry)
+    first_present(&folders, name, entry)
 }
 
 /// The first of `folders` holding a program `name`, with `.exe` tried first when it has none: what `entry` says of
@@ -130,12 +209,6 @@ fn first_present(folders: &[PathBuf], name: &str, entry: &dyn Fn(&Path) -> Entry
     let names: Vec<String> =
         if name.to_ascii_lowercase().ends_with(".exe") { vec![name.to_owned()] } else { vec![format!("{name}.exe"), name.to_owned()] };
     folders.iter().flat_map(|f| names.iter().map(move |n| f.join(n))).find(|p| is_program(entry(p)))
-}
-
-fn is_reparse_point(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 /// A known folder's path, as recorded: not verified, so a redirected folder's host is not contacted to find it.
@@ -250,8 +323,8 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_name_finds_an_alias_metadata_cannot_follow() {
-        // The alias is an entry `metadata` cannot follow; nothing at these paths exists on disk.
+    fn a_bare_name_finds_an_alias_that_cannot_be_opened_through() {
+        // The alias is an entry that cannot be opened through; nothing at these paths exists on disk.
         let folders = [PathBuf::from(r"Q:\nowhere\System32"), PathBuf::from(r"Q:\nowhere\WindowsApps")];
         let alias = PathBuf::from(r"Q:\nowhere\WindowsApps\wt.exe");
         let only = |hit: PathBuf, e: Entry| move |p: &Path| if p == hit { e } else { Entry::Missing };
@@ -275,8 +348,9 @@ mod tests {
         let folders = [PathBuf::from(r"Q:\early"), PathBuf::from(r"Q:\late")];
         let early = PathBuf::from(r"Q:\early\term.exe");
         let late = PathBuf::from(r"Q:\late\term.exe");
-        // A dangling entry, a folder or a link to one in an earlier place: the working program in the later one.
-        for skipped in [Entry::Dangling, Entry::Folder, Entry::Missing] {
+        // An entry that cannot be followed (a dangling link, a reparse point other than an alias), a folder or a link
+        // to one in an earlier place: the working program in the later one.
+        for skipped in [Entry::Unfollowable, Entry::Folder, Entry::Missing] {
             let e = |p: &Path| if p == early { skipped } else if p == late { Entry::File } else { Entry::Missing };
             assert_eq!(first_present(&folders, "term", &e), Some(late.clone()), "{skipped:?}");
         }
@@ -295,8 +369,55 @@ mod tests {
             assert_eq!(entry(&root.join("link.exe")), Entry::Folder);
         }
         if std::os::windows::fs::symlink_file(root.join("gone.exe"), root.join("dangling.exe")).is_ok() {
-            assert_eq!(entry(&root.join("dangling.exe")), Entry::Dangling);
+            assert_eq!(entry(&root.join("dangling.exe")), Entry::Unfollowable);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_an_app_execution_link_is_an_alias() {
+        let cannot = || Err(std::io::Error::from_raw_os_error(1920));
+        // Cannot be followed (1920) and tagged as an app execution link: an alias.
+        assert_eq!(classify(cannot(), || Some(IO_REPARSE_TAG_APPEXECLINK), || true), Entry::Alias);
+        // Any other reparse point that cannot be followed, whatever its tag, is no program.
+        for tag in [Some(0xA000_000C), Some(0xA000_0003), Some(0x9000_101A), Some(0x8000_0017), None] {
+            assert_eq!(classify(cannot(), || tag, || true), Entry::Unfollowable, "{tag:x?}");
+        }
+        // A dangling link: not found when followed, but there.
+        assert_eq!(classify(Err(std::io::Error::from_raw_os_error(2)), || Some(0xA000_000C), || true), Entry::Unfollowable);
+        assert_eq!(classify(Err(std::io::Error::from_raw_os_error(2)), || None, || false), Entry::Missing);
+        assert_eq!(classify(Ok(true), || unreachable!(), || unreachable!()), Entry::File);
+        assert_eq!(classify(Ok(false), || unreachable!(), || unreachable!()), Entry::Folder);
+        assert!(!is_program(Entry::Unfollowable));
+        // Such an entry in an earlier place is skipped by the lookup, which goes on to the program in the later one.
+        let folders = [PathBuf::from(r"Q:\nowhere\first"), PathBuf::from(r"Q:\nowhere\second")];
+        let later = PathBuf::from(r"Q:\nowhere\second\term.exe");
+        let disk = |p: &Path| match p.parent().and_then(|f| f.file_name()).and_then(|f| f.to_str()) {
+            Some("first") => classify(cannot(), || Some(0xA000_000C), || true),
+            Some("second") => classify(Ok(true), || None, || true),
+            _ => Entry::Missing,
+        };
+        assert_eq!(first_present(&folders, "term", &disk), Some(later));
+    }
+
+    #[test]
+    fn the_real_windows_terminal_alias_is_an_alias() {
+        // Reads only file metadata of the alias; starts nothing.
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            eprintln!("skipped: the real Windows Terminal alias case (LOCALAPPDATA is not set)");
+            return;
+        };
+        let alias = Path::new(&local).join(r"Microsoft\WindowsApps\wt.exe");
+        if std::fs::symlink_metadata(&alias).is_err() {
+            eprintln!("skipped: the real Windows Terminal alias case (no wt.exe in the WindowsApps folder)");
+            return;
+        }
+        assert_eq!(reparse_tag(&alias), Some(IO_REPARSE_TAG_APPEXECLINK));
+        assert_eq!(follow(&alias).map_err(|e| e.raw_os_error()), Err(Some(1920)), "cannot be opened through");
+        assert_eq!(entry(&alias), Entry::Alias);
+        assert!(present(&alias));
+        // An ordinary file and a folder carry no reparse tag.
+        assert_eq!(reparse_tag(&std::env::current_exe().unwrap()), None);
+        assert_eq!(reparse_tag(&std::env::temp_dir()), None);
     }
 }

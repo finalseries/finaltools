@@ -452,4 +452,60 @@ mod tests {
         assert!(shell::identify(exe.to_str().unwrap()).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Identification on a made-up disk where `C:\Tools\term.exe` cannot be followed (error 1920) and carries `tag`,
+    /// and a count of start requests.
+    struct Unfollowable {
+        tag: u32,
+        starts: AtomicUsize,
+    }
+
+    impl System for Unfollowable {
+        fn home(&self) -> Option<String> {
+            None
+        }
+        fn variable(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn kind(&self, _: &Path) -> Option<Kind> {
+            None
+        }
+        fn open_address(&self, _: &str) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn open_folder(&self, _: &Path) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn select_in_folder(&self, _: &Path) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn select_in_explorer(&self, _: &Path) -> Outcome {
+            Outcome::Failed(Failure::Refused)
+        }
+        fn identify(&self, word: &str) -> Result<(PathBuf, String), Failure> {
+            let target = Path::new(r"C:\Tools\term.exe");
+            let canonicalize = |p: &Path| if p == target { Err(std::io::Error::from_raw_os_error(1920)) } else { Ok(p.to_path_buf()) };
+            let tag = |p: &Path| (p == target).then_some(self.tag);
+            let disk = shell::Disk { canonicalize: &canonicalize, is_file: &|_| false, tag: &tag, entry: &|_| shell::Entry::Missing };
+            shell::identify_on(word, &disk)
+        }
+        fn start(&self, _: &Start) -> Outcome {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Outcome::Done
+        }
+    }
+
+    #[test]
+    fn an_unfollowable_entry_that_is_no_alias_is_refused_with_no_start() {
+        let line = r#""C:\Tools\term.exe" {path}"#;
+        for tag in [0xA000_000C, 0xA000_0003, 0x9000_101A, 0x8000_0017] {
+            let system = Unfollowable { tag, starts: AtomicUsize::new(0) };
+            assert_eq!(custom(line, r"C:\work", &system), Outcome::Failed(Failure::CommandRefused), "{tag:x}");
+            assert_eq!(system.starts.load(Ordering::SeqCst), 0, "{tag:x}: no start request");
+        }
+        // The app execution alias, the one exception: identified as its folder and name, and asked to start.
+        let system = Unfollowable { tag: shell::IO_REPARSE_TAG_APPEXECLINK, starts: AtomicUsize::new(0) };
+        assert_eq!(custom(line, r"C:\work", &system), Outcome::Done);
+        assert_eq!(system.starts.load(Ordering::SeqCst), 1);
+    }
 }
