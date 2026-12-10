@@ -348,6 +348,27 @@ fn presses_before_that_row_was_shown_or_before_a_change_open_nothing() {
     assert!(h.s.visible());
 }
 
+/// A front row that left the view with an attachment and came back with its removal runs only by input made after
+/// a frame displayed it again.
+#[test]
+fn front_rows_back_from_an_attachment_need_a_new_frame() {
+    let mut h = H::new(&[]);
+    h.front(FOLDER);
+    h.shown(8, 100);
+    assert_eq!(h.s.front_shown(), [true, true]);
+    h.ev(Event::Pasted(PastedPaths(vec![r"D:\a.txt".into()])));
+    assert!(h.s.attachment().is_some());
+    h.ev(Event::KeyMade { key: Key::Backspace, composing: false, held: false, made: 110 });
+    assert!(h.s.attachment().is_none());
+    assert_eq!(h.selected().as_deref(), Some(COPY));
+    assert_eq!(h.s.front_shown(), [false, false], "unshown until a frame draws them again");
+    assert!(ran(&h.enter(120)).is_none(), "Enter before the next frame's mark opens nothing");
+    assert!(h.s.visible());
+    h.shown(8, 130);
+    let action = ran(&h.enter(131)).expect("Enter after the mark opens copy path");
+    assert_eq!(copied_text(&action).as_deref(), Ok(FOLDER));
+}
+
 /// A press made after the row's shown moment, then its release on the row, runs it.
 #[test]
 fn a_press_after_that_rows_shown_moment_opens_it() {

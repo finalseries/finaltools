@@ -651,6 +651,13 @@ impl Session {
         self.last_press = None;
     }
 
+    /// Something was attached or removed: the front rows left the view or came back, so they count as unshown until
+    /// a frame draws them again, in a new generation.
+    fn front_rows_moved(&mut self) {
+        let window = self.front.window.take();
+        self.set_front(window);
+    }
+
     fn pick_id(&self, n: usize) -> Option<PickId> {
         match self.view.pick(n)? {
             Pick::Entry(r) => Some(PickId::Entry(r.entry.key.clone(), r.section)),
@@ -701,6 +708,7 @@ impl Session {
             Event::Pasted(PastedPaths(paths)) => {
                 if self.visible && !paths.is_empty() {
                     self.attached = Some(Attachment::Files(paths));
+                    self.front_rows_moved();
                     self.refresh(&mut out);
                 }
             }
@@ -1021,6 +1029,7 @@ impl Session {
             // 03's REQ-330: on an empty box it removes what is attached.
             Key::Backspace => {
                 if self.text.is_empty() && self.attached.take().is_some() {
+                    self.front_rows_moved();
                     self.refresh(out);
                 }
             }
