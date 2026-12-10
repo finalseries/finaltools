@@ -185,6 +185,8 @@ pub fn hand_over<E: Send + Sync + 'static, R: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::channel();
     let c = claim.clone();
     let job = move || {
+        // The claim is the hand-over: a helper stopped between its claim and the engine call can still write after
+        // a re-summon or the deadline, which is the late landing the operator accepted (section 10 item 5).
         let take = match c.lock() {
             Ok(mut c) => {
                 let take = *c == Claim::Open && go_ahead();
