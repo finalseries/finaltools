@@ -1069,19 +1069,19 @@ fn file_manager(folder: Result<String, Unread>) -> FrontWindow {
 /// once as not answering.
 fn start_read(key: crate::front::Key) {
     let hwnd = handles().hwnd;
-    let Some(answer) = with(|a| a.front_answer.clone()) else { return };
+    let Some((answer, Some(read))) = with(|a| (a.front_answer.clone(), a.reads.read_id())) else { return };
     let window = hwnd.0 as isize;
     let slot = answer.clone();
     let spawned = std::thread::Builder::new().name("front-read".into()).spawn(move || {
         let (h, pid, tid) = key;
         let folder = guarded("front read", || ft_actions_win::folder_of(h, pid, tid)).unwrap_or(Err(Unread::NoPath));
-        if !crate::front::leave(&slot, folder, Instant::now(), || post_to(window, WM_FRONT_READ)) {
+        if !crate::front::leave(&slot, read, folder, Instant::now(), || post_to(window, WM_FRONT_READ)) {
             log("front read: its message could not be posted; the answer is dropped");
         }
     });
     if spawned.is_err() {
         if let Ok(mut s) = answer.lock() {
-            *s = Some(crate::front::Done { folder: Some(Err(Unread::NoAnswer)), at: Instant::now() });
+            *s = Some(crate::front::Done { read, folder: Some(Err(Unread::NoAnswer)), at: Instant::now() });
         }
         front_read();
         return;
@@ -1089,10 +1089,12 @@ fn start_read(key: crate::front::Key) {
     arm_read_timer();
 }
 
-/// The timer for the running read's deadline, while it has one.
+/// The timer of the running read, armed while one runs: at its deadline, then every [`crate::front::LOOK_EVERY`], so a
+/// read that ended without its message is noticed and a showing waiting behind it starts its own.
 fn arm_read_timer() {
     let hwnd = handles().hwnd;
-    let left = with(|a| a.reads.deadline()).flatten().map(|d| d.saturating_duration_since(Instant::now()));
+    let now = Instant::now();
+    let left = with(|a| a.reads.next_look(now)).flatten().map(|d| d.saturating_duration_since(now));
     // SAFETY: a timer on our own window.
     unsafe {
         match left {
@@ -1130,8 +1132,9 @@ fn front_read() {
     }
 }
 
-/// The running read's deadline came: its showing is told File Explorer did not answer, unless the read finished and
-/// its message is still queued or lost; then it ends now, judged by the time it finished.
+/// The running read's timer: at its deadline its showing is told File Explorer did not answer, unless the read
+/// finished and its message is still queued or lost; then it ends now, judged by the time it finished. A read that
+/// took its finish time in time but had not published it yet is answered no answer here: it fails safe.
 fn front_read_late() {
     if with(|a| a.front_answer.lock().is_ok_and(|s| s.is_some())).unwrap_or(false) {
         front_read();
