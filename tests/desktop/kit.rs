@@ -1022,6 +1022,11 @@ pub struct Setup {
     pub copy_only: bool,
     /// 记录剪贴板历史 is off (02's REQ-208; 03's REQ-327).
     pub recording_off: bool,
+    /// 03: the only files a terminal start really starts (`FT_TEST_HELPERS`): the test's own copies of the probe.
+    /// Every other start is recorded and starts nothing.
+    pub helpers: Vec<PathBuf>,
+    /// 03: the clipboard history's engine never starts (`FT_TEST_ENGINE_FAIL`), so copy path writes directly.
+    pub engine_fail: bool,
 }
 
 impl Setup {
@@ -1048,6 +1053,8 @@ impl Setup {
             work_area: None,
             copy_only: false,
             recording_off: false,
+            helpers: Vec::new(),
+            engine_fail: false,
         }
     }
 
@@ -1106,6 +1113,14 @@ impl Setup {
             cmd.arg("--work-area").arg(format!("{w}x{h}"));
         }
         cmd.env("FT_PROBE_RECORD", &self.record);
+        match self.helpers.is_empty() {
+            true => cmd.env_remove("FT_TEST_HELPERS"),
+            false => cmd.env("FT_TEST_HELPERS", std::env::join_paths(&self.helpers).expect("helper paths join")),
+        };
+        match self.engine_fail {
+            true => cmd.env("FT_TEST_ENGINE_FAIL", "1"),
+            false => cmd.env_remove("FT_TEST_ENGINE_FAIL"),
+        };
         cmd
     }
 
@@ -1208,6 +1223,25 @@ pub struct State {
     pub lines: Vec<String>,
     /// 03: what is attached, as the chip shows it.
     pub attached: Option<AttachedLine>,
+    /// 03: the window in front at summon: its program, and its folder, why it has none, or `-` for no file manager.
+    pub front: Option<(String, String)>,
+    /// 03: whether a frame displayed the front copy path row, and the front terminal row.
+    pub front_shown: (bool, bool),
+    /// 03: how many times copy path's direct write found the clipboard held by another program.
+    pub direct_opens_failed: u32,
+    /// 03: whether the direct write's own window owned the clipboard right after the text was set.
+    pub direct_owner_ok: Option<bool>,
+    /// 03: every terminal start the test build recorded instead of making it, oldest first.
+    pub started: Vec<StartedLine>,
+}
+
+/// A terminal start the test build recorded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StartedLine {
+    pub custom: bool,
+    pub exe: String,
+    pub dir: String,
+    pub args: Vec<String>,
 }
 
 /// 03's attached content as the state file reports it.
@@ -1325,6 +1359,22 @@ fn parse(text: &str) -> Option<State> {
                     age_ms: f.get(4).and_then(|a| a.parse().ok()),
                 });
             }
+            "front" => s.front = Some((f[1].to_string(), f[2..].join("\t"))),
+            "front_shown" => s.front_shown = (f.get(1) == Some(&"1"), f.get(2) == Some(&"1")),
+            "direct_opens_failed" => s.direct_opens_failed = f[1].parse().unwrap_or(0),
+            "direct_owner_ok" => {
+                s.direct_owner_ok = match f[1] {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                }
+            }
+            "started" => s.started.push(StartedLine {
+                custom: f[1] == "custom",
+                exe: f[2].to_string(),
+                dir: f[3].to_string(),
+                args: if f.len() == 5 && f[4].is_empty() { Vec::new() } else { f[4..].iter().map(|x| x.to_string()).collect() },
+            }),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -2003,6 +2053,107 @@ impl Drop for Explorer {
     fn drop(&mut self) {
         close_new_folder_windows(&self.before, &self.folder);
     }
+}
+
+/// The File Explorer window k19 opens, on this premise: the slot is cleared and nobody opens a window during the
+/// test. It is the one new top-level File Explorer window, found by its class only; only its own folder is read,
+/// and only it is closed. Zero new windows (opened as a tab, or not at all) or several fail the test and touch
+/// nothing.
+pub struct OwnExplorer {
+    pub hwnd: HWND,
+    folder: PathBuf,
+}
+
+impl OwnExplorer {
+    pub fn open(folder: &Path) -> OwnExplorer {
+        let before = windows_of("CabinetWClass", "");
+        let fresh = || windows_of("CabinetWClass", "").into_iter().filter(|h| !before.contains(h)).collect::<Vec<_>>();
+        let _ = Command::new("explorer.exe").arg(folder).spawn().map(|mut c| c.wait());
+        if wait_until(Duration::from_secs(10), || !fresh().is_empty()) {
+            // A second window would show by now.
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let [hwnd] = fresh()[..] else {
+            panic!("File Explorer did not open exactly one new window for k19; nothing was read or closed; close what it opened by hand")
+        };
+        assert!(
+            wait_until(WAIT, || folder_of_window(hwnd).is_some_and(|f| same_path(&f, folder))),
+            "the new File Explorer window shows {}; nothing was closed; close it by hand",
+            folder.display()
+        );
+        allow_window(hwnd);
+        // The window settles before it takes input.
+        std::thread::sleep(Duration::from_millis(800));
+        OwnExplorer { hwnd, folder: folder.to_path_buf() }
+    }
+
+    /// Raises it and clicks the middle of its item view, so it is the window in front.
+    pub fn focus(&self) {
+        // SAFETY: moving a window this test opened; plain calls on a valid handle.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 120, 120, 900, 560, SWP_SHOWWINDOW);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let rc = rect_of(self.hwnd);
+        click_at((rc.left + rc.right) / 2, rc.top + (rc.bottom - rc.top) * 2 / 3, false);
+        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the File Explorer window in front; {}", desk_report());
+    }
+}
+
+impl Drop for OwnExplorer {
+    fn drop(&mut self) {
+        if folder_of_window(self.hwnd).is_some_and(|f| same_path(&f, &self.folder)) {
+            close(self.hwnd);
+        }
+    }
+}
+
+/// The folder one File Explorer window shows: the shell's list is searched by handle, and only that entry's folder
+/// is read.
+pub fn folder_of_window(hwnd: HWND) -> Option<PathBuf> {
+    use ft_launcher_win::windows::Win32::System::Com::{IServiceProvider, CLSCTX_ALL};
+    use ft_launcher_win::windows::Win32::System::Variant::VARIANT;
+    use ft_launcher_win::windows::Win32::UI::Shell::{
+        IFolderView, IFolderView2, IPersistFolder2, IShellItem, IShellWindows, IWebBrowserApp, SHCreateItemFromIDList, ShellWindows,
+        SIGDN_FILESYSPATH,
+    };
+    com();
+    // SAFETY: COM calls on this thread's apartment; every out value is owned by the wrappers or freed here.
+    unsafe {
+        let list = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        for i in 0..list.Count().unwrap_or(0) {
+            let Ok(browser) = list.Item(&VARIANT::from(i)).and_then(|d| d.cast::<IWebBrowserApp>()) else { continue };
+            if !browser.HWND().is_ok_and(|h| h.0 == hwnd.0 as isize) {
+                continue;
+            }
+            let view = browser.cast::<IServiceProvider>().ok()?.QueryService::<IFolderView2>(&IFolderView::IID).ok()?;
+            let pidl = view.GetFolder::<IPersistFolder2>().ok()?.GetCurFolder().ok()?;
+            let item = SHCreateItemFromIDList::<IShellItem>(pidl).ok();
+            CoTaskMemFree(Some(pidl as *const _));
+            let name = item?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = name.to_string().ok();
+            CoTaskMemFree(Some(name.0 as *const _));
+            return path.map(PathBuf::from);
+        }
+    }
+    None
+}
+
+/// K-26's marker: a copy of the probe named `ftchain.exe` in each of `dirs`. A shell that read a folder name as a
+/// command would start it from the start folder or the folder above.
+pub fn ftchain(dirs: &[&Path]) {
+    for d in dirs {
+        probe_copy(&d.join("ftchain.exe"));
+    }
+}
+
+/// Whether a copy named `ftchain.exe` runs: a top-level probe window of a process with that file name.
+pub fn ftchain_ran() -> bool {
+    windows_of("FtProbe", "").into_iter().any(|h| {
+        image_of(pid_of(h)).and_then(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("ftchain.exe"))).unwrap_or(false)
+    })
 }
 
 /// The file manager windows the program opens on one of the test's folders. When this is dropped, even by a panic,
