@@ -1640,6 +1640,7 @@ mod history {
             std::fs::write(f, b"after a history hide").unwrap();
         }
         setup.write_user_data(&user_with(&[(&files[0], false), (&files[1], false)]));
+        setup.write_actions_json(r#"{ "v": 1, "data": { "bring_in_seconds": 0 } }"#);
         let l = start(&setup);
         copy_all(&twelve_texts().iter().map(|t| t.as_str()).collect::<Vec<_>>());
         l.summon();
@@ -2029,6 +2030,67 @@ mod history_actions {
                 })
                 .collect()
         };
+        // The trace on one monotonic clock (`Instant`, printed as `mono`; ft-clip-win's diag.rs, `mono_of`): each
+        // watch prints the instant its hold offsets count from (`mono_of(start)`, taken on the clipboard thread after
+        // the take's write closed the clipboard) and its last look; each hold line carries its watch's zero as a key;
+        // the paste's decision and its keys print their own readings (paste.rs, `decided`, `sent_mono`).
+        struct Watch {
+            zero: f64,
+            declared: usize,
+            last_look: f64,
+            holds: Vec<(u32, f64, f64)>,
+        }
+        struct Trace {
+            watches: Vec<Watch>,
+            decided: Vec<f64>,
+            sent: Vec<f64>,
+        }
+        let trace = |l: &Launcher| -> Result<Trace, String> {
+            let after = |line: &str, key: &str, end: char| -> Result<String, String> {
+                let at = line.find(key).ok_or_else(|| format!("no {key:?} in {line:?}"))?;
+                Ok(line[at + key.len()..].split(end).next().unwrap_or("").to_string())
+            };
+            let num = |line: &str, key: &str, end: char| -> Result<f64, String> {
+                after(line, key, end)?.parse().map_err(|_| format!("{key:?} not followed by a number in {line:?}"))
+            };
+            let (mut watches, mut decided, mut sent) = (Vec::new(), Vec::new(), Vec::new());
+            let mut holds: std::collections::HashMap<String, Vec<(u32, f64, f64)>> = Default::default();
+            for line in l.log_text().lines() {
+                if let Some(i) = line.find("diag: watch: hold by ") {
+                    let rest = &line[i..];
+                    let j = rest.rfind(" from +").ok_or_else(|| format!("a hold without its start: {line:?}"))?;
+                    let who = &rest[..j];
+                    // The holder prints its window, class in quotes, pid and executable's file name, in that order. A
+                    // file name cannot contain `"`, so the last `" pid ` is the one after the class.
+                    let pid = who.rfind("\" pid ").and_then(|p| who[p + "\" pid ".len()..].split(' ').next()?.parse().ok());
+                    let pid: u32 = pid.ok_or_else(|| format!("a hold without a pid: {line:?}"))?;
+                    let hold = (pid, num(&rest[j..], " from +", ' ')?, num(&rest[j..], " to +", ' ')?);
+                    holds.entry(after(line, "(watch mono ", ')')?).or_default().push(hold);
+                } else if line.contains("diag: watch: the take's write closed at ") {
+                    let zero = after(line, "(mono ", ')')?;
+                    let declared = after(line, "); ", ' ')?.parse().map_err(|_| format!("no hold count in {line:?}"))?;
+                    let last_look = num(line, "the last look at +", ' ')?;
+                    watches.push((zero, declared, last_look));
+                } else if line.contains("diag: paste moment ") {
+                    decided.push(num(line, "(mono ", ')')?);
+                } else if line.contains("diag: paste keys ") {
+                    sent.push(num(line, "(mono ", ')')?);
+                }
+            }
+            let mut out = Vec::new();
+            for (zero, declared, last_look) in watches {
+                let found = holds.remove(&zero).unwrap_or_default();
+                let zero = zero.parse().map_err(|_| format!("a watch zero that is not a number: {zero:?}"))?;
+                out.push(Watch { zero, declared, last_look, holds: found });
+            }
+            if !holds.is_empty() {
+                return Err(format!("hold lines whose watch printed no close line: {:?}", holds.keys().collect::<Vec<_>>()));
+            }
+            out.sort_by(|a, b| a.zero.total_cmp(&b.zero));
+            decided.sort_by(f64::total_cmp);
+            sent.sort_by(f64::total_cmp);
+            Ok(Trace { watches: out, decided, sent })
+        };
         let take_second_row = |what: &str| -> String {
             desk.focus_editor();
             send_to(edit_of(desk.editor), 0x000C, 0);
@@ -2053,11 +2115,56 @@ mod history_actions {
                 );
                 std::thread::sleep(Duration::from_millis(600));
             }
+            // Each take is paired with its watch by the monotonic order of write, decision, keys and the next write.
+            // The floor: the rival opens no earlier than 60 ms after it hears the change and holds 100 ms, so a paste
+            // that waited for it is decided no earlier than about 160 ms after the write's close. 157 ms counts from
+            // the watch's zero, taken on the clipboard thread after the close and before the take returns (the
+            // moment's zero is stamped after the store's flush); nothing bounds how long after the close, so the 3 ms
+            // left is nominal. It is the old 150 at an ordinary flush.
+            // The decision's reading is taken after the polling loop ended, so it bounds the decision from above.
+            // On top of it: the spawned rival (by process id) held exactly once in the watch, at least 95 ms, and that
+            // hold's last look is earlier than both the decision's reading and the keys' stamp. Two holds by it fail:
+            // the trace cannot say which one answered this write. The stamp is strictly later than the last look that
+            // saw each holder that began before it, and earlier than the watch's last look. A release lies between a
+            // hold's last look and the next look, about 0.5 ms later unless the watcher was delayed. Not compared: a
+            // hold shorter than a look, and a holder that opens between the stamp and the keys' injection. The rival's
+            // one hold is matched by process and length, not proven to answer this write.
+            let rival = _rival.0.id();
+            assert!(
+                wait_until(WAIT, || trace(&l).is_ok_and(|t| t.watches.len() >= 5 && t.decided.len() >= 5 && t.sent.len() >= 5)),
+                "a watch, a decision and a keys line per take: {:?}",
+                trace(&l).err()
+            );
             let m = moments(&l);
             assert_eq!(m.len(), 5, "one paste moment per take: {m:?}");
             for (moment, at) in &m {
-                // The rival opens about 60 ms after the change and holds 100 ms: the keys wait for it to let go.
-                assert!(moment == "Send" && *at >= 150.0 && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
+                assert!(moment == "Send" && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
+            }
+            let Trace { watches, decided, sent } = trace(&l).unwrap_or_else(|e| panic!("the takes' trace: {e}"));
+            assert_eq!((watches.len(), decided.len(), sent.len()), (5, 5, 5), "one watch, one decision and one keys line per take");
+            for (k, w) in watches.iter().enumerate() {
+                let next = watches.get(k + 1).map_or(f64::INFINITY, |n| n.zero);
+                assert!(w.zero < decided[k] && decided[k] <= sent[k] && sent[k] < next, "take {k}: write, decision, keys and the next write out of order");
+                assert_eq!(w.holds.len(), w.declared, "take {k}: the watch declared {} holds, {} hold lines found", w.declared, w.holds.len());
+                let (decision, at) = ((decided[k] - w.zero) * 1000.0, (sent[k] - w.zero) * 1000.0);
+                assert!(decision >= 157.0, "take {k}: decided at +{decision:.3} ms after the write's close; moments {m:?}");
+                assert!(at < w.last_look, "take {k}: the keys at +{at:.3} ms went after the watch's last look at +{:.3} ms", w.last_look);
+                let theirs: Vec<_> = w.holds.iter().filter(|(pid, ..)| *pid == rival).collect();
+                assert!(
+                    theirs.len() <= 1,
+                    "take {k}: the rival (pid {rival}) held {} times in this watch, so the trace cannot say which hold answered this write: {:?}; moments {m:?}",
+                    theirs.len(),
+                    w.holds
+                );
+                assert!(
+                    theirs.iter().any(|(_, a, b)| *a < at && b - a >= 95.0 && *b < decision && at > *b),
+                    "take {k}: the rival (pid {rival}) held at least 95 ms, ending before the decision at +{decision:.3} ms and the keys at +{at:.3} ms: {:?}; moments {m:?}",
+                    w.holds
+                );
+                for (pid, a, b) in w.holds.iter().filter(|(_, a, _)| *a < at) {
+                    assert!(*b < w.last_look, "take {k}: pid {pid}, holding from +{a} ms, still held at the watch's last look");
+                    assert!(at > *b, "take {k}: the keys at +{at:.3} ms while pid {pid} held from +{a} to +{b} ms; moments {m:?}");
+                }
             }
         }
         {
@@ -3487,5 +3594,552 @@ mod named_actions {
         l.wait_hidden("a deliberate click on the proceed line");
         let s = l.wait("shut down", |s| !s.ran.is_empty());
         assert_eq!(s.ran, ["shut-down"]);
+    }
+}
+
+/// 03's attached content on the real window, in a desktop-tests build (REQ-325 to REQ-330, SAFE-303, K-12 to K-16).
+/// Copies come from the kit's `Copier`, a window of the test process that owns what it copies as a real program
+/// does; the kit's `copy_text` and `copy_files` copy with no owner, and are used only where bring-in is off. Every
+/// test proves the build before any input.
+mod attached_content {
+    use super::*;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_BACK, VK_SHIFT};
+
+    const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
+    const BRING_IN_OFF: &str = r#"{ "v": 1, "data": { "bring_in_seconds": 0 } }"#;
+    const NO_ACTIONS: &str = "没有适用于附带内容的动作；输入名称可照常搜索";
+
+    /// [`Setup::start_test_build`], then time for the clipboard thread to begin listening.
+    fn start(setup: &Setup) -> Launcher {
+        let l = setup.start_test_build();
+        std::thread::sleep(Duration::from_millis(400));
+        l
+    }
+
+    fn action_names(s: &State) -> Vec<&str> {
+        s.actions.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    fn text_line(text: &str) -> AttachedLine {
+        AttachedLine { kind: "text".into(), count: text.chars().count(), label: text.into(), age_ms: None }
+    }
+
+    /// The attached line without its age.
+    fn without_age(s: &State) -> Option<AttachedLine> {
+        s.attached.clone().map(|a| AttachedLine { age_ms: None, ..a })
+    }
+
+    /// Summons the launcher and waits for the view of this showing, then a moment more: what a summon brings in is
+    /// reported with the view of that summon, so a state read now has it or never will.
+    fn summon_settled(l: &Launcher) -> State {
+        l.summon();
+        l.wait_shown("the launcher's view", |s| s.mode == "launcher");
+        std::thread::sleep(Duration::from_millis(300));
+        l.state()
+    }
+
+    /// What a view shows (its lines, rows, actions, status and pick), to compare one with another.
+    fn view(s: &State) -> String {
+        format!("{:#?}", (&s.lines, s.names(), &s.actions, &s.status, &s.pick))
+    }
+
+    fn hide(l: &Launcher) {
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc on an empty box hides the window");
+    }
+
+    fn ctrl(letter: u8) {
+        chord(VK_CONTROL, VIRTUAL_KEY(u16::from(letter)));
+    }
+
+    /// Every file under the test's folder (data, state file, log, stores) holding `needle` as UTF-8 or UTF-16, read
+    /// once the launcher has ended. A folder or file that cannot be read fails the test: the scan never passes by
+    /// not looking. It must have read the state file and the log.
+    fn traces(setup: &Setup, needle: &str) -> Vec<String> {
+        let forms: [Vec<u8>; 2] = [needle.as_bytes().to_vec(), needle.encode_utf16().flat_map(u16::to_le_bytes).collect()];
+        let mut found = Vec::new();
+        let mut read = Vec::new();
+        let mut dirs = vec![setup.root.0.clone()];
+        while let Some(dir) = dirs.pop() {
+            let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("the scan could not read {}: {e}", dir.display()));
+            for e in entries {
+                let path = e.unwrap_or_else(|e| panic!("the scan could not read an entry of {}: {e}", dir.display())).path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("the scan could not read {}: {e}", path.display()));
+                if forms.iter().any(|f| bytes.windows(f.len()).any(|w| w == f.as_slice())) {
+                    found.push(path.display().to_string());
+                }
+                read.push(path);
+            }
+        }
+        for must in [setup.state_file(), setup.data.join("launcher.log")] {
+            assert!(read.iter().any(|p| same_path(p, &must)), "the scan did not read {}", must.display());
+        }
+        found
+    }
+
+    /// Closes the windows of the tool a test opened when dropped, also when an assertion fails first. The tool
+    /// writes its record before its window appears, so the guard looks again for up to two seconds: it stops once
+    /// it has closed a window and none is left, and otherwise when the two seconds are up.
+    struct CloseTargets;
+
+    impl Drop for CloseTargets {
+        fn drop(&mut self) {
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut closed = false;
+            loop {
+                let open: Vec<_> = windows_of("FtProbe", "ft-probe target").into_iter().filter(|&h| driven(h)).collect();
+                if open.is_empty() && closed {
+                    return;
+                }
+                for &h in &open {
+                    close(h);
+                }
+                closed |= !open.is_empty();
+                if Instant::now() >= end {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// The screen's pixels in this rectangle (screen coordinates), as 32-bit pixels. A capture that fails panics
+    /// saying so, never with pixels that are not the screen's.
+    fn screen_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+        assert!(w > 0 && h > 0, "an empty rectangle: {w} x {h}");
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap, which is
+        // out of its device context when its bits are read, as `GetDIBits` requires.
+        let (made, copied, lines) = unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let made = !screen.is_invalid() && !mem.is_invalid() && !bmp.is_invalid();
+            let mut copied = false;
+            let mut lines = 0;
+            if made {
+                let old = SelectObject(mem, bmp.into());
+                copied = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok();
+                SelectObject(mem, old);
+                lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+            }
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+            }
+            if !mem.is_invalid() {
+                let _ = DeleteDC(mem);
+            }
+            ReleaseDC(None, screen);
+            (made, copied, lines)
+        };
+        assert!(made, "the screen capture failed: no device context or bitmap for {w} x {h}");
+        assert!(copied, "the screen capture failed: BitBlt of {w} x {h} at ({x}, {y})");
+        assert_eq!(lines, h, "the screen capture failed: GetDIBits read {lines} of {h} lines");
+        buf
+    }
+
+    /// [`screen_pixels`] once two captures 150 ms apart agree.
+    fn settled_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+        let mut last = screen_pixels(x, y, w, h);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(150));
+            let now = screen_pixels(x, y, w, h);
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the input row did not settle");
+    }
+
+    /// How many different colours these pixels hold.
+    fn colours(pixels: &[u8]) -> usize {
+        let mut seen: Vec<&[u8]> = pixels.chunks(4).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
+    }
+
+    /// K-12 and amendment 4: `hello` copied by a program and the window summoned within a second shows it as the
+    /// chip, with only the three web searches, each on `hello`. The age the tap gave the copy agrees with this
+    /// test's clock between the copy and the hotkey. Typing `bing` leaves 用必应搜索, and Enter searches `hello`.
+    #[test]
+    fn k12_brought_in_text_searches_with_bing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k12");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        let (before_copy, after_copy) = copier.copy_timed("hello");
+        // The launcher's read of the copy lands within a few ms; the summon comes after it (REQ-325's 0 ≤ age).
+        std::thread::sleep(Duration::from_millis(100));
+        front_editor_if_needed();
+        let before_hotkey = Instant::now();
+        hotkey();
+        let after_hotkey = Instant::now();
+        let s = l.wait_shown("K-12: summoned with the copy", |s| s.attached.is_some());
+        assert!(after_hotkey - before_copy < Duration::from_secs(1), "K-12: summoned within a second of the copy");
+        assert_eq!(without_age(&s), Some(text_line("hello")), "K-12: the chip");
+        // The copy's update was posted between `before_copy` and `after_copy`, the hotkey's between `before_hotkey`
+        // and `after_hotkey`; both message times are tick counts, each up to one tick (at most 16 ms) behind the
+        // moment, so their difference is off by less than one tick either way. Two ticks of tolerance.
+        let age = i128::from(s.attached.as_ref().and_then(|a| a.age_ms).expect("amendment 4: the age at the summon"));
+        let ms = |d: Duration| d.as_millis() as i128;
+        let low = ms(before_hotkey - after_copy) - 32;
+        let high = ms(after_hotkey - before_copy) + 32;
+        assert!((low..=high).contains(&age), "amendment 4: the tap's age {age} ms is not within [{low}, {high}] ms of this test's clock");
+        assert!(s.rows.is_empty(), "K-12: only content actions: {:?}", s.names());
+        assert_eq!(action_names(&s), SEARCHES, "K-12: the three web searches");
+        assert!(s.actions.iter().all(|a| a.kind == "web-search" && a.target == "hello"), "K-12: each on hello: {:?}", s.actions);
+        let s = l.search("bing");
+        assert_eq!(action_names(&s), ["用必应搜索"], "K-12: bing");
+        assert_eq!(s.actions[0].target, "hello", "K-12: it searches the attached text");
+        assert_eq!(s.pick, Some(("action".to_string(), 0)));
+        press(VK_RETURN);
+        l.wait_hidden("K-12: Enter hides the window");
+        let s = l.wait("K-12: the address handed over", |s| !s.opened.is_empty());
+        assert_eq!(s.opened, ["https://www.bing.com/search?q=hello"], "K-12: the search is for hello, not bing");
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-12: with the chip, a name typed finds the entry and Enter opens it; Backspace in typed text removes a
+    /// character and keeps the chip; on an empty box it removes the chip, and the view is the one without it. The
+    /// chip is drawn: where it is, right of the caret's place in the plain box, the row is not plain background
+    /// while it is attached, and is after Backspace.
+    #[test]
+    fn k12_names_backspace_and_the_areas() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k12-names");
+        let tools = setup.root.dir("Tools");
+        let exe = tools.join("tool.exe");
+        probe_copy(&exe);
+        setup.write_user_data(&user_with(&[(&exe, false)]));
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let _tool = CloseTargets;
+        let base = summon_settled(&l);
+        assert_eq!(base.attached, None);
+        let plain_box = rect_of(l.edit());
+        hide(&l);
+        let copier = Copier::new();
+        copier.copy("hello");
+        let s = summon_settled(&l);
+        assert_eq!(without_age(&s), Some(text_line("hello")), "K-12: the chip");
+        let chip_box = rect_of(l.edit());
+        // SAFETY: plain query on the launcher's window.
+        let caret = 12 * unsafe { GetDpiForWindow(l.hwnd) } as i32 / 96;
+        let (x, y) = (plain_box.left + caret, chip_box.top + 2);
+        let (w, h) = (chip_box.left - 2 - x, chip_box.bottom - 2 - y);
+        assert!(w > 4 && h > 4, "the box moved right of the chip: {plain_box:?} → {chip_box:?}");
+        let with_chip = settled_pixels(x, y, w, h);
+        assert!(colours(&with_chip) > 1, "K-12: the chip is drawn left of the box");
+        let s = l.search("tool");
+        assert!(s.names().first().is_some_and(|n| n.starts_with("tool")), "K-12: the name is found: {:?}", s.names());
+        press(VK_BACK);
+        let s = l.wait("Backspace in typed text removes a character", |s| s.text == "too");
+        assert!(s.attached.is_some(), "REQ-330: the chip stays while the box has text");
+        press(VK_ESCAPE);
+        let s = l.wait_shown("Esc clears the text", |s| s.text.is_empty());
+        assert!(s.attached.is_some(), "Esc on typed text keeps the chip");
+        assert_eq!(action_names(&s), SEARCHES);
+        press(VK_BACK);
+        let s = l.wait_shown("K-12: Backspace on the empty box removes the chip", |s| s.attached.is_none());
+        assert_eq!(view(&s), view(&base), "K-12: the view without the chip");
+        assert!(wait_until(WAIT, || rect_of(l.edit()) == plain_box), "the box is back where it was: {:?}", rect_of(l.edit()));
+        let plain = settled_pixels(x, y, w, h);
+        let background = screen_pixels(plain_box.right - caret, y, 1, 1);
+        assert_eq!(colours(&plain), 1, "K-12: no chip drawn after Backspace");
+        assert_eq!(&plain[..4], &background[..], "K-12: the row there is its plain background");
+        assert_ne!(with_chip, plain);
+        hide(&l);
+        copier.copy("hello again");
+        let s = summon_settled(&l);
+        assert_eq!(without_age(&s), Some(text_line("hello again")));
+        l.search("tool");
+        press(VK_RETURN);
+        assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()), "K-12: the entry opens with the chip shown");
+        l.wait_hidden("hidden by the launch");
+    }
+
+    /// The same text copied again by a program is a new copy and is brought in again (the deliberate re-copy).
+    #[test]
+    fn k12_a_deliberate_recopy_is_brought_in_again() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k12-recopy");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("same");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("same")));
+        hide(&l);
+        copier.copy("same");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("same")), "the re-copy is brought in");
+    }
+
+    /// K-13: hidden and summoned again at once, nothing is brought in again.
+    #[test]
+    fn k13_brought_in_once() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k13");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("hello")));
+        hide(&l);
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-13: not brought in again");
+    }
+
+    /// Risk 2 and the once-rule: the source's exit renders what it still owns, which gives an update with no
+    /// owner; the content is the copy brought in already, and a summon right after brings nothing.
+    #[test]
+    fn k13_an_exit_render_is_the_same_copy() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k13-exit");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy_delayed("late");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("late")), "a delayed copy is brought in");
+        hide(&l);
+        let before = clipboard_seq();
+        copier.exit();
+        assert!(
+            wait_until(Duration::from_secs(1), || clipboard_seq() != before),
+            "risk 2: the copier's exit changed nothing on the clipboard, so this test proves nothing"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "the exit render is the copy brought in already");
+    }
+
+    /// K-14: five seconds after the copy, past the default three, nothing is brought in.
+    #[test]
+    fn k14_five_seconds_later_nothing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k14");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        std::thread::sleep(Duration::from_secs(5));
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-14");
+    }
+
+    /// K-15 and SAFE-303: a copy with 02's exclusion mark is not brought in, and its text is nowhere: not on the
+    /// window (the state file reports it), not in the log, not in any file under the test's folder.
+    #[test]
+    fn k15_a_marked_copy_leaves_no_trace() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k15");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy_excluded("Pa55-示例");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-15: not brought in");
+        hide(&l);
+        assert!(!l.log_text().contains("Pa55"), "K-15: the log");
+        // Ended, so every file it wrote is complete and can be read.
+        l.quit();
+        assert_eq!(traces(&setup, "Pa55"), Vec::<String>::new(), "K-15: files holding the text");
+    }
+
+    /// K-15 with clipboard history recording off (REQ-327).
+    #[test]
+    fn k15_with_recording_off_too() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("k15-off");
+        setup.recording_off = true;
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy_excluded("Pa55-示例");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-15: not brought in");
+        hide(&l);
+        assert!(!l.log_text().contains("Pa55"), "K-15: the log");
+        // Ended, so every file it wrote is complete and can be read.
+        l.quit();
+        assert_eq!(traces(&setup, "Pa55"), Vec::<String>::new(), "K-15: files holding the text");
+    }
+
+    /// K-16: 仅复制 of the history's `old`, then a summon at once: the take is this program's and is not brought in.
+    /// `old` and then `other` were copied past the limit before, so only the take could be; the clipboard holds
+    /// `other` until the take puts `old` there, so a take that did nothing fails the test.
+    #[test]
+    fn k16_copy_only_is_not_brought_in() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k16");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("old");
+        copier.copy("other");
+        std::thread::sleep(Duration::from_millis(3200));
+        l.history();
+        let s = l.wait("the history's rows", |s| s.hrows.len() == 2 && s.hselected == Some(0));
+        assert_eq!(s.hrows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["other", "old"]);
+        assert_eq!(clipboard_text().as_deref(), Some("other"));
+        press(VK_DOWN);
+        l.wait("old highlighted", |s| s.hselected == Some(1));
+        let before = clipboard_seq();
+        chord(VK_SHIFT, VK_RETURN);
+        l.wait_hidden("K-16: the take hides the history");
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("old")), "K-16: the take put old on the clipboard");
+        assert_ne!(clipboard_seq(), before, "K-16: the take wrote");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "K-16: the take is not brought in");
+    }
+
+    /// REQ-327: with recording off, a copy is still brought in, and the history gets nothing.
+    #[test]
+    fn bring_in_works_with_recording_off() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("bring-in-record-off");
+        setup.recording_off = true;
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("hello")), "REQ-327: brought in");
+        hide(&l);
+        l.history();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(l.state().hrows.is_empty(), "recording off: no history row");
+        press(VK_ESCAPE);
+        l.wait_hidden("the history hidden");
+    }
+
+    /// Bring-in off: a copy changes nothing; the view after it is the view before it, as on `main`.
+    #[test]
+    fn bring_in_off_is_mains() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("bring-in-off");
+        setup.write_actions_json(BRING_IN_OFF);
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let base = summon_settled(&l);
+        hide(&l);
+        let copier = Copier::new();
+        copier.copy("hello");
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None, "off: nothing brought in");
+        assert_eq!(view(&s), view(&base), "off: the view as before the copy");
+    }
+
+    /// REQ-328: Ctrl+V with files on the clipboard attaches them: the chip, the status line, the box moved right of
+    /// the chip and still taking text. Bring-in is off, so only the paste attaches.
+    #[test]
+    fn ctrl_v_of_files_attaches_them() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("paste-files");
+        setup.write_actions_json(BRING_IN_OFF);
+        let dir = setup.root.dir("资料");
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        copy_files(&[&dir.display().to_string()]);
+        let s = summon_settled(&l);
+        assert_eq!(s.attached, None);
+        let before = rect_of(l.edit());
+        ctrl(b'V');
+        let s = l.wait_shown("REQ-328: the files attached", |s| s.attached.is_some());
+        let files = AttachedLine { kind: "files".into(), count: 1, label: "资料".into(), age_ms: None };
+        assert_eq!(s.attached, Some(files), "REQ-328: the chip");
+        assert_eq!(s.text, "", "nothing pasted into the box");
+        assert!(s.actions.is_empty(), "no action before PR 5: {:?}", s.actions);
+        assert!(s.status.as_deref().is_some_and(|t| t.contains(NO_ACTIONS)), "the status line: {:?}", s.status);
+        let after = rect_of(l.edit());
+        assert!(after.left > before.left, "the box moved right of the chip: {before:?} → {after:?}");
+        type_text("ab");
+        let s = l.wait("the box takes text", |s| s.text == "ab");
+        assert!(s.attached.is_some());
+    }
+
+    /// Ctrl+V with text on the clipboard pastes into the box, and Ctrl+Z takes it back, as on `main`.
+    #[test]
+    fn ctrl_v_of_text_inserts_and_undoes_as_before() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("paste-text");
+        setup.write_actions_json(BRING_IN_OFF);
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        copy_text("xyz");
+        assert_eq!(summon_settled(&l).attached, None);
+        ctrl(b'V');
+        let s = l.wait_shown("the text pasted", |s| s.text == "xyz");
+        assert_eq!(s.attached, None, "text is never attached by a paste");
+        ctrl(b'Z');
+        l.wait_shown("Ctrl+Z undoes the paste", |s| s.text.is_empty());
+    }
+
+    /// Hiding drops what is attached even when the typed text is kept (input retention never).
+    #[test]
+    fn hiding_drops_it_even_when_the_input_is_kept() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("hide-drops");
+        setup.settings.input_retention = InputRetention::Never;
+        let l = start(&setup);
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let copier = Copier::new();
+        copier.copy("hello");
+        assert_eq!(without_age(&summon_settled(&l)), Some(text_line("hello")));
+        l.search("ab");
+        hotkey();
+        l.wait_hidden("the hotkey hides the window");
+        let s = summon_settled(&l);
+        assert_eq!(s.text, "ab", "the typed text is kept");
+        assert_eq!(s.attached, None, "the chip is not");
     }
 }

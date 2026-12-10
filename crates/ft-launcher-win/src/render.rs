@@ -80,7 +80,35 @@ pub struct Scene {
     pub palette: Palette,
     pub dpi: u32,
     pub lines: Vec<SceneLine>,
+    /// The chip of what is attached, in the input row left of the input box (03's REQ-329).
+    pub chip: Option<Chip>,
 }
+
+/// The chip as it is drawn: its label and the room it has, in DIP from the left of the input row. `Debug` shows the
+/// label's length, never the label: it is cut from what is attached (03's SAFE-303).
+#[derive(Clone, PartialEq)]
+pub struct Chip {
+    pub label: String,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl std::fmt::Debug for Chip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chip")
+            .field("label_chars", &self.label.chars().count())
+            .field("left", &self.left)
+            .field("top", &self.top)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+/// The chip's inner margin left and right of its label, in DIP.
+pub const CHIP_PAD: f32 = 8.0;
 
 pub struct Renderer {
     d2d: ID2D1Factory,
@@ -219,6 +247,13 @@ impl Renderer {
             let border = brush(p.border)?;
             let input = INPUT_HEIGHT_DIP as f32;
             t.DrawLine(point(0.0, input - 0.5), point(width, input - 0.5), &border, 1.0, None);
+            if let Some(c) = &scene.chip {
+                let r = rect(c.left, c.top, c.left + c.width, c.top + c.height);
+                t.FillRectangle(&r, &brush(p.placeholder)?);
+                t.DrawRectangle(&rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), &border, 1.0, None);
+                let inner = rect(r.left + CHIP_PAD, r.top, (r.right - CHIP_PAD).max(r.left + CHIP_PAD), r.bottom);
+                self.text(t, &c.label, &[], &self.small, inner, p.text, p.text, DWRITE_FONT_WEIGHT_NORMAL)?;
+            }
             for (k, line) in scene.lines.iter().enumerate() {
                 let top = input + k as f32 * LINE_HEIGHT_DIP as f32;
                 let bottom = top + LINE_HEIGHT_DIP as f32;
@@ -416,6 +451,20 @@ impl Renderer {
         match unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) } {
             Ok(f) => self.d2d = f,
             Err(e) => crate::util::log(&format!("renderer: a new factory could not be made ({e}); the old one is kept")),
+        }
+    }
+
+    /// The width, in DIP, of a chip's label on one line, as the chip draws it.
+    pub fn label_width(&self, text: &str) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: DirectWrite calls on objects owned here.
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &self.small, f32::MAX, f32::MAX) else { return text.chars().count() as f32 * SMALL_DIP };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            match layout.GetMetrics(&mut m) {
+                Ok(()) => m.widthIncludingTrailingWhitespace.max(0.0),
+                Err(_) => text.chars().count() as f32 * SMALL_DIP,
+            }
         }
     }
 

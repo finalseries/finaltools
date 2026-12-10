@@ -11,7 +11,8 @@
 //! content (REQ-299). Times are seconds since 1970 with microseconds, so they line up with other processes'.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ft_win_common::util::log;
 use windows::Win32::Foundation::HWND;
@@ -19,9 +20,12 @@ use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, GetOpenCl
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// The zero of [`mono`], set when the trace is switched on, so it precedes every reading the trace prints.
+static ANCHOR: OnceLock<Instant> = OnceLock::new();
 
 /// Switches the trace on for the rest of the process.
 pub fn switch_on() {
+    ANCHOR.get_or_init(Instant::now);
     ON.store(true, Ordering::SeqCst);
 }
 
@@ -32,6 +36,21 @@ pub(crate) fn on() -> bool {
 /// Seconds since 1970, with microseconds.
 pub(crate) fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Seconds on one monotonic clock (`Instant`) since the trace was switched on: the clock the watch's offsets count
+/// on, so a test can compare a send with a hold without mixing clock bases. 0 while the trace is off, without
+/// reading the clock.
+pub(crate) fn mono() -> f64 {
+    if on() {
+        mono_of(Instant::now())
+    } else {
+        0.0
+    }
+}
+
+fn mono_of(t: Instant) -> f64 {
+    t.saturating_duration_since(*ANCHOR.get_or_init(Instant::now)).as_secs_f64()
 }
 
 /// Writes a trace line when the trace is on.
@@ -68,6 +87,8 @@ pub(crate) fn watch_after_write() {
     }
     let closed = now();
     let start = std::time::Instant::now();
+    // The watch's offsets below count from `start`; the line prints this same instant on `mono`'s clock.
+    let zero = mono_of(start);
     let pause = std::env::var("FT_TRACE_CLIPBOARD_WATCH_SLEEP_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(100);
     let _ = std::thread::Builder::new().name("clip-watch".into()).spawn(move || {
         struct Hold {
@@ -80,10 +101,12 @@ pub(crate) fn watch_after_write() {
         let mut holds: Vec<Hold> = Vec::new();
         let mut current: Option<Hold> = None;
         let mut polls = 0u64;
+        let mut last_look = 0.0;
         while start.elapsed() < WATCH {
             // SAFETY: a plain query.
             let h = unsafe { GetOpenClipboardWindow() }.ok().filter(|h| !h.is_invalid());
             let t = start.elapsed().as_secs_f64() * 1000.0;
+            last_look = t;
             polls += 1;
             match (h, current.as_mut()) {
                 (Some(h), Some(c)) if c.hwnd == h.0 as usize => {
@@ -102,12 +125,12 @@ pub(crate) fn watch_after_write() {
         holds.extend(current.take());
         for h in &holds {
             log(&format!(
-                "diag: watch: hold by {} from +{:.3} to +{:.3} ms after the take's write ({} polls)",
+                "diag: watch: hold by {} from +{:.3} to +{:.3} ms after the take's write ({} polls) (watch mono {zero:.6})",
                 h.who, h.first, h.last, h.polls
             ));
         }
         log(&format!(
-            "diag: watch: the take's write closed at {closed:.6}; {} holds in {} ms, {polls} polls, sleeping {pause} us between them",
+            "diag: watch: the take's write closed at {closed:.6} (mono {zero:.6}); {} holds in {} ms, {polls} polls, sleeping {pause} us between them; the last look at +{last_look:.3} ms",
             holds.len(),
             WATCH.as_millis()
         ));

@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,7 @@ use crate::io::Io;
 use crate::paths::{self, KIND_DEADLINE};
 use crate::source::{self, Names, FINALTOOLS};
 use crate::store::{clipboard_dir, scaled, FileStore, OpenReport, Options};
+use crate::tap::Tap;
 
 /// The wall clock the history's times come from.
 pub trait Clock: Send {
@@ -64,11 +66,20 @@ pub struct EngineOptions {
     /// Test switches of the clipboard thread.
     #[doc(hidden)]
     pub io: IoHooks,
+    /// What 03 may bring in (03's REQ-325): the clipboard thread fills it. `None` leaves the clipboard thread as it
+    /// was before.
+    pub tap: Option<Arc<Tap>>,
 }
 
 impl Default for EngineOptions {
     fn default() -> EngineOptions {
-        EngineOptions { settings: ClipSettings::default(), store: Options::default(), clock: Box::new(SystemClock), io: IoHooks::default() }
+        EngineOptions {
+            settings: ClipSettings::default(),
+            store: Options::default(),
+            clock: Box::new(SystemClock),
+            io: IoHooks::default(),
+            tap: None,
+        }
     }
 }
 
@@ -150,7 +161,7 @@ impl Engine {
     /// Opens the store under `<data_dir>\clipboard\` (recovering it first), then starts the clipboard thread and
     /// the engine thread.
     pub fn start(data_dir: &Path, options: EngineOptions) -> Result<Engine, String> {
-        let EngineOptions { settings, store, clock, io: hooks } = options;
+        let EngineOptions { settings, store, clock, io: hooks, tap } = options;
         settings.check().map_err(|s| format!("setting out of range: {s:?}"))?;
         let opened = FileStore::open_with(&clipboard_dir(data_dir), settings, store);
         let report = opened.report.clone();
@@ -164,7 +175,7 @@ impl Engine {
         ));
         let (tx, rx) = mpsc::channel();
         let sink = tx.clone();
-        let io = Io::start(settings, Box::new(move |m| drop(sink.send(Msg::Io(m)))), hooks)?;
+        let io = Io::start(settings, Box::new(move |m| drop(sink.send(Msg::Io(m)))), hooks, tap)?;
         let sources = opened.store.sources().iter().map(|(id, name)| (name.clone(), SourceId(*id))).collect();
         let core = Core {
             history: opened.history,

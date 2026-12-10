@@ -21,6 +21,11 @@
 //! - **Lock, sleep, remote desktop** (WIN-209): on unlock, reconnect, switch back and resume the listener is
 //!   removed and added again and the sequence number compared; a number not handled yet runs the normal path
 //!   once.
+//! - **The tap** (03's REQ-325 to REQ-327): with a [`Tap`] that wants copies, each update's message time is noted
+//!   and its clipboard owner read (no open), and every read that passed ② to ④ hands the tap its text or paths
+//!   after `CloseClipboard`. With recording off the copy is read for the tap alone: the update stream stays
+//!   `main`'s, the clipboard is opened once per copy, and no picture is read. A read for the tap alone is never run
+//!   inside a write of this program.
 
 mod global;
 mod read;
@@ -39,6 +44,8 @@ use ft_clip_core::content::Content;
 use ft_clip_core::model::ItemId;
 use ft_clip_core::settings::ClipSettings;
 use ft_win_common::util::{guarded, log};
+
+use crate::tap::{Brought, Owner, Tap, Tick, WM_TAP};
 use windows::core::w;
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
@@ -48,14 +55,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification, HPOWERNOTIFY};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageTime, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_USERDATA,
     HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
     WM_DESTROY, WM_DESTROYCLIPBOARD, WM_POWERBROADCAST, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER, WM_WTSSESSION_CHANGE,
     WNDCLASSEXW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
-pub(crate) use read::{Captured, Origin};
+pub(crate) use read::{capture_for_tap, Captured, Origin};
 use read::{cf, ReadResult};
 pub(crate) use write::{RenderSource, WriteContent};
 pub use write::WriteFault;
@@ -161,6 +168,8 @@ pub(crate) struct Shared {
     pub(crate) settings: Mutex<ClipSettings>,
     /// The item whose image is on the clipboard as a delayed format.
     pub(crate) delayed: Mutex<Option<ItemId>>,
+    /// What 03 may bring in; `None` leaves this thread exactly as it was before the tap.
+    pub(crate) tap: Option<Arc<Tap>>,
 }
 
 /// The handle of the clipboard thread.
@@ -174,11 +183,12 @@ pub(crate) struct Io {
 const WM_REQUEST: u32 = WM_APP + 1;
 const TIMER_READ: usize = 1;
 const TIMER_WRITE: usize = 2;
+const TIMER_TAP: usize = 3;
 
 impl Io {
     /// Starts the thread; returns once it listens. `sink` receives everything the thread tells the engine.
-    pub(crate) fn start(settings: ClipSettings, sink: Box<dyn Fn(FromIo) + Send>, hooks: IoHooks) -> Result<Io, String> {
-        let shared = Arc::new(Shared { settings: Mutex::new(settings), delayed: Mutex::new(None) });
+    pub(crate) fn start(settings: ClipSettings, sink: Box<dyn Fn(FromIo) + Send>, hooks: IoHooks, tap: Option<Arc<Tap>>) -> Result<Io, String> {
+        let shared = Arc::new(Shared { settings: Mutex::new(settings), delayed: Mutex::new(None), tap });
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
@@ -303,9 +313,17 @@ struct IoWindow {
     last_handled: Cell<u32>,
     own: RefCell<BTreeMap<u32, Own>>,
     read: Cell<Option<PendingRead>>,
+    /// The read waiting or under way is for the tap alone (recording off): it never reaches the engine.
+    peek: Cell<bool>,
     write: RefCell<Option<PendingWrite>>,
     render: RefCell<Option<RenderSource>>,
     power: Cell<Option<HPOWERNOTIFY>>,
+}
+
+/// The time of the message being handled, on the message clock.
+fn now() -> Tick {
+    // SAFETY: a plain query about this thread's current message.
+    unsafe { GetMessageTime() as u32 }
 }
 
 fn seq() -> u32 {
@@ -370,6 +388,7 @@ fn run(
                 return;
             }
         };
+        let tap = shared.tap.clone();
         let state = Box::into_raw(Box::new(IoWindow {
             hwnd,
             requests,
@@ -381,6 +400,7 @@ fn run(
             last_handled: Cell::new(seq()),
             own: RefCell::new(BTreeMap::new()),
             read: Cell::new(None),
+            peek: Cell::new(false),
             write: RefCell::new(None),
             render: RefCell::new(None),
             power: Cell::new(None),
@@ -399,6 +419,9 @@ fn run(
         match RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE) {
             Ok(h) => (*state).power.set(Some(h)),
             Err(_) => log("clip-io: resume notifications not available"),
+        }
+        if let Some(tap) = tap {
+            tap.listen(hwnd.0 as isize);
         }
         let _ = ready.send(Ok(hwnd.0 as isize));
         let mut msg = MSG::default();
@@ -429,7 +452,14 @@ impl IoWindow {
     /// Handles one message; `None` leaves it to the default procedure.
     fn handle(&self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
         match msg {
-            WM_CLIPBOARDUPDATE => self.handle_number(seq()),
+            WM_CLIPBOARDUPDATE => {
+                let n = seq();
+                if let Some(tap) = self.tap() {
+                    tap.heard(n, now());
+                    self.arm_tap(tap.expire(now()));
+                }
+                self.handle_number(n);
+            }
             WM_TIMER if wp.0 == TIMER_READ => {
                 self.kill_timer(TIMER_READ);
                 self.try_read();
@@ -437,6 +467,17 @@ impl IoWindow {
             WM_TIMER if wp.0 == TIMER_WRITE => {
                 self.kill_timer(TIMER_WRITE);
                 self.try_write();
+            }
+            WM_TIMER if wp.0 == TIMER_TAP => {
+                self.kill_timer(TIMER_TAP);
+                if let Some(tap) = self.tap() {
+                    self.arm_tap(tap.expire(now()));
+                }
+            }
+            WM_TAP => {
+                if let Some(tap) = self.tap() {
+                    self.arm_tap(tap.expire(now()));
+                }
             }
             WM_RENDERFORMAT => {
                 if wp.0 as u32 == cf::BITMAP {
@@ -462,6 +503,10 @@ impl IoWindow {
                 }
             }
             WM_DESTROY => {
+                // The tap no longer posts limit changes to a window that is gone.
+                if let Some(tap) = self.tap() {
+                    tap.unlisten(self.hwnd.0 as isize);
+                }
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -499,9 +544,15 @@ impl IoWindow {
                 }
             }
             Request::Resync => {
-                self.last_handled.set(seq());
-                self.read.set(None);
-                self.kill_timer(TIMER_READ);
+                let n = seq();
+                self.last_handled.set(n);
+                // A read for the tap alone whose number is still current goes on: it stays out of the history.
+                let tap_read = self.peek.get() && self.read.get().is_some_and(|p| p.seq == n);
+                if !tap_read {
+                    self.read.set(None);
+                    self.peek.set(false);
+                    self.kill_timer(TIMER_READ);
+                }
             }
             Request::Unlisten => {
                 // SAFETY: this thread's window.
@@ -521,6 +572,7 @@ impl IoWindow {
             }
             self.kill_timer(TIMER_READ);
             self.kill_timer(TIMER_WRITE);
+            self.kill_timer(TIMER_TAP);
             if let Some(w) = self.write.borrow_mut().take() {
                 let _ = w.reply.send(WriteOutcome::Busy);
             }
@@ -531,6 +583,57 @@ impl IoWindow {
 
     fn emit(&self, seq: u32, outcome: UpdateOutcome) {
         (self.sink)(FromIo::Update { seq, outcome });
+    }
+
+    fn tap(&self) -> Option<&Tap> {
+        self.shared.tap.as_deref()
+    }
+
+    /// A tap that wants copies.
+    fn wanted(&self) -> Option<&Tap> {
+        self.tap().filter(|t| t.wanted())
+    }
+
+    /// Who owns the clipboard for number `n`: read with no open, then the number read again.
+    fn owner_of(&self, n: u32) -> Owner {
+        // SAFETY: a plain query.
+        let owner = unsafe { GetClipboardOwner() }.ok().filter(|o| !o.is_invalid());
+        match owner {
+            _ if seq() != n => Owner::Unknown,
+            None => Owner::None,
+            Some(o) if o == self.hwnd => Owner::Us,
+            Some(_) => Owner::Program,
+        }
+    }
+
+    /// Tells the tap who owns number `n`, when it wants copies.
+    fn see(&self, n: u32) {
+        if let Some(tap) = self.wanted() {
+            tap.seen(n, self.owner_of(n));
+        }
+    }
+
+    /// Hands the tap a read of number `n` that passed ② to ④; the clipboard is closed.
+    fn put_tap(&self, n: u32, brought: Option<Brought>) {
+        if let (Some(tap), Some(b)) = (self.tap(), brought) {
+            self.arm_tap(tap.put(n, b, now()));
+        }
+    }
+
+    /// The expiry timer of what the tap keeps: due in `ms`, or not needed (then stopped). A timer that cannot be
+    /// armed ends the tap's copy at once.
+    fn arm_tap(&self, ms: Option<u32>) {
+        match ms {
+            Some(ms) => {
+                // SAFETY: a timer of this thread's window, delivered as WM_TIMER.
+                if unsafe { SetTimer(Some(self.hwnd), TIMER_TAP, ms.max(1), None) } == 0 {
+                    if let Some(tap) = self.tap() {
+                        tap.unscheduled();
+                    }
+                }
+            }
+            None => self.kill_timer(TIMER_TAP),
+        }
     }
 
     fn owner_is_us(&self) -> bool {
@@ -552,6 +655,7 @@ impl IoWindow {
 
     /// An update, or a number found by a catch-up: tells own writes from copies (plan 1.4).
     fn handle_number(&self, n: u32) {
+        self.see(n);
         if n == self.last_handled.get() {
             self.emit(n, UpdateOutcome::Repeat);
             return;
@@ -568,6 +672,7 @@ impl IoWindow {
     fn admit(&self, n: u32) -> bool {
         self.last_handled.set(n);
         self.read.set(None);
+        self.peek.set(false);
         self.kill_timer(TIMER_READ);
         let entry = {
             let mut own = self.own.borrow_mut();
@@ -585,18 +690,24 @@ impl IoWindow {
         }
         let record = self.shared.settings.lock().map(|s| s.record).unwrap_or(true);
         if !record {
-            // Stage ①: the clipboard is not opened at all (REQ-208).
+            // Stage ①: the history never sees it (REQ-208). Only a tap that wants copies has it read, for itself.
             self.emit(n, UpdateOutcome::Skipped(Skip::Off));
-            return false;
+            let peek = self.wanted().is_some();
+            self.peek.set(peek);
+            return peek;
         }
         true
     }
 
-    /// Reads update `n` with the clipboard already open on this thread and `n` its current number.
-    fn read_open(&self, n: u32) {
+    /// Reads update `n` with the clipboard already open on this thread and `n` its current number. Returns what
+    /// the tap may keep of it, for the caller to hand over once the clipboard is closed.
+    fn read_open(&self, n: u32) -> Option<Brought> {
         self.read.set(None);
         self.kill_timer(TIMER_READ);
         let settings = self.shared.settings.lock().map(|s| *s).unwrap_or_default();
+        if self.peek.take() {
+            return read::capture_for_tap(&settings).and_then(|c| Brought::of(&c));
+        }
         let mut result = read::capture(&settings);
         if let (ReadResult::Captured(c), Some(f)) = (&mut result, &self.foreground) {
             let pid = f.load(Ordering::SeqCst);
@@ -604,7 +715,12 @@ impl IoWindow {
                 c.origin = Origin::Foreground(Some(pid));
             }
         }
+        let brought = match &result {
+            ReadResult::Captured(c) if self.wanted().is_some() => Brought::of(&c.content),
+            _ => None,
+        };
         self.deliver(n, result);
+        brought
     }
 
     fn deliver(&self, n: u32, result: ReadResult) {
@@ -617,16 +733,33 @@ impl IoWindow {
     /// Before a write replaces the clipboard's content: content another program put there that is not handled
     /// yet (its update still queued, or its read waiting on a retry) is read first, while the clipboard is
     /// open, so a take never hides a copy (S3's racing writer).
-    fn before_write(&self) {
+    ///
+    /// A read for the tap alone, waiting or admitted here, is dropped instead: it is never run inside the write.
+    /// What a read for the history gives the tap is returned, to keep only if the write changes nothing.
+    fn before_write(&self) -> Option<(u32, Brought)> {
         let n = seq();
+        self.see(n);
         let pending = self.read.get().is_some_and(|p| p.seq == n);
         if pending || (n != self.last_handled.get() && self.admit(n)) {
-            self.read_open(n);
+            if self.peek.take() {
+                self.read.set(None);
+                self.kill_timer(TIMER_READ);
+                return None;
+            }
+            return self.read_open(n).map(|b| (n, b));
         }
+        None
     }
 
     fn try_read(&self) {
         let Some(mut p) = self.read.get() else { return };
+        if self.peek.get() && self.wanted().is_none() {
+            // Bring-in was switched off while a read for the tap alone waited: the clipboard is not opened.
+            self.read.set(None);
+            self.peek.set(false);
+            self.kill_timer(TIMER_READ);
+            return;
+        }
         // SAFETY: opening on this thread's window; closed below on every path.
         if unsafe { OpenClipboard(Some(self.hwnd)) }.is_err() {
             crate::diag::refused("a read");
@@ -638,6 +771,10 @@ impl IoWindow {
                 }
                 None => {
                     self.read.set(None);
+                    if self.peek.take() {
+                        // A read for the tap alone: the update was settled as `Skipped(Off)` already.
+                        return;
+                    }
                     log(&format!("clip-io: read of update {} given up: the clipboard stayed busy {READ_DEADLINE_MS} ms", p.seq));
                     self.emit(p.seq, UpdateOutcome::GaveUp);
                 }
@@ -652,13 +789,19 @@ impl IoWindow {
             let _ = unsafe { CloseClipboard() };
             crate::diag::held("a read found changed", from);
             self.read.set(None);
+            if self.peek.take() {
+                // A read for the tap alone: the new number is handled by its own update message, as without the
+                // tap, which also gives it its time.
+                return;
+            }
             self.handle_number(now);
             return;
         }
-        self.read_open(p.seq);
+        let brought = self.read_open(p.seq);
         // SAFETY: opened above.
         let _ = unsafe { CloseClipboard() };
         crate::diag::held("a read", from);
+        self.put_tap(p.seq, brought);
     }
 
     fn begin_write(&self, job: Job, reply: SyncSender<WriteOutcome>) {
@@ -702,12 +845,16 @@ impl IoWindow {
         };
         let outcome = match w.job {
             Job::Put { prepared, purpose } => {
-                self.before_write();
+                let read = self.before_write();
                 let render = prepared.render.clone();
                 match write::put(prepared, self.fault.as_ref()) {
                     Put::NotEmptied => {
                         // SAFETY: opened above.
                         let _ = unsafe { CloseClipboard() };
+                        // Nothing changed: the copy read first is still the clipboard's.
+                        if let Some((n, b)) = read {
+                            self.put_tap(n, Some(b));
+                        }
                         WriteOutcome::Busy
                     }
                     Put::Emptied => {

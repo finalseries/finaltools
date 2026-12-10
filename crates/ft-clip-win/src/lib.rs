@@ -20,5 +20,6 @@ pub mod paste;
 mod source;
 pub mod store;
 mod sys;
+pub mod tap;
 
 pub use io::{IoHooks, WriteFault};

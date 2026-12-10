@@ -8,6 +8,7 @@ pub mod indexer;
 pub mod instance;
 pub mod launch;
 pub mod live;
+pub mod paste_slot;
 /// Test builds only: where the process's private bytes are, for the memory measurement.
 #[cfg(feature = "desktop-tests")]
 pub mod memprobe;

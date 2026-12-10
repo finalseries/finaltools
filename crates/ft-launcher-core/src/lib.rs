@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod catalog;
+pub mod chip;
 pub mod filter;
 pub mod persist;
 pub mod placement;
