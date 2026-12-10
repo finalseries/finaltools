@@ -4227,8 +4227,9 @@ mod front_and_files {
     }
 
     /// The helpers a test started from its own folder, ended when it ends, pass or fail. Made right after the test's
-    /// `Setup`, so it drops before the folder is removed: their windows are closed and the processes waited for, at
-    /// most 5 s; one still running then (the test's own copy of the probe) is ended and waited for 2 s more.
+    /// `Setup`, so it drops before the folder is removed: their windows are closed and the processes waited for; at
+    /// 5 s, any still running whose program lies in the test's folder (checked on the handle it is ended and waited
+    /// through) is ended. The whole clean-up takes at most 7 s. What fails is said on stderr, naming no path.
     struct Targets(PathBuf);
 
     impl Targets {
@@ -4239,19 +4240,37 @@ mod front_and_files {
 
     impl Drop for Targets {
         fn drop(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let started = Instant::now();
+            let (end_at, give_up) = (started + Duration::from_secs(5), started + Duration::from_secs(7));
             loop {
                 close_targets();
-                let left = processes_under(&self.0);
+                let (left, unread) = match own_processes_under(&self.0) {
+                    Ok(found) => found,
+                    Err(what) => {
+                        eprintln!("helper clean-up failed: {what}; the test's helpers may still run");
+                        return;
+                    }
+                };
+                if unread > 0 {
+                    eprintln!("helper clean-up: the program of {unread} process(es) could not be read; they were left alone");
+                }
                 if left.is_empty() {
                     return;
                 }
-                if Instant::now() >= deadline {
-                    for pid in left {
-                        end_process(pid, Duration::from_secs(2));
+                if Instant::now() >= end_at {
+                    for p in &left {
+                        if !p.end() {
+                            eprintln!("helper clean-up: ending one of the test's helpers failed");
+                        }
+                    }
+                    for p in &left {
+                        if !p.wait(give_up.saturating_duration_since(Instant::now())) {
+                            eprintln!("helper clean-up: one of the test's helpers had not ended within 7 s");
+                        }
                     }
                     return;
                 }
+                drop(left);
                 std::thread::sleep(Duration::from_millis(50));
             }
         }

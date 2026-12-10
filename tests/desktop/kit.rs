@@ -2178,40 +2178,84 @@ pub fn ftchain(dirs: &[&Path]) {
     }
 }
 
-/// The processes whose program file lies under `dir` (compared without case, on the long spelling of `dir`).
-pub fn processes_under(dir: &Path) -> Vec<u32> {
+/// A process this test may end: opened once with the rights to query, end and wait for it, and its program checked
+/// on that same handle to lie inside the test's own folder. The handle keeps that process object, so a number reused
+/// by another process later can never lead to it. Closed when dropped.
+pub struct OwnProcess(ft_launcher_win::windows::Win32::Foundation::HANDLE);
+
+impl OwnProcess {
+    /// Ends it, through the handle its program was checked on.
+    pub fn end(&self) -> bool {
+        use ft_launcher_win::windows::Win32::System::Threading::TerminateProcess;
+        // SAFETY: a handle this value owns, opened with the right to end the process.
+        unsafe { TerminateProcess(self.0, 1) }.is_ok()
+    }
+
+    /// Waits up to `within` until it has ended, on the same handle; whether it has.
+    pub fn wait(&self, within: Duration) -> bool {
+        use ft_launcher_win::windows::Win32::Foundation::WAIT_OBJECT_0;
+        use ft_launcher_win::windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: a handle this value owns, opened with the right to wait for the process.
+        unsafe { WaitForSingleObject(self.0, within.as_millis().min(u128::from(u32::MAX - 1)) as u32) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for OwnProcess {
+    fn drop(&mut self) {
+        // SAFETY: closing the handle this value owns, once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// The processes whose program lies inside `dir` (compared without case, on the long spelling of `dir`), each opened
+/// once and checked on that handle. A process that cannot be opened with those rights, or whose program lies
+/// elsewhere, is left alone; one whose program cannot be read on its handle is left alone and counted. `Err` names
+/// what failed when the process list itself cannot be read: that is no answer, never "no process".
+pub fn own_processes_under(dir: &Path) -> Result<(Vec<OwnProcess>, usize), String> {
     use ft_launcher_win::windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
-    let long = std::fs::canonicalize(dir).map(|d| d.display().to_string()).unwrap_or_else(|_| dir.display().to_string());
+    use ft_launcher_win::windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    let long = std::fs::canonicalize(dir).map_err(|e| format!("the test's folder could not be resolved: {e}"))?;
+    let long = long.display().to_string();
     let prefix = format!("{}\\", long.strip_prefix(r"\\?\").unwrap_or(&long).trim_end_matches('\\')).to_lowercase();
     let mut pids = Vec::new();
     // SAFETY: a process snapshot read with a sized entry, closed once.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return pids };
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| format!("the process snapshot failed: {e}"))?;
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        let first = Process32FirstW(snap, &mut e);
+        let mut more = first.is_ok();
         while more {
             pids.push(e.th32ProcessID);
             more = Process32NextW(snap, &mut e).is_ok();
         }
         let _ = CloseHandle(snap);
+        first.map_err(|e| format!("reading the process snapshot failed: {e}"))?;
     }
-    pids.retain(|&pid| pid != 0 && image_of(pid).is_some_and(|p| p.display().to_string().to_lowercase().starts_with(&prefix)));
-    pids
-}
-
-/// Ends process `pid` and waits up to `within` until it has.
-pub fn end_process(pid: u32, within: Duration) {
-    use ft_launcher_win::windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
-    // SAFETY: a handle with the two rights used, closed once.
-    unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = TerminateProcess(h, 1);
-            let _ = WaitForSingleObject(h, within.as_millis() as u32);
-            let _ = CloseHandle(h);
+    let mut own = Vec::new();
+    let mut unread = 0;
+    for pid in pids.into_iter().filter(|&p| p != 0 && p != std::process::id()) {
+        // SAFETY: a handle with the rights to query, end and wait for the process; owned by `OwnProcess` or closed here.
+        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) }) else {
+            continue;
+        };
+        let process = OwnProcess(h);
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        // SAFETY: the buffer outlives the call; the handle is the one just opened.
+        let read = unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) }.is_ok();
+        if !read {
+            unread += 1;
+            continue;
+        }
+        if String::from_utf16_lossy(&buf[..n as usize]).to_lowercase().starts_with(&prefix) {
+            own.push(process);
         }
     }
+    Ok((own, unread))
 }
 
 /// Whether a copy named `ftchain.exe` in one of `dirs` ever ran: the file it leaves stays after it ended.
