@@ -46,7 +46,8 @@ pub(crate) fn find(file: &str) -> Option<PathBuf> {
 /// the system folder, the Windows folder and each local absolute `PATH` folder (never the current folder, ours, or
 /// a network folder), with `.exe` added when it has none; then the path is resolved through links, short names and
 /// alternate spellings. An app execution alias cannot be resolved (error 1920); it is taken as its resolved folder
-/// and its own name. The word was checked by `refused_spelling` before.
+/// and its own name. A file that resolves to anything but a drive path (a link to a share) is refused. The word was
+/// checked by `refused_spelling` before.
 pub(crate) fn identify(word: &str) -> Result<(PathBuf, String), Failure> {
     let found = if word.contains(['\\', '/']) { Some(PathBuf::from(word)) } else { look_up(word) };
     let Some(path) = found else { return Err(Failure::NotInstalled) };
@@ -59,9 +60,17 @@ pub(crate) fn identify(word: &str) -> Result<(PathBuf, String), Failure> {
         Err(_) => return Err(Failure::NotInstalled),
     };
     let text = resolved.to_str().ok_or(Failure::NotInstalled)?;
-    let plain = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text));
+    let plain = PathBuf::from(on_a_drive(text).ok_or(Failure::CommandRefused)?);
     let name = plain.file_name().and_then(|n| n.to_str()).ok_or(Failure::NotInstalled)?.to_owned();
     Ok((plain, name))
+}
+
+/// A resolved identity as a plain drive path: `\\?\X:\…` loses its prefix, `X:\…` stays; anything else (a share
+/// as `\\?\UNC\…`, a volume or device name, a relative text) is `None`, so a canonical path never turns relative.
+fn on_a_drive(text: &str) -> Option<&str> {
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let b = plain.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(plain)
 }
 
 /// A bare program name in the folders Windows itself would look in, then `PATH`.
@@ -167,5 +176,33 @@ pub(crate) fn select_in_explorer(path: &Path) -> Outcome {
     match started {
         Ok(_) => Outcome::Done,
         Err(_) => Outcome::Failed(Failure::Refused),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_verbatim_drive_path_loses_its_prefix() {
+        assert_eq!(on_a_drive(r"\\?\C:\Tools\term.exe"), Some(r"C:\Tools\term.exe"));
+        assert_eq!(on_a_drive(r"\\?\d:\x.exe"), Some(r"d:\x.exe"));
+        assert_eq!(on_a_drive(r"C:\Tools\term.exe"), Some(r"C:\Tools\term.exe"));
+        for refused in [
+            r"\\?\UNC\host\share\term.exe",
+            r"\\?\unc\host\share\term.exe",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-000000000000}\term.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume2\term.exe",
+            r"\\.\C:\term.exe",
+            r"\\host\share\term.exe",
+            r"\\?\C:",
+            r"\\?\C:term.exe",
+            r"\\?\\\?\C:\term.exe",
+            r"UNC\host\share\term.exe",
+            r"term.exe",
+            "",
+        ] {
+            assert_eq!(on_a_drive(refused), None, "{refused}");
+        }
     }
 }
