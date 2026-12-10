@@ -8,10 +8,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ft_actions_core::content::Unread;
+use ft_actions_core::content::{FrontWindow, Unread, WindowKind};
 use ft_actions_core::offer::{ContentAction, StartAt};
 use ft_actions_core::registry::Named;
 use ft_actions_win::System;
@@ -26,7 +26,7 @@ use ft_clip_win::tap::{self, Brought, Tap};
 use ft_common::summon::{EqualHotkeys, Hotkeys};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP};
+use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
@@ -55,7 +55,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
 use crate::dialogs::{ask_alias, ask_clear, modal_open, ours, pick_path, text_of, track_menu};
+use crate::front::{classify, Classified, OnSummon, Reads};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
@@ -91,6 +93,14 @@ const WM_ACTED: u32 = WM_APP + 12;
 const WM_STEP_SHOWN: u32 = WM_APP + 13;
 /// A paste key's reader finished (03's REQ-328).
 const WM_PASTED: u32 = WM_APP + 14;
+/// The read of File Explorer's folder ended; its answer waits in the app's slot (03's REQ-303).
+const WM_FRONT_READ: u32 = WM_APP + 15;
+/// Front rows are painted and on the screen: `wParam` is their generation, `lParam` which rows. Posted, it is taken
+/// before any input already queued, and its message time is their shown moment (03's K-19).
+const WM_FRONT_SHOWN: u32 = WM_APP + 16;
+/// Test builds only: a direct clipboard write saw something; the state file is written again.
+#[cfg(feature = "desktop-tests")]
+const WM_TEST_SEEN: u32 = WM_APP + 0x34;
 /// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
@@ -108,6 +118,8 @@ const NOTICE_TIMER: usize = 1;
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
 const STEP_PAINT_TIMER: usize = 2;
 const STEP_PAINT_MS: u32 = 100;
+/// The running read of File Explorer's folder reached its deadline.
+const FRONT_READ_TIMER: usize = 3;
 const NOTICE_MS: u32 = 8000;
 /// Where the input box sits inside the input row, in DIP.
 const EDIT_LEFT: u32 = 16;
@@ -222,6 +234,17 @@ struct App {
     renderer: Option<Renderer>,
     /// The confirm step whose shown report was posted: reported once, after a frame that drew it.
     reported_step: Option<u64>,
+    /// The front rows whose shown report was posted, as `(generation, rows)`: each pair once.
+    reported_front: Option<(u64, u8)>,
+    /// Which showing gets which answer of File Explorer's folder (03's REQ-303).
+    reads: Reads,
+    /// The answer of the read that ended, until the window thread takes it.
+    front_answer: Arc<Mutex<Option<Result<String, Unread>>>>,
+    /// The clipboard history's engine as copy path sees it (03's REQ-331).
+    engine_slot: Arc<EngineSlot<Engine>>,
+    /// Test builds only: what direct clipboard writes saw.
+    #[cfg(feature = "desktop-tests")]
+    direct_seen: Arc<DirectSeen>,
     palette: Palette,
     edit_brush: HBRUSH,
     font: HFONT,
@@ -401,8 +424,11 @@ pub fn run(opts: Options) -> i32 {
     let clip_watch = SettingsFileWatch::start_clip(&opts.data_dir, opts.clip_settings.clone());
     let actions_watch = SettingsFileWatch::start_actions(&opts.data_dir, opts.actions.clone(), actions_read);
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
+    // Terminal starts reach only the test's own helper copies, named by the desktop tests at spawn.
     #[cfg(feature = "desktop-tests")]
-    let recorder = ft_actions_win::Recorder::default();
+    let recorder = ft_actions_win::Recorder::with_helpers(
+        std::env::var_os("FT_TEST_HELPERS").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default(),
+    );
     #[cfg(feature = "desktop-tests")]
     let system: Arc<dyn System> = Arc::new(recorder.clone());
     // The recorder stands in for the power calls too: whatever was handed over is never called.
@@ -446,6 +472,12 @@ pub fn run(opts: Options) -> i32 {
         icons_asked: HashSet::new(),
         renderer: Renderer::new().map_err(|e| log(&format!("renderer: {e}"))).ok(),
         reported_step: None,
+        reported_front: None,
+        reads: Reads::default(),
+        front_answer: Arc::new(Mutex::new(None)),
+        engine_slot: EngineSlot::new(),
+        #[cfg(feature = "desktop-tests")]
+        direct_seen: Arc::new(DirectSeen::default()),
         palette,
         // SAFETY: a brush owned by the app and deleted when replaced.
         edit_brush: unsafe { CreateSolidBrush(palette.background.colorref()) },
@@ -504,9 +536,11 @@ pub fn run(opts: Options) -> i32 {
         }
     }
     // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
-    // engine.
+    // engine. Copy path is refused from here on; a copy already handed to the engine is waited for, at most
+    // `EXIT_WAIT`, and one still in flight then keeps the engine until the process ends.
     let app = APP.with(|c| c.borrow_mut().take());
     let app = app.map(|mut a| {
+        a.engine_slot.close();
         if let Some(start) = a.engine_start.take() {
             let _ = start.thread.join();
         }
@@ -514,6 +548,9 @@ pub fn run(opts: Options) -> i32 {
             ops.stop();
         }
         a.history.shutdown();
+        if !a.engine_slot.wait_idle(EXIT_WAIT) {
+            log("exit: a copy path is still with the clipboard engine; the process end stops it");
+        }
         a
     });
     drop(app);
@@ -562,6 +599,24 @@ impl System for Desk {
     fn power(&self, p: Power) -> ActionOutcome {
         self.power.map_or(ActionOutcome::Failed(Failure::Refused), |f| f(p))
     }
+    fn find(&self, file: &str) -> Option<PathBuf> {
+        ft_actions_win::Shell.find(file)
+    }
+    fn identify(&self, word: &str) -> Result<(PathBuf, String), Failure> {
+        ft_actions_win::Shell.identify(word)
+    }
+    fn start(&self, s: &ft_actions_win::Start) -> ActionOutcome {
+        ft_actions_win::Shell.start(s)
+    }
+}
+
+/// Test builds only: what direct clipboard writes saw, for the state file: failed opens, and whether the owner
+/// right after the text was set was the writer's window (0 not seen, 1 no, 2 yes).
+#[cfg(feature = "desktop-tests")]
+#[derive(Default)]
+struct DirectSeen {
+    opens_failed: std::sync::atomic::AtomicU32,
+    owner: std::sync::atomic::AtomicU8,
 }
 
 /// How long an action that ends the Windows session, or the end of the session itself, waits for the data to be on
@@ -930,22 +985,155 @@ fn step_to_report(drew: Option<u64>, frame_drawn: bool, composed: bool, reported
     drew.filter(|s| frame_drawn && composed && reported != Some(*s))
 }
 
-/// After a paint: `drew` is the unshown step the frame drew, if any, and `frame_drawn` whether the frame succeeded.
-/// The report is posted, so it is taken before input already queued, and its message time is the shown moment:
-/// input made before it was made against the old results. A post that fails is tried again by the next paint.
-fn report_shown(hwnd: HWND, drew: Option<u64>, frame_drawn: bool) {
-    if drew.is_none() || !frame_drawn {
+/// Which front rows a frame reports shown: the unmarked ones it drew, once the whole frame was drawn and composed on
+/// the screen, each `(generation, rows)` pair once.
+fn front_to_report(drew: Option<(u64, u8)>, frame_drawn: bool, composed: bool, reported: Option<(u64, u8)>) -> Option<(u64, u8)> {
+    drew.filter(|f| frame_drawn && composed && reported != Some(*f))
+}
+
+/// What one paint did: the unshown step it drew, the front rows not yet marked on the lines it drew wholly, and
+/// whether the frame succeeded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Painted {
+    step: Option<u64>,
+    front: Option<(u64, u8)>,
+    drawn: bool,
+}
+
+/// After a paint. Each report is posted, so it is taken before input already queued, and its message time is the
+/// shown moment: input made before it was made against the old results. A post that fails is tried again by the
+/// next paint.
+fn report_shown(hwnd: HWND, painted: Painted) {
+    if !painted.drawn || (painted.step.is_none() && painted.front.is_none()) {
         return;
     }
     // SAFETY: waiting for the compositor to put the frame on the screen.
     let composed = unsafe { DwmFlush() }.is_ok();
-    let Some(step) = step_to_report(drew, frame_drawn, composed, with(|a| a.reported_step).flatten()) else { return };
-    // SAFETY: posting to our own window.
-    if unsafe { PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)) }.is_ok() {
-        with(|a| a.reported_step = Some(step));
-    } else {
-        log("confirm step drawn; its shown message could not be posted");
+    if let Some(step) = step_to_report(painted.step, painted.drawn, composed, with(|a| a.reported_step).flatten()) {
+        // SAFETY: posting to our own window.
+        if unsafe { PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)) }.is_ok() {
+            with(|a| a.reported_step = Some(step));
+        } else {
+            log("confirm step drawn; its shown message could not be posted");
+        }
     }
+    if let Some((generation, rows)) = front_to_report(painted.front, painted.drawn, composed, with(|a| a.reported_front).flatten()) {
+        // SAFETY: posting to our own window.
+        if unsafe { PostMessageW(Some(hwnd), WM_FRONT_SHOWN, WPARAM(generation as usize), LPARAM(rows as isize)) }.is_ok() {
+            with(|a| a.reported_front = Some((generation, rows)));
+        } else {
+            log("front rows drawn; their shown message could not be posted");
+        }
+    }
+}
+
+/// The window in front for this showing (03's 1.2, 02's original-window rule): from hidden or from the history, the
+/// window the focus goes back to; in a summon while the launcher shows, the foreground window when it is another
+/// program's, else none.
+fn front_of(was: Option<Mode>, fg: Foreground<HWND>, origin: Option<HWND>) -> Option<HWND> {
+    match (was, fg) {
+        (Some(Mode::Launcher), Foreground::Other(w)) => Some(w),
+        (Some(Mode::Launcher), _) => None,
+        _ => origin,
+    }
+}
+
+/// The window in front at this summon: any other window is known at once; a File Explorer window's folder is read
+/// on a helper thread, one read at a time ([`Reads`]).
+fn front_at_summon(w: HWND) {
+    let key = match classify(w) {
+        Classified::Other(window) => {
+            dispatch(Event::Front(Some(window)));
+            return;
+        }
+        Classified::FileManager { key, .. } => key,
+    };
+    let Some(decided) = with(|a| a.reads.summon(a.showings, key, Instant::now())) else { return };
+    match decided {
+        OnSummon::Start => start_read(key),
+        OnSummon::Wait => {}
+        OnSummon::NoAnswer => dispatch(Event::Front(Some(file_manager(Err(Unread::NoAnswer))))),
+    }
+}
+
+fn file_manager(folder: Result<String, Unread>) -> FrontWindow {
+    FrontWindow { program: "explorer.exe".into(), kind: WindowKind::FileManager { folder } }
+}
+
+/// Starts the read of window `key`'s folder and the timer for its deadline. A read that cannot be started ends at
+/// once as not answering.
+fn start_read(key: crate::front::Key) {
+    let hwnd = handles().hwnd;
+    let Some(answer) = with(|a| a.front_answer.clone()) else { return };
+    let window = hwnd.0 as isize;
+    let slot = answer.clone();
+    let spawned = std::thread::Builder::new().name("front-read".into()).spawn(move || {
+        let (h, pid, tid) = key;
+        let folder = guarded("front read", || ft_actions_win::folder_of(h, pid, tid)).unwrap_or(Err(Unread::NoPath));
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(folder);
+        }
+        if !post_to(window, WM_FRONT_READ) {
+            log("front read: answer kept; its message could not be posted");
+        }
+    });
+    if spawned.is_err() {
+        if let Ok(mut s) = answer.lock() {
+            *s = Some(Err(Unread::NoAnswer));
+        }
+        front_read();
+        return;
+    }
+    arm_read_timer();
+}
+
+/// The timer for the running read's deadline, while it has one.
+fn arm_read_timer() {
+    let hwnd = handles().hwnd;
+    let left = with(|a| a.reads.deadline()).flatten().map(|d| d.saturating_duration_since(Instant::now()));
+    // SAFETY: a timer on our own window.
+    unsafe {
+        match left {
+            Some(left) => {
+                SetTimer(Some(hwnd), FRONT_READ_TIMER, (left.as_millis() as u32).max(1), None);
+            }
+            None => {
+                let _ = KillTimer(Some(hwnd), FRONT_READ_TIMER);
+            }
+        }
+    }
+}
+
+/// A read ended: its answer goes to its showing when that showing still shows and has none, and the showing waiting
+/// for it starts its own read.
+fn front_read() {
+    let Some((answer, ended)) = with(|a| {
+        let answer = a.front_answer.lock().ok().and_then(|mut s| s.take());
+        let shown = a.surface.shown() == Some(Mode::Launcher) && a.session.visible();
+        (answer, a.reads.ended(a.showings, shown, Instant::now()))
+    }) else {
+        return;
+    };
+    if let (true, Some(folder)) = (ended.apply, answer) {
+        dispatch(Event::Front(Some(file_manager(folder))));
+    }
+    match ended.next {
+        Some(key) => start_read(key),
+        None => arm_read_timer(),
+    }
+}
+
+/// The running read's deadline came: its showing is told File Explorer did not answer.
+fn front_read_late() {
+    let late = with(|a| {
+        let shown = a.surface.shown() == Some(Mode::Launcher) && a.session.visible();
+        a.reads.timeout(a.showings, shown, Instant::now())
+    })
+    .flatten();
+    if late.is_some() {
+        dispatch(Event::Front(Some(file_manager(Err(Unread::NoAnswer)))));
+    }
+    arm_read_timer();
 }
 
 /// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
@@ -954,6 +1142,7 @@ fn surface_step(event: surface::Event<HWND>, at: Option<PlaceInput>) {
     let effects = with(|a| {
         if is_showing(&event) {
             a.showings += 1;
+            SHOWINGS.store(a.showings, std::sync::atomic::Ordering::SeqCst);
         }
         a.surface.handle(event)
     })
@@ -1105,9 +1294,15 @@ fn apply(effect: Effect) {
     let h = handles();
     match effect {
         Effect::Show { placement, text } => {
-            surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: foreground() }, None);
+            let was = with(|a| a.surface.shown()).flatten();
+            let fg = foreground();
+            surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: fg }, None);
+            let origin = with(|a| a.surface.origin()).flatten();
             set_text(&text);
             place(placement);
+            if let Some(w) = front_of(was, fg, origin) {
+                front_at_summon(w);
+            }
             // SAFETY: showing, activating and focusing our own window; no borrow is held.
             unsafe {
                 let _ = ShowWindow(h.hwnd, SW_SHOW);
@@ -1139,6 +1334,8 @@ fn apply(effect: Effect) {
             with(|a| {
                 // A paste key's answer that comes after the hide is dropped unread, and none waits.
                 a.paste.end();
+                // A showing waiting for File Explorer's folder never gets a read.
+                a.reads.hide();
                 a.indexer.send(ToIndexer::Shown(false));
                 // The hide forgets the origin; an action run right after keeps it (REQ-306).
                 a.hidden_origin = a.surface.origin();
@@ -1181,18 +1378,39 @@ fn apply(effect: Effect) {
         }
         Effect::Run { ticket, action } => {
             let hwnd = h.hwnd.0 as isize;
-            let Some((mailbox, system, flusher)) = with(|a| {
+            // One deadline from here, and the showing this run belongs to: a file action starts or hands over nothing
+            // once either has passed (03's 5.4).
+            let deadline = Instant::now() + RUN_WITHIN;
+            let Some((mailbox, system, flusher, engine, started)) = with(|a| {
                 if let Some(window) = a.hidden_origin.take() {
                     a.running.insert(ticket, Summoner { window, showings: a.showings });
                 }
-                (a.acted.clone(), a.system.clone(), a.store.flusher())
+                (a.acted.clone(), a.system.clone(), a.store.flusher(), a.engine_slot.clone(), a.showings)
             }) else {
                 return;
             };
+            #[cfg(feature = "desktop-tests")]
+            let direct = with(|a| a.direct_seen.clone());
             let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
                 let _apartment = Apartment::enter();
+                #[cfg(feature = "desktop-tests")]
+                let seen = move |s: ft_actions_win::Seen| {
+                    use std::sync::atomic::Ordering;
+                    if let Some(d) = &direct {
+                        match s {
+                            ft_actions_win::Seen::OpenFailed => {
+                                d.opens_failed.fetch_add(1, Ordering::SeqCst);
+                            }
+                            ft_actions_win::Seen::Owner(ok) => d.owner.store(if ok { 2 } else { 1 }, Ordering::SeqCst),
+                        }
+                    }
+                    let _ = post_to(hwnd, WM_TEST_SEEN);
+                };
+                #[cfg(not(feature = "desktop-tests"))]
+                let seen = |_: ft_actions_win::Seen| {};
+                let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &seen };
                 // Sign out, restart and shut down wait for the data on this thread; the window thread never waits.
-                let outcome = run_action(&action, &*system, || flusher.flush(FLUSH_WITHIN));
+                let outcome = run_action(&action, &run, || flusher.flush(FLUSH_WITHIN));
                 // Queued first, then announced; a lost announcement is made up by the next message.
                 if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
                     log("action outcome queued; its message could not be posted");
@@ -1295,7 +1513,7 @@ fn history_session(
 /// thread of their own, so neither the launcher's start nor a summon right after it waits for them.
 struct EngineStart {
     thread: std::thread::JoinHandle<()>,
-    answer: Receiver<Result<Engine, String>>,
+    answer: Receiver<Result<Arc<Engine>, String>>,
     /// The settings it was started with.
     settings: ClipSettings,
     /// Its answer has arrived.
@@ -1303,8 +1521,17 @@ struct EngineStart {
 }
 
 /// Starts the clipboard history's engine and clipboard threads (plan 1.1) on a thread of their own; the window is
-/// told when they are ready.
+/// told when they are ready. Copy path's slot learns the outcome before the window can attach the engine.
 fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) {
+    let Some(slot) = with(|a| a.engine_slot.clone()) else { return };
+    // Test builds only: the engine never starts, as when its start thread cannot be made (K-18's direct write).
+    #[cfg(feature = "desktop-tests")]
+    if std::env::var_os("FT_TEST_ENGINE_FAIL").is_some() {
+        slot.publish(Slot::Failed);
+        log("clipboard history: the engine could not be started (test switch); the history stays empty");
+        return;
+    }
+    let started = slot.clone();
     let dir = data_dir.to_path_buf();
     let window = hwnd.0 as isize;
     let (tx, answer) = std::sync::mpsc::channel();
@@ -1319,7 +1546,12 @@ fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) 
         {
             options.io.write_fault = fault;
         }
-        let _ = tx.send(Engine::start(&dir, options));
+        let answer = Engine::start(&dir, options).map(Arc::new);
+        started.publish(match &answer {
+            Ok(e) => Slot::Ready(e.clone()),
+            Err(_) => Slot::Failed,
+        });
+        let _ = tx.send(answer);
         // SAFETY: posting a message with no pointers in it; a window that is gone makes the call fail.
         unsafe {
             let _ = PostMessageW(Some(HWND(window as *mut _)), WM_ENGINE_STARTED, WPARAM(0), LPARAM(0));
@@ -1329,7 +1561,10 @@ fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) 
         Ok(thread) => {
             with(|a| a.engine_start = Some(EngineStart { thread, answer, settings, ready: false }));
         }
-        Err(e) => log(&format!("clipboard history: the engine could not be started ({e}); the history stays empty")),
+        Err(e) => {
+            slot.publish(Slot::Failed);
+            log(&format!("clipboard history: the engine could not be started ({e}); the history stays empty"));
+        }
     }
 }
 
@@ -1344,7 +1579,7 @@ fn attach_engine() {
     };
     let _ = start.thread.join();
     let engine = match start.answer.try_recv() {
-        Ok(Ok(e)) => Arc::new(e),
+        Ok(Ok(e)) => e,
         Ok(Err(e)) => {
             log(&format!("clipboard history: the engine could not start ({e}); the history stays empty"));
             return;
@@ -2521,9 +2756,10 @@ fn scene(a: &App, dpi: u32) -> Scene {
             Line::Action(j) => {
                 let row = &v.actions[*j];
                 let (name, mut second, glyph) = action_text(row);
-                // A target from what was attached may hold line breaks and run long: one line, cut short.
+                // A target from what was attached, or a folder, may hold line breaks and run long: one line, cut short.
                 if row.matched.is_none() {
-                    second.text = shown_target(second.text, one_line);
+                    let file = matches!(row.action, Action::Content(ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_)));
+                    second.text = shown_target(second.text, one_line || file);
                 }
                 SceneLine::Action { selected, name, second: Some(second), glyph }
             }
@@ -2805,24 +3041,41 @@ fn client_y(lp: LPARAM) -> i32 {
 }
 
 /// Paints the window: the unshown confirm step the frame drew, if any, and whether the whole frame was drawn.
-fn paint(hwnd: HWND) -> (Option<u64>, bool) {
+fn paint(hwnd: HWND) -> Painted {
     // SAFETY: plain query.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     if history_shown() {
-        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return (None, false) };
+        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return Painted::default() };
         if let Some(mut r) = renderer {
             if let Some(s) = &scene {
                 r.paint_history(hwnd, s);
             }
             with(|a| a.renderer = Some(r));
         }
-        return (None, false);
+        return Painted::default();
     }
-    let Some((scene, renderer, step)) = with(|a| (scene(a, dpi), a.renderer.take(), a.session.confirm_unshown())) else { return (None, false) };
-    let Some(mut r) = renderer else { return (step, false) };
+    let mut rc = RECT::default();
+    // SAFETY: plain query on our window; the renderer draws in the same client area.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let Some((scene, renderer, step, front)) = with(|a| {
+        let lines = lines_inside(rc.bottom - rc.top, dpi, shown_lines(a));
+        (scene(a, dpi), a.renderer.take(), a.session.confirm_unshown(), a.session.front_unshown(lines))
+    }) else {
+        return Painted::default();
+    };
+    let Some(mut r) = renderer else { return Painted { step, front, drawn: false } };
     let drawn = r.paint(hwnd, &scene);
     with(|a| a.renderer = Some(r));
-    (step, drawn)
+    Painted { step, front, drawn }
+}
+
+/// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`: line k
+/// takes `INPUT_HEIGHT_DIP + k * LINE_HEIGHT_DIP` to the next line's top.
+fn lines_inside(height_px: i32, dpi: u32, shown: usize) -> usize {
+    let height = height_px.max(0) as f32 * 96.0 / dpi.max(1) as f32;
+    (0..shown).take_while(|k| (INPUT_HEIGHT_DIP + (*k as u32 + 1) * LINE_HEIGHT_DIP) as f32 <= height).count()
 }
 
 fn drain_indexer() {
@@ -3036,11 +3289,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
                     dispatch(Event::Released { spot: confirm_spot(&p, p.width, x, client_y(lp)) });
                 }
-                None => {
-                    if let Some(r) = row_at(client_y(lp)) {
-                        dispatch(Event::RowClicked(r));
-                    }
-                }
+                None => match row_at(client_y(lp)) {
+                    Some(r) => dispatch(Event::RowClicked(r)),
+                    // The press this release ends opens nothing later.
+                    None => dispatch(Event::Released { spot: Spot::Elsewhere }),
+                },
             }
             Some(LRESULT(0))
         }
@@ -3112,13 +3365,17 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: the paint cycle of our window.
-            let (drew, drawn) = unsafe {
+            let painted = unsafe {
                 BeginPaint(hwnd, &mut ps);
                 let painted = paint(hwnd);
                 let _ = EndPaint(hwnd, &ps);
                 painted
             };
-            report_shown(hwnd, drew, drawn);
+            report_shown(hwnd, painted);
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == FRONT_READ_TIMER => {
+            front_read_late();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == STEP_PAINT_TIMER => {
@@ -3182,6 +3439,21 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: plain query; the time of the message being handled.
             let at = unsafe { GetMessageTime() } as u32;
             dispatch(Event::StepShown { step: wp.0 as u64, at });
+            Some(LRESULT(0))
+        }
+        WM_FRONT_SHOWN => {
+            // SAFETY: plain query; the time of the message being handled.
+            let at = unsafe { GetMessageTime() } as u32;
+            dispatch(Event::FrontShown { front: wp.0 as u64, rows: lp.0 as u8, at });
+            Some(LRESULT(0))
+        }
+        WM_FRONT_READ => {
+            front_read();
+            Some(LRESULT(0))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_SEEN => {
+            write_test_state();
             Some(LRESULT(0))
         }
         // The Windows session may end: FinalTools never holds it up.
@@ -3348,6 +3620,26 @@ fn write_test_state() {
             let age = a.brought_age.map_or("-".to_string(), |ms| ms.to_string());
             out.push_str(&format!("attached\t{kind}\t{n}\t{}\t{age}\n", chip::label(at)));
         }
+        // 03: the window in front, its folder or why there is none, and which of its rows a frame displayed.
+        if let Some(w) = a.session.front() {
+            let folder = match &w.kind {
+                WindowKind::FileManager { folder } => file_target(folder.as_deref().map_err(|e| *e)),
+                WindowKind::Other => "-".to_string(),
+            };
+            out.push_str(&format!("front\t{}\t{folder}\n", w.program));
+        }
+        let [copy, terminal] = a.session.front_shown();
+        out.push_str(&format!("front_shown\t{}\t{}\n", u8::from(copy), u8::from(terminal)));
+        {
+            use std::sync::atomic::Ordering;
+            out.push_str(&format!("direct_opens_failed\t{}\n", a.direct_seen.opens_failed.load(Ordering::SeqCst)));
+            let owner = match a.direct_seen.owner.load(Ordering::SeqCst) {
+                2 => "1",
+                1 => "0",
+                _ => "-",
+            };
+            out.push_str(&format!("direct_owner_ok\t{owner}\n"));
+        }
         out.push_str(&format!("selected\t{}\n", v.selected.map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("top\t{}\n", v.top));
         for line in &v.lines {
@@ -3397,8 +3689,7 @@ fn write_test_state() {
                 // each argument.
                 ft_actions_win::Handed::Start { exe, args, dir, custom } => {
                     let from = if custom { "custom" } else { "preset" };
-                    let args: String = args.iter().map(|a| format!("\t{a}")).collect();
-                    format!("started\t{from}\t{exe}\t{dir}{args}\n")
+                    format!("started\t{from}\t{exe}\t{dir}\t{}\n", args.join("\t"))
                 }
             });
         }
@@ -3870,5 +4161,68 @@ mod tests {
             }
         }
         assert_eq!(status_text(Status::NoActions), "没有适用于附带内容的动作；输入名称可照常搜索");
+    }
+
+    /// Front rows are reported shown only after a frame that drew them was drawn whole and composed, and each
+    /// `(generation, rows)` pair only once.
+    #[test]
+    fn front_to_report_needs_a_drawn_composed_frame() {
+        assert_eq!(front_to_report(Some((2, 0b11)), true, true, None), Some((2, 0b11)), "drawn and composed");
+        assert_eq!(front_to_report(Some((2, 0b11)), false, true, None), None, "the frame failed");
+        assert_eq!(front_to_report(Some((2, 0b11)), true, false, None), None, "not composed");
+        assert_eq!(front_to_report(Some((2, 0b11)), true, true, Some((2, 0b11))), None, "reported already");
+        assert_eq!(front_to_report(Some((2, 0b10)), true, true, Some((2, 0b01))), Some((2, 0b10)), "another row");
+        assert_eq!(front_to_report(Some((3, 0b01)), true, true, Some((2, 0b01))), Some((3, 0b01)), "a new generation");
+        assert_eq!(front_to_report(None, true, true, None), None, "no front row drawn");
+    }
+
+    /// Only lines wholly inside the client area count as shown: a short area lowers the count.
+    #[test]
+    fn lines_inside_the_client_height() {
+        let full = (INPUT_HEIGHT_DIP + 3 * LINE_HEIGHT_DIP) as i32;
+        assert_eq!(lines_inside(full, 96, 3), 3);
+        assert_eq!(lines_inside(full, 96, 2), 2, "never more than the scene's lines");
+        assert_eq!(lines_inside(full - 1, 96, 3), 2, "the last line cut by one pixel");
+        assert_eq!(lines_inside(full * 2, 192, 3), 3, "the same height at 200 %");
+        assert_eq!(lines_inside(full * 2 - 1, 192, 3), 2);
+        assert_eq!(lines_inside(INPUT_HEIGHT_DIP as i32, 96, 3), 0);
+        assert_eq!(lines_inside(0, 96, 3), 0);
+    }
+
+    /// Every way copy path or open in terminal can fail has its own notice, with none of the path in it.
+    #[test]
+    fn every_file_action_failure_has_its_own_notice() {
+        let failures = [
+            Failure::NoFolder,
+            Failure::NoAnswer,
+            Failure::Gone,
+            Failure::Missing,
+            Failure::NotInstalled,
+            Failure::CommandRefused,
+            Failure::TooLong,
+            Failure::Semicolon,
+            Failure::Unsupported,
+            Failure::ClipboardBusy,
+            Failure::ClipboardEmptied,
+            Failure::ClipboardLate,
+            Failure::TooLate,
+            Failure::Refused,
+        ];
+        let texts: Vec<String> = failures.iter().map(|f| file_failed_text(ContentKind::OpenInTerminal, *f)).collect();
+        let mut unique = texts.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), texts.len(), "{texts:?}");
+        let copy = |f| file_failed_text(ContentKind::CopyPath, f);
+        assert_eq!(copy(Failure::TooLate), "没有执行「复制路径」：已超时或已重新呼出。");
+        assert_eq!(copy(Failure::ClipboardBusy), "剪贴板被其他程序占用，没有复制。");
+        assert_eq!(copy(Failure::ClipboardLate), "复制路径没有及时完成，剪贴板可能稍后改变。");
+        assert_eq!(copy(Failure::ClipboardEmptied), "复制路径没有完成，剪贴板已被清空。");
+        assert_eq!(file_failed_text(ContentKind::OpenInTerminal, Failure::Semicolon), "文件夹名含有「;」，Windows Terminal 无法在此打开。");
+        assert_eq!(file_target(Err(Unread::NoPath)), "此位置没有文件夹路径");
+        assert_eq!(file_target(Err(Unread::NoAnswer)), "文件资源管理器没有响应");
+        assert_eq!(file_target(Err(Unread::Gone)), "窗口已关闭");
+        let long: String = "长".repeat(300);
+        assert_eq!(shown_target(long, true).chars().count(), TARGET_CHARS + 1, "cut at 200, with an ellipsis");
     }
 }

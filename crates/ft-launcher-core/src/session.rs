@@ -590,6 +590,16 @@ impl Session {
         self.asking.as_ref().filter(|a| a.shown_at.is_none()).map(|a| a.step)
     }
 
+    /// The window in front at summon, once known, until the next hide (03's REQ-303).
+    pub fn front(&self) -> Option<&FrontWindow> {
+        self.front.window.as_ref()
+    }
+
+    /// Whether a frame displayed the front copy path row and the front terminal row in this generation.
+    pub fn front_shown(&self) -> [bool; 2] {
+        self.front.shown_at.map(|s| s.is_some())
+    }
+
     /// The front rows on result lines `top .. top + lines` that no frame has displayed yet in this generation, as
     /// `(generation, rows)`; `None` when there are none or the confirm step shows in their place. The window reports
     /// them with [`Event::FrontShown`] once a drawn frame showing those lines is on the screen.
