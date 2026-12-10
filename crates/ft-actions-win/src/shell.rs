@@ -27,8 +27,8 @@ pub(crate) fn kind(path: &Path) -> Option<Kind> {
 }
 
 /// A preset terminal's program in its fixed places, in order (REQ-332): Windows Terminal's app execution alias,
-/// PowerShell 7 installed or as an alias, Windows PowerShell, Command Prompt. An alias is a reparse point that
-/// `metadata` cannot follow, so presence is read with `symlink_metadata`.
+/// PowerShell 7 installed or as an alias, Windows PowerShell, Command Prompt. Presence is `present`, the check the
+/// bare-name lookup uses too.
 pub(crate) fn find(file: &str) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_System};
     let at = |id: &windows::core::GUID, rest: &str| known_folder(id).map(|f| Path::new(&f).join(rest));
@@ -39,7 +39,13 @@ pub(crate) fn find(file: &str) -> Option<PathBuf> {
         "cmd.exe" => vec![at(&FOLDERID_System, "cmd.exe")],
         _ => Vec::new(),
     };
-    places.into_iter().flatten().find(|p| std::fs::symlink_metadata(p).is_ok())
+    places.into_iter().flatten().find(|p| present(p))
+}
+
+/// Whether a program file is there. An app execution alias is a reparse point that `metadata` cannot follow, so
+/// presence is read with `symlink_metadata`; a folder is not a program file.
+fn present(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
 }
 
 /// The file a custom command's program word names, without starting it (REQ-333): a bare name is looked for in
@@ -76,8 +82,6 @@ fn on_a_drive(text: &str) -> Option<&str> {
 /// A bare program name in the folders Windows itself would look in, then `PATH`.
 fn look_up(name: &str) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_System, FOLDERID_Windows};
-    let names: Vec<String> =
-        if name.to_ascii_lowercase().ends_with(".exe") { vec![name.to_owned()] } else { vec![format!("{name}.exe"), name.to_owned()] };
     let ours = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut folders: Vec<PathBuf> = [&FOLDERID_System, &FOLDERID_Windows].into_iter().filter_map(known_folder).map(PathBuf::from).collect();
@@ -86,7 +90,14 @@ fn look_up(name: &str) -> Option<PathBuf> {
         let local_absolute = text.len() > 2 && text.as_bytes()[1] == b':' && text[2..].starts_with(['\\', '/']);
         local_absolute && Some(f) != ours.as_ref()
     }));
-    folders.iter().flat_map(|f| names.iter().map(move |n| f.join(n))).find(|p| p.is_file())
+    first_present(&folders, name, &present)
+}
+
+/// The first of `folders` holding `name`, with `.exe` tried first when it has none, by `present`.
+fn first_present(folders: &[PathBuf], name: &str, present: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let names: Vec<String> =
+        if name.to_ascii_lowercase().ends_with(".exe") { vec![name.to_owned()] } else { vec![format!("{name}.exe"), name.to_owned()] };
+    folders.iter().flat_map(|f| names.iter().map(move |n| f.join(n))).find(|p| present(p))
 }
 
 fn is_reparse_point(path: &Path) -> bool {
@@ -204,5 +215,25 @@ mod tests {
         ] {
             assert_eq!(on_a_drive(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn a_bare_name_finds_an_alias_metadata_cannot_follow() {
+        // The alias is there for `symlink_metadata` only; nothing at these paths exists for `metadata`.
+        let folders = [PathBuf::from(r"Q:\nowhere\System32"), PathBuf::from(r"Q:\nowhere\WindowsApps")];
+        let alias = PathBuf::from(r"Q:\nowhere\WindowsApps\wt.exe");
+        let only_the_alias = |p: &Path| p == alias;
+        assert_eq!(first_present(&folders, "wt", &only_the_alias), Some(alias.clone()));
+        assert_eq!(first_present(&folders, "WT.EXE", &|p: &Path| p == Path::new(r"Q:\nowhere\WindowsApps\WT.EXE")), Some(PathBuf::from(r"Q:\nowhere\WindowsApps\WT.EXE")));
+        assert_eq!(first_present(&folders, "pwsh", &only_the_alias), None);
+        // `.exe` is tried before the name as typed, folder by folder.
+        let both = |p: &Path| p == Path::new(r"Q:\nowhere\System32\wt") || p == alias;
+        assert_eq!(first_present(&folders, "wt", &both), Some(PathBuf::from(r"Q:\nowhere\System32\wt")));
+        // The lookup's check is the preset's: a folder is no program, a missing file is not there.
+        let dir = std::env::temp_dir();
+        assert!(!present(&dir));
+        assert!(!present(&dir.join("ft-no-such-program-4f1c.exe")));
+        let exe = std::env::current_exe().unwrap();
+        assert!(present(&exe));
     }
 }

@@ -4261,21 +4261,24 @@ mod front_and_files {
     }
 
     /// K-17: each preset is looked for in its places; the first one installed is asked to start in the folder (the
-    /// test build records it and starts nothing). Command Prompt is always there.
+    /// test build records it and starts nothing). Command Prompt is always there. Then the custom line
+    /// `wt -d {path}`: its bare name finds the same app execution alias the Windows Terminal preset found.
     #[test]
     fn k17_each_preset_is_found_and_asked_to_start_in_the_folder() {
         let _one = serial();
         let _clip = Clipboard::save();
         let mut desk = None;
-        let presets: [(&str, &[&str]); 4] = [
-            ("windows-terminal", &["wt.exe"]),
-            ("powershell", &["pwsh.exe", "powershell.exe"]),
-            ("command-prompt", &["cmd.exe"]),
-            ("system-default", &["wt.exe", "pwsh.exe", "powershell.exe", "cmd.exe"]),
+        let mut wt_alias = None;
+        let presets: [(&str, &str, &[&str]); 5] = [
+            ("windows-terminal", "", &["wt.exe"]),
+            ("powershell", "", &["pwsh.exe", "powershell.exe"]),
+            ("command-prompt", "", &["cmd.exe"]),
+            ("system-default", "", &["wt.exe", "pwsh.exe", "powershell.exe", "cmd.exe"]),
+            ("custom", "wt -d {path}", &["wt.exe"]),
         ];
-        for (terminal, programs) in presets {
+        for (terminal, custom, programs) in presets {
             let setup = Setup::new(&format!("k17-{terminal}"));
-            setup.write_actions_json(&actions_json(terminal, ""));
+            setup.write_actions_json(&actions_json(terminal, custom));
             let folder = setup.root.dir("工程 A&B");
             let l = start(&setup);
             if desk.is_none() {
@@ -4288,11 +4291,12 @@ mod front_and_files {
             let s = l.state();
             let Some(start) = s.started.first() else {
                 assert_ne!(terminal, "command-prompt", "Command Prompt is always installed");
+                assert!(terminal != "custom" || wt_alias.is_none(), "REQ-333: the bare name wt finds the alias the preset found");
                 println!("{terminal}: not installed here");
                 continue;
             };
             assert_eq!(s.started.len(), 1, "{terminal}: one start: {:?}", s.started);
-            assert!(!start.custom, "{terminal}: a preset");
+            assert_eq!(start.custom, terminal == "custom", "{terminal}: preset or custom");
             let file = Path::new(&start.exe).file_name().unwrap().to_string_lossy().to_lowercase();
             assert!(programs.contains(&file.as_str()), "{terminal}: {file} is one of {programs:?}");
             assert!(Path::new(&start.exe).is_absolute(), "{terminal}: found in its place: {}", start.exe);
@@ -4300,6 +4304,11 @@ mod front_and_files {
             let expected: &[&str] = if file == "wt.exe" { &["-d", "."] } else { &[] };
             assert_eq!(start.args, expected, "{terminal}: the folder is in no argument");
             assert!(!l.notice_shown(), "{terminal}: no failure");
+            match terminal {
+                "windows-terminal" => wt_alias = Some(start.exe.to_lowercase()),
+                "custom" => assert_eq!(Some(start.exe.to_lowercase()), wt_alias, "REQ-333: the same alias as the preset"),
+                _ => {}
+            }
         }
     }
 
