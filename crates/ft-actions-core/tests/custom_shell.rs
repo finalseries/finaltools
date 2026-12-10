@@ -1,6 +1,6 @@
 //! A custom command never hands the folder to a shell as code (REQ-333, SAFE-302, K-26).
 
-use ft_actions_core::terminal::{CommandError, CustomCommand, Terminal};
+use ft_actions_core::terminal::{CommandError, CustomCommand, Launch, Refusal, Started, Terminal};
 
 #[test]
 fn req_333_the_folder_given_to_a_shell_as_code_is_refused() {
@@ -35,27 +35,34 @@ fn req_333_the_folder_given_to_a_shell_as_code_is_refused() {
     }
 }
 
+/// The settings keep these lines; when they run, Windows Terminal and pwsh get `.` where they take the starting
+/// folder and the folder as the start folder, any other program keeps it in its argument, and a line whose
+/// `{path}` Windows Terminal would hand to its child command is refused then.
 #[test]
 fn req_333_the_folder_outside_a_shell_or_as_pwsh_working_directory_is_kept() {
     let dir = r"D:\a & calc";
-    let cases: [(&str, &[&str]); 11] = [
-        ("wt.exe -d {path}", &["-d", dir]),
-        ("wt.exe -d {path} cmd", &["-d", dir, "cmd"]),
-        ("wt.exe -d {path} pwsh -NoExit", &["-d", dir, "pwsh", "-NoExit"]),
-        ("tool --cwd={path}", &[&format!("--cwd={dir}")]),
-        ("pwsh -wd {path}", &["-wd", dir]),
-        ("pwsh.exe -WorkingDirectory {path}", &["-WorkingDirectory", dir]),
-        ("PWSH -WO {path}", &["-WO", dir]),
+    type Planned = Result<&'static [&'static str], Refusal>;
+    let cases: [(&str, &str, Planned); 11] = [
+        ("wt.exe -d {path}", "wt.exe", Ok(&["-d", "."])),
+        ("wt.exe -d {path} cmd", "wt.exe", Ok(&["-d", ".", "cmd"])),
+        ("wt.exe -d {path} pwsh -NoExit", "wt.exe", Ok(&["-d", ".", "pwsh", "-NoExit"])),
+        ("tool --cwd={path}", "tool.exe", Ok(&["--cwd=D:\\a & calc"])),
+        ("pwsh -wd {path}", "pwsh.exe", Ok(&["-wd", "."])),
+        ("pwsh.exe -WorkingDirectory {path}", "pwsh.exe", Ok(&["-WorkingDirectory", "."])),
+        ("PWSH -WO {path}", "pwsh.exe", Ok(&["-WO", "."])),
         (
             "pwsh -NoExit -NoLogo -ExecutionPolicy Bypass -wd {path}",
-            &["-NoExit", "-NoLogo", "-ExecutionPolicy", "Bypass", "-wd", dir],
+            "pwsh.exe",
+            Ok(&["-NoExit", "-NoLogo", "-ExecutionPolicy", "Bypass", "-wd", "."]),
         ),
-        (r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -wd "{path}""#, &["-NoProfile", "-wd", dir]),
-        ("wt pwsh -wd {path}", &["pwsh", "-wd", dir]),
-        ("pwsh -wd {path} -c Get-Location", &["-wd", dir, "-c", "Get-Location"]),
+        (r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -wd "{path}""#, "pwsh.exe", Ok(&["-NoProfile", "-wd", "."])),
+        ("wt pwsh -wd {path}", "wt.exe", Err(Refusal::TerminalPlace)),
+        ("pwsh -wd {path} -c Get-Location", "pwsh.exe", Ok(&["-wd", ".", "-c", "Get-Location"])),
     ];
-    for (line, args) in cases {
-        let launch = CustomCommand::parse(line).map(|c| c.launch(dir));
-        assert_eq!(launch.map(|l| l.args), Ok(args.iter().map(|a| (*a).to_owned()).collect()), "{line:?}");
+    for (line, name, args) in cases {
+        let path = format!(r"C:\Tools\{name}");
+        let launch = CustomCommand::parse(line).map(|c| c.plan(&Started { path: &path, name }, dir, true));
+        let expected = args.map(|a| Launch { program: path.clone(), args: a.iter().map(|w| (*w).to_owned()).collect(), dir: dir.into() });
+        assert_eq!(launch, Ok(expected), "{line:?}");
     }
 }

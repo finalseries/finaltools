@@ -1,14 +1,42 @@
 //! What the user has in front of them, and the content rules of spec 2.2 as data.
 
+use std::fmt;
 use std::ops::RangeInclusive;
 
 use crate::recognize::{recognize_path, recognize_url, PathForm};
 
-/// One attached file or folder. The caller reads its kind; this crate never touches the disk (REQ-310).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One attached file or folder. The caller reads its kind if it knows it; this crate never touches the disk
+/// (REQ-310). Its `Debug` shows the kind, never the path.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileRef {
     pub path: String,
-    pub is_dir: bool,
+    pub kind: ItemKind,
+}
+
+impl fmt::Debug for FileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FileRef({:?})", self.kind)
+    }
+}
+
+/// What an attached item is. `Unknown` is read only when an action runs; it satisfies [`FileKind::Any`] only
+/// (spec 2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    File,
+    Folder,
+    Unknown,
+}
+
+/// Why a file manager window gave no folder (REQ-331).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// It shows a place with no file-system path, or several tabs could not be told apart.
+    NoPath,
+    /// File Explorer did not answer in time.
+    NoAnswer,
+    /// The window closed, or was handed to another thread, while it was read.
+    Gone,
 }
 
 /// 附带内容: shown as a chip in the input (REQ-325, REQ-328). `Files` with an empty list counts as nothing
@@ -27,11 +55,22 @@ pub struct FrontWindow {
     pub kind: WindowKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Its `Debug` shows whether a folder was read, never the folder.
+#[derive(Clone, PartialEq, Eq)]
 pub enum WindowKind {
-    /// A file manager window. `folder` is `None` when it shows a place with no path (REQ-331).
-    FileManager { folder: Option<String> },
+    /// A file manager window and the folder it showed when read (REQ-331).
+    FileManager { folder: Result<String, Unread> },
     Other,
+}
+
+impl fmt::Debug for WindowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WindowKind::FileManager { folder: Ok(_) } => write!(f, "FileManager(folder)"),
+            WindowKind::FileManager { folder: Err(u) } => write!(f, "FileManager({u:?})"),
+            WindowKind::Other => write!(f, "Other"),
+        }
+    }
 }
 
 /// Everything the rules can look at, gathered by the caller at summon and on each keystroke.
@@ -134,8 +173,8 @@ impl Rule {
                 let accepts = |f: &FileRef| {
                     let kind_ok = match kind {
                         FileKind::Any => true,
-                        FileKind::Files => !f.is_dir,
-                        FileKind::Folders => f.is_dir,
+                        FileKind::Files => f.kind == ItemKind::File,
+                        FileKind::Folders => f.kind == ItemKind::Folder,
                     };
                     kind_ok && (extensions.is_empty() || extension(&f.path).is_some_and(|e| in_list(e, extensions)))
                 };

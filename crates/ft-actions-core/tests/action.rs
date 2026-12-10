@@ -1,7 +1,7 @@
 //! What a result row runs, as the launcher and the system crate share it (REQ-304, REQ-306).
 
 use ft_actions_core::action::Action;
-use ft_actions_core::content::{Attached, Context};
+use ft_actions_core::content::{Attached, Context, FileRef, ItemKind};
 use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::settings::ActionSettings;
 
@@ -20,10 +20,22 @@ fn an_action_shows_the_name_of_its_content_action() {
 
 /// Every action of PR 2 hands its target to another window: the browser or the file manager.
 #[test]
-fn every_content_action_opens_a_window_of_its_own() {
+fn content_actions_but_copy_path_open_a_window() {
     for c in after(r"D:\资料").into_iter().chain(after("github.com")) {
         assert!(Action::Content(c.clone()).opens_window(), "{c:?}");
     }
+}
+
+/// REQ-306: copy path opens no window, so the focus goes back to the window in front at summon; open in terminal
+/// starts a window of its own.
+#[test]
+fn copy_path_opens_no_window() {
+    let files = Attached::Files(vec![FileRef { path: r"D:\x".into(), kind: ItemKind::Unknown }]);
+    let Offer::Attached(list) = offer(&Context { attached: Some(&files), typed: "", window: None }, &ActionSettings::default()) else {
+        panic!("attached")
+    };
+    let opens: Vec<(String, bool)> = list.into_iter().map(|c| (c.display().into_owned(), Action::Content(c).opens_window())).collect();
+    assert_eq!(opens, [("复制路径".to_owned(), false), ("在终端打开".to_owned(), true)]);
 }
 
 /// Amendment 8: a web search exposes the text it searches, trimmed, which is the attached text when there is one.

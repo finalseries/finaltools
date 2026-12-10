@@ -1,11 +1,13 @@
 //! Which actions appear (REQ-301 to REQ-303, REQ-309, REQ-320, REQ-323, spec 2.8's switches).
 
 use std::borrow::Cow;
+use std::fmt;
 
-use crate::content::{Context, Facts, FileRef, FrontWindow, Selected, WindowKind};
+use crate::content::{Context, Facts, FileRef, FrontWindow, ItemKind, Selected, Unread, WindowKind};
 use crate::recognize::PathForm;
 use crate::registry::{ContentKind, NamedRow, CONTENT, NAMED};
-use crate::settings::ActionSettings;
+use crate::settings::{ActionSettings, TerminalSetting};
+use crate::terminal::start_folder;
 
 /// A content action ready to run, carrying what running it needs. Only [`offer`] builds one, so its data
 /// always agrees with the rule that offered it.
@@ -75,30 +77,58 @@ impl WebSearch {
     }
 }
 
-/// REQ-331: the text to put on the clipboard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// REQ-331: the text to put on the clipboard. Its `Debug` never shows the text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CopyPath {
-    text: Option<String>,
+    text: Result<String, Unread>,
 }
 
 impl CopyPath {
-    /// One path per line. `None` when the front window shows a place with no path, which fails when run
+    /// One path per line, joined by CRLF. An error when the front window gave no folder, which fails when run
     /// (REQ-307).
-    pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
+    pub fn text(&self) -> Result<&str, Unread> {
+        self.text.as_deref().map_err(|u| *u)
     }
 }
 
-/// REQ-332: the folder the terminal starts in.
+impl fmt::Debug for CopyPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CopyPath({:?})", self.text.as_ref().map(|_| ()))
+    }
+}
+
+/// Where a terminal starts: a folder, or an attached item whose kind is read only when it runs. Its `Debug`
+/// never shows the path.
+#[derive(Clone, PartialEq, Eq)]
+pub enum StartAt {
+    Folder(String),
+    Item(String),
+}
+
+impl fmt::Debug for StartAt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StartAt::Folder(_) => write!(f, "Folder"),
+            StartAt::Item(_) => write!(f, "Item"),
+        }
+    }
+}
+
+/// REQ-332: where the terminal starts, and the terminal setting it was offered with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenInTerminal {
-    folder: Option<String>,
+    at: Result<StartAt, Unread>,
+    terminal: TerminalSetting,
 }
 
 impl OpenInTerminal {
-    /// `None` as for [`CopyPath::text`].
-    pub fn folder(&self) -> Option<&str> {
-        self.folder.as_deref()
+    /// An error as for [`CopyPath::text`].
+    pub fn at(&self) -> Result<&StartAt, Unread> {
+        self.at.as_ref().map_err(|u| *u)
+    }
+
+    pub fn terminal(&self) -> &TerminalSetting {
+        &self.terminal
     }
 }
 
@@ -197,16 +227,18 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
             }
             (ContentKind::CopyPath, Selected::Files(files)) => {
                 let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-                out.push(ContentAction::CopyPath(CopyPath { text: Some(paths.join("\r\n")) }));
+                out.push(ContentAction::CopyPath(CopyPath { text: Ok(paths.join("\r\n")) }));
             }
             (ContentKind::CopyPath, Selected::Window(w)) => {
                 out.push(ContentAction::CopyPath(CopyPath { text: window_folder(w) }));
             }
             (ContentKind::OpenInTerminal, Selected::Files([file])) => {
-                out.push(ContentAction::OpenInTerminal(OpenInTerminal { folder: start_folder(file) }));
+                let terminal = settings.terminal.clone();
+                out.push(ContentAction::OpenInTerminal(OpenInTerminal { at: item_start(file), terminal }));
             }
             (ContentKind::OpenInTerminal, Selected::Window(w)) => {
-                out.push(ContentAction::OpenInTerminal(OpenInTerminal { folder: window_folder(w) }));
+                let (at, terminal) = (window_folder(w).map(StartAt::Folder), settings.terminal.clone());
+                out.push(ContentAction::OpenInTerminal(OpenInTerminal { at, terminal }));
             }
             // A rule CONTENT does not give this kind.
             _ => {}
@@ -215,19 +247,19 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
     out
 }
 
-fn window_folder(w: &FrontWindow) -> Option<String> {
+/// Offered only for a file manager window (its rule), so `Other` does not reach it.
+fn window_folder(w: &FrontWindow) -> Result<String, Unread> {
     match &w.kind {
         WindowKind::FileManager { folder } => folder.clone(),
-        WindowKind::Other => None,
+        WindowKind::Other => Err(Unread::NoPath),
     }
 }
 
-/// A folder itself, or the folder that holds a file. A drive root keeps its separator (`D:\`).
-fn start_folder(file: &FileRef) -> Option<String> {
-    if file.is_dir {
-        return Some(file.path.clone());
+/// A known kind gets its start folder now; an unknown one is read when it runs. A file whose path holds no
+/// separator has no folder.
+fn item_start(file: &FileRef) -> Result<StartAt, Unread> {
+    match file.kind {
+        ItemKind::Unknown => Ok(StartAt::Item(file.path.clone())),
+        kind => start_folder(&file.path, kind == ItemKind::Folder).map(StartAt::Folder).ok_or(Unread::NoPath),
     }
-    let cut = file.path.trim_end_matches(['\\', '/']).rfind(['\\', '/'])?;
-    let parent = &file.path[..cut];
-    Some(if parent.ends_with(':') { file.path[..=cut].to_owned() } else { parent.to_owned() })
 }

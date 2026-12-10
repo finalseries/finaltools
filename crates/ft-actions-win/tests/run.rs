@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use ft_actions_core::content::{Attached, Context, FileRef};
+use ft_actions_core::content::{Attached, Context, FileRef, ItemKind};
 use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::registry::ContentKind;
 use ft_actions_core::settings::ActionSettings;
@@ -233,7 +233,7 @@ fn what_the_system_answers_is_the_outcome() {
 /// Nothing offers these before PRs 4 and 5; run refuses them rather than guess, and reaches no system call.
 #[test]
 fn the_file_actions_are_refused_until_they_are_built() {
-    let files = Attached::Files(vec![FileRef { path: r"D:\资料".into(), is_dir: true }]);
+    let files = Attached::Files(vec![FileRef { path: r"D:\资料".into(), kind: ItemKind::Folder }]);
     let Offer::Attached(list) = offer(&Context { attached: Some(&files), typed: "", window: None }, &ActionSettings::default()) else {
         panic!("attached files");
     };

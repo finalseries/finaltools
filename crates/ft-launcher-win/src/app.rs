@@ -11,7 +11,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ft_actions_core::offer::ContentAction;
+use ft_actions_core::content::Unread;
+use ft_actions_core::offer::{ContentAction, StartAt};
 use ft_actions_core::registry::Named;
 use ft_actions_win::System;
 use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
@@ -2055,7 +2056,39 @@ fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failur
         (ContentKind::OpenUrl, _) => format!("无法打开附带的网址：{NO_BROWSER}"),
         (ContentKind::GoToPath, Failure::Missing) => "无法前往附带的路径：路径不存在，或没有访问权限。".to_string(),
         (ContentKind::GoToPath, _) => "无法前往附带的路径：系统拒绝了打开这个位置。".to_string(),
-        (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => format!("无法执行「{}」。", kind.row().display),
+        (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => file_failed_text(kind, failure),
+    }
+}
+
+/// Why copy path or open in terminal failed (03's REQ-307): one text per failure, never the path or the command.
+fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
+    let name = kind.row().display;
+    match failure {
+        Failure::NoFolder => format!("无法{name}：这个文件资源管理器窗口显示的位置没有文件夹路径。"),
+        Failure::NoAnswer => format!("无法{name}：文件资源管理器没有及时响应。"),
+        Failure::Gone => format!("无法{name}：文件资源管理器窗口已关闭。"),
+        Failure::Missing => format!("无法{name}：文件或文件夹不存在，或没有访问权限。"),
+        Failure::NotInstalled => "无法在终端打开：所选的终端没有安装。".to_string(),
+        Failure::CommandRefused => "没有执行自定义终端命令：它在运行时被拒绝（程序或 {path} 的位置不安全）。请在设置中检查这条命令。".to_string(),
+        Failure::TooLong => "无法在终端打开：文件夹路径太长。".to_string(),
+        Failure::Semicolon => "文件夹名含有「;」，Windows Terminal 无法在此打开。".to_string(),
+        Failure::Unsupported => "无法在终端打开：不在网络文件夹中打开终端。".to_string(),
+        Failure::ClipboardBusy => "剪贴板被其他程序占用，没有复制。".to_string(),
+        Failure::ClipboardEmptied => "复制路径没有完成，剪贴板已被清空。".to_string(),
+        Failure::ClipboardLate => "复制路径没有及时完成，剪贴板可能稍后改变。".to_string(),
+        Failure::TooLate => format!("没有执行「{name}」：已超时或已重新呼出。"),
+        Failure::Refused => format!("无法{name}：系统拒绝了这个操作。"),
+        Failure::Unsaved | Failure::DevelopmentBuild => format!("无法执行「{name}」。"),
+    }
+}
+
+/// The second line of a copy path or open in terminal row: the path, or why the file manager gave none.
+fn file_target(target: Result<&str, Unread>) -> String {
+    match target {
+        Ok(path) => path.to_owned(),
+        Err(Unread::NoPath) => "此位置没有文件夹路径".to_string(),
+        Err(Unread::NoAnswer) => "文件资源管理器没有响应".to_string(),
+        Err(Unread::Gone) => "窗口已关闭".to_string(),
     }
 }
 
@@ -2071,7 +2104,7 @@ fn action_failed_text(action: &Action, failure: Failure) -> String {
         (ContentAction::GoToPath(p), _) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
         (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
         (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
-        (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => format!("无法执行「{}」。", c.display()),
+        (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => file_failed_text(c.kind(), failure),
     }
 }
 
@@ -2084,7 +2117,20 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
         Failure::DevelopmentBuild => {
             format!("这份 FinalTools 是开发版本（在构建文件夹中，或由 cargo 启动），不执行「{name}」等电源操作。请使用复制到单独文件夹或安装的版本。")
         }
-        Failure::Missing | Failure::Refused => format!("无法执行「{name}」：系统拒绝了这个操作。"),
+        // The others belong to the file actions; a named action never fails with them.
+        Failure::Missing
+        | Failure::Refused
+        | Failure::NoFolder
+        | Failure::NoAnswer
+        | Failure::Gone
+        | Failure::NotInstalled
+        | Failure::CommandRefused
+        | Failure::TooLong
+        | Failure::Semicolon
+        | Failure::ClipboardBusy
+        | Failure::ClipboardEmptied
+        | Failure::ClipboardLate
+        | Failure::TooLate => format!("无法执行「{name}」：系统拒绝了这个操作。"),
     }
 }
 
@@ -2108,8 +2154,13 @@ fn action_face(action: &Action) -> (String, char) {
         ContentAction::OpenUrl(u) => (u.address().to_owned(), '\u{E774}'),
         ContentAction::GoToPath(p) => (p.text().to_owned(), '\u{E838}'),
         ContentAction::WebSearch(s) => (s.query().to_owned(), '\u{E721}'),
-        ContentAction::CopyPath(p) => (p.text().unwrap_or_default().to_owned(), '\u{E8C8}'),
-        ContentAction::OpenInTerminal(t) => (t.folder().unwrap_or_default().to_owned(), '\u{E756}'),
+        ContentAction::CopyPath(p) => (file_target(p.text()), '\u{E8C8}'),
+        ContentAction::OpenInTerminal(t) => {
+            let at = t.at().map(|a| match a {
+                StartAt::Folder(p) | StartAt::Item(p) => p.as_str(),
+            });
+            (file_target(at), '\u{E756}')
+        }
     }
 }
 

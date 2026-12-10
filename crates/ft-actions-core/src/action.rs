@@ -23,10 +23,11 @@ impl Action {
         }
     }
 
-    /// It hands its target to a window of its own (a browser, the file manager); when it does not, the focus goes
-    /// back to the window in front at summon (REQ-306).
+    /// It hands its target to a window of its own (a browser, the file manager, a terminal); when it does not, the
+    /// focus goes back to the window in front at summon (REQ-306). Copy path opens none.
     pub fn opens_window(&self) -> bool {
         match self {
+            Action::Content(ContentAction::CopyPath(_)) => false,
             Action::Content(_) => true,
             Action::Named(_) => false,
         }
@@ -47,12 +48,35 @@ pub enum Failure {
     Missing,
     /// The system refused: no program handles the address, or the shell call failed.
     Refused,
-    /// This machine cannot do it: it has no sleep state (REQ-313). It is never replaced by another state.
+    /// This machine cannot do it: it has no sleep state (REQ-313), never replaced by another state. For a file
+    /// action: a terminal in a network folder, which is refused before anything touches it.
     Unsupported,
     /// The launcher's data could not be written in time, so an action that ends the session did not run.
     Unsaved,
     /// This copy of the program sits in a build folder of the development tools: it runs no power action.
     DevelopmentBuild,
+    /// The file manager window shows a place with no folder, or several tabs that cannot be told apart (REQ-331).
+    NoFolder,
+    /// File Explorer did not say which folder it showed in time.
+    NoAnswer,
+    /// The file manager window closed while it was read.
+    Gone,
+    /// No program of the chosen terminal is installed (REQ-332).
+    NotInstalled,
+    /// The custom terminal command was refused when it ran (REQ-333, SAFE-302).
+    CommandRefused,
+    /// The folder is longer than a process can start in.
+    TooLong,
+    /// Windows Terminal cannot be handed this folder's name: it holds `;`, its command separator.
+    Semicolon,
+    /// The clipboard was held by another program, or the copy could not be made; it is unchanged.
+    ClipboardBusy,
+    /// The clipboard was emptied and the write after it failed: it is left empty (SAFE-305's exception).
+    ClipboardEmptied,
+    /// The copy was handed over but did not answer in time: the clipboard may still change.
+    ClipboardLate,
+    /// The action's time ran out, or the launcher was summoned again, before it acted.
+    TooLate,
 }
 
 /// The system calls behind the five power and session actions (REQ-312 to REQ-314).
