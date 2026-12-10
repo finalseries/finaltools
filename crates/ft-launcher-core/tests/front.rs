@@ -333,14 +333,14 @@ fn presses_before_that_row_was_shown_or_before_a_change_open_nothing() {
     h.press(150);
     h.ev(Event::Released { spot: Spot::Elsewhere });
     assert!(ran(&h.ev(Event::RowClicked(0))).is_none());
-    // Before a change of the rows.
-    h.press(160);
+    // Before a change of the rows. Its time is later than the new shown moment, so only its clearing stops it.
+    h.press(200);
     h.front(r"D:\other");
     h.shown(8, 170);
     assert!(ran(&h.ev(Event::RowClicked(0))).is_none());
-    // Before a hide.
-    h.press(180);
-    h.ev(Event::KeyMade { key: Key::Escape, composing: false, held: false, made: 181 });
+    // Before a hide, again later than the next showing's shown moment.
+    h.press(300);
+    h.ev(Event::KeyMade { key: Key::Escape, composing: false, held: false, made: 301 });
     h.summon();
     h.front(FOLDER);
     h.shown(8, 190);

@@ -475,9 +475,9 @@ pub struct Session {
     offered: Option<Copied>,
     /// The window in front at summon and which of its rows a frame displayed, until the next hide.
     front: FrontRows,
-    /// The last press outside a confirm step, `(made, front generation)`: spent by its release, by a hide and by
-    /// any change of the front rows.
-    last_press: Option<(u32, u64)>,
+    /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
+    /// change of the front rows.
+    last_press: Option<u32>,
 }
 
 /// The front window's rows: a new `generation` for every change of them, and per row (bit 0 copy path, bit 1 open in
@@ -736,7 +736,7 @@ impl Session {
             // A new click begins.
             Event::Pressed { made, .. } => {
                 self.swallow_release = false;
-                self.last_press = Some((made, self.front.generation));
+                self.last_press = Some(made);
             }
             Event::Released { .. } => self.last_press = None,
             Event::StepShown { .. } => {}
@@ -765,9 +765,8 @@ impl Session {
             }
             Event::RowClicked(_) if std::mem::take(&mut self.swallow_release) => self.last_press = None,
             Event::RowClicked(n) => {
-                // The press this release ends, if it was made against the rows that show now.
-                let generation = self.front.generation;
-                let made = self.last_press.take().filter(|p| p.1 == generation).map(|p| p.0);
+                // The press this release ends; any change of the rows since cleared it.
+                let made = self.last_press.take();
                 if self.visible && n < self.view.pick_count() && self.may_open(n, made) {
                     self.view.selected = Some(n);
                     self.open(now_ms, n, &mut out);
