@@ -2115,29 +2115,31 @@ mod history_actions {
                 );
                 std::thread::sleep(Duration::from_millis(600));
             }
-            let m = moments(&l);
-            assert_eq!(m.len(), 5, "one paste moment per take: {m:?}");
-            for (moment, at) in &m {
-                assert!(moment == "Send" && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
-            }
             // Each take is paired with its watch by the monotonic order of write, decision, keys and the next write.
             // The floor: the rival opens no earlier than 60 ms after it hears the change and holds 100 ms, so a paste
-            // that waited for it is decided no earlier than about 160 ms after the write's close; 157 ms from the
-            // watch's zero (taken on the clipboard thread just after the close, before the take returns and its
-            // moment's zero is stamped after the store's flush) leaves 3 ms and is the old 150 at an ordinary flush.
+            // that waited for it is decided no earlier than about 160 ms after the write's close. 157 ms counts from
+            // the watch's zero, taken on the clipboard thread after the close and before the take returns (the
+            // moment's zero is stamped after the store's flush); nothing bounds how long after the close, so the 3 ms
+            // left is nominal. It is the old 150 at an ordinary flush.
             // The decision's reading is taken after the polling loop ended, so it bounds the decision from above.
-            // On top of it: the spawned rival (by process id) held at least 95 ms, beginning before the keys' stamp;
-            // the stamp is strictly later than the last look that saw each holder that began before it, and earlier
-            // than the watch's last look. A release lies between a hold's last look and the next look, about 0.5 ms
-            // later unless the watcher was delayed. Not compared: a hold shorter than a look, and a holder that opens
-            // between the stamp and the keys' injection. The rival's hold is matched by process and length, not
-            // proven to answer this write.
+            // On top of it: the spawned rival (by process id) held exactly once in the watch, at least 95 ms, and that
+            // hold's last look is earlier than both the decision's reading and the keys' stamp. Two holds by it fail:
+            // the trace cannot say which one answered this write. The stamp is strictly later than the last look that
+            // saw each holder that began before it, and earlier than the watch's last look. A release lies between a
+            // hold's last look and the next look, about 0.5 ms later unless the watcher was delayed. Not compared: a
+            // hold shorter than a look, and a holder that opens between the stamp and the keys' injection. The rival's
+            // one hold is matched by process and length, not proven to answer this write.
             let rival = _rival.0.id();
             assert!(
                 wait_until(WAIT, || trace(&l).is_ok_and(|t| t.watches.len() >= 5 && t.decided.len() >= 5 && t.sent.len() >= 5)),
                 "a watch, a decision and a keys line per take: {:?}",
                 trace(&l).err()
             );
+            let m = moments(&l);
+            assert_eq!(m.len(), 5, "one paste moment per take: {m:?}");
+            for (moment, at) in &m {
+                assert!(moment == "Send" && *at < 280.0, "sent once the rival let go, before the cap: {m:?}");
+            }
             let Trace { watches, decided, sent } = trace(&l).unwrap_or_else(|e| panic!("the takes' trace: {e}"));
             assert_eq!((watches.len(), decided.len(), sent.len()), (5, 5, 5), "one watch, one decision and one keys line per take");
             for (k, w) in watches.iter().enumerate() {
@@ -2147,9 +2149,16 @@ mod history_actions {
                 let (decision, at) = ((decided[k] - w.zero) * 1000.0, (sent[k] - w.zero) * 1000.0);
                 assert!(decision >= 157.0, "take {k}: decided at +{decision:.3} ms after the write's close; moments {m:?}");
                 assert!(at < w.last_look, "take {k}: the keys at +{at:.3} ms went after the watch's last look at +{:.3} ms", w.last_look);
+                let theirs: Vec<_> = w.holds.iter().filter(|(pid, ..)| *pid == rival).collect();
                 assert!(
-                    w.holds.iter().any(|(pid, a, b)| *pid == rival && *a < at && b - a >= 95.0 && at > *b),
-                    "take {k}: the rival (pid {rival}) held at least 95 ms, ending before the keys at +{at:.3} ms: {:?}; moments {m:?}",
+                    theirs.len() <= 1,
+                    "take {k}: the rival (pid {rival}) held {} times in this watch, so the trace cannot say which hold answered this write: {:?}; moments {m:?}",
+                    theirs.len(),
+                    w.holds
+                );
+                assert!(
+                    theirs.iter().any(|(_, a, b)| *a < at && b - a >= 95.0 && *b < decision && at > *b),
+                    "take {k}: the rival (pid {rival}) held at least 95 ms, ending before the decision at +{decision:.3} ms and the keys at +{at:.3} ms: {:?}; moments {m:?}",
                     w.holds
                 );
                 for (pid, a, b) in w.holds.iter().filter(|(_, a, _)| *a < at) {
