@@ -2178,6 +2178,42 @@ pub fn ftchain(dirs: &[&Path]) {
     }
 }
 
+/// The processes whose program file lies under `dir` (compared without case, on the long spelling of `dir`).
+pub fn processes_under(dir: &Path) -> Vec<u32> {
+    use ft_launcher_win::windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let long = std::fs::canonicalize(dir).map(|d| d.display().to_string()).unwrap_or_else(|_| dir.display().to_string());
+    let prefix = format!("{}\\", long.strip_prefix(r"\\?\").unwrap_or(&long).trim_end_matches('\\')).to_lowercase();
+    let mut pids = Vec::new();
+    // SAFETY: a process snapshot read with a sized entry, closed once.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return pids };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            pids.push(e.th32ProcessID);
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids.retain(|&pid| pid != 0 && image_of(pid).is_some_and(|p| p.display().to_string().to_lowercase().starts_with(&prefix)));
+    pids
+}
+
+/// Ends process `pid` and waits up to `within` until it has.
+pub fn end_process(pid: u32, within: Duration) {
+    use ft_launcher_win::windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    // SAFETY: a handle with the two rights used, closed once.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = WaitForSingleObject(h, within.as_millis() as u32);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
 /// Whether a copy named `ftchain.exe` in one of `dirs` ever ran: the file it leaves stays after it ended.
 pub fn ftchain_ran(dirs: &[&Path]) -> bool {
     dirs.iter().any(|d| d.join("ftchain.ran").exists())

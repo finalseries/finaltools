@@ -4226,12 +4226,34 @@ mod front_and_files {
         l.wait_hidden("the action hides the window");
     }
 
-    /// Closes the helper windows a test started, when it ends, pass or fail.
-    struct Targets;
+    /// The helpers a test started from its own folder, ended when it ends, pass or fail. Made right after the test's
+    /// `Setup`, so it drops before the folder is removed: their windows are closed and the processes waited for, at
+    /// most 5 s; one still running then (the test's own copy of the probe) is ended and waited for 2 s more.
+    struct Targets(PathBuf);
+
+    impl Targets {
+        fn of(setup: &Setup) -> Targets {
+            Targets(setup.root.0.clone())
+        }
+    }
 
     impl Drop for Targets {
         fn drop(&mut self) {
-            close_targets();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                close_targets();
+                let left = processes_under(&self.0);
+                if left.is_empty() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    for pid in left {
+                        end_process(pid, Duration::from_secs(2));
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 
@@ -4256,8 +4278,8 @@ mod front_and_files {
     fn k17_attached_folder_opens_the_custom_terminal_in_it() {
         let _one = serial();
         let _clip = Clipboard::save();
-        let _targets = Targets;
         let mut setup = Setup::new("k17-custom");
+        let _targets = Targets::of(&setup);
         helper(&mut setup);
         let folder = setup.root.dir("工程 A&B");
         let l = start(&setup);
@@ -4277,7 +4299,8 @@ mod front_and_files {
     /// K-17: each preset is looked for in its places; the first one installed is asked to start in the folder (the
     /// test build records it and starts nothing). Command Prompt is always there, so the system default always
     /// starts: the first of the three presets before it that was installed. Then the custom line `wt -d {path}`: its
-    /// bare name finds the same app execution alias the Windows Terminal preset found.
+    /// bare name finds the same app execution alias the Windows Terminal preset found. This assumes no other `wt.exe`
+    /// lies earlier on `PATH` than the alias's folder.
     #[test]
     fn k17_each_preset_is_found_and_asked_to_start_in_the_folder() {
         let _one = serial();
@@ -4436,8 +4459,8 @@ mod front_and_files {
     fn k26_a_chained_name_in_the_folder_starts_nothing_else() {
         let _one = serial();
         let _clip = Clipboard::save();
-        let _targets = Targets;
         let mut setup = Setup::new("k26");
+        let _targets = Targets::of(&setup);
         helper(&mut setup);
         let folders = [setup.root.dir("a & ftchain"), setup.root.dir("a&ftchain")];
         let l = start(&setup);
