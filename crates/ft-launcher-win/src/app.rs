@@ -30,7 +30,7 @@ use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput,
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
-    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Power, Section, Session, Spot, Status, SummonGate, WindowItem,
+    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Power, Rgb, Section, Session, Spot, Status, SummonGate, Tool, WindowItem,
 };
 use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
@@ -60,6 +60,9 @@ use crate::dialogs::{ask_alias, ask_clear, modal_open, ours, pick_path, text_of,
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
+use crate::info;
+use crate::picker;
+use crate::tool::Started;
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
 use crate::live::{
@@ -261,6 +264,9 @@ struct App {
     pending_take: Option<u64>,
     /// The window the focus was handed back to at the history's last hide: where a paste goes (REQ-280, REQ-287).
     handed: Option<HWND>,
+    /// A left press landed in the history since it showed: only then does a double-click there take a row (03's
+    /// entry to the history, the operator's (S)).
+    history_pressed: bool,
     notice: String,
     detach_input_method: bool,
     #[cfg(feature = "desktop-tests")]
@@ -490,6 +496,7 @@ pub fn run(opts: Options) -> i32 {
         take_ticket: 0,
         pending_take: None,
         handed: None,
+        history_pressed: false,
         notice: String::new(),
         detach_input_method: detach,
         #[cfg(feature = "desktop-tests")]
@@ -528,6 +535,10 @@ pub fn run(opts: Options) -> i32 {
             }
             // Outcomes and settings whose announcement could not be posted arrive with the next message.
             guarded("mailboxes", drain_mailboxes);
+            // 03's window info takes its own keys first; anything not for it goes on as before.
+            if guarded("window info keys", || info::pre_translate(&msg)).unwrap_or(false) {
+                continue;
+            }
             if guarded("key handling", || pre_translate(&msg)).unwrap_or(false) {
                 continue;
             }
@@ -535,6 +546,11 @@ pub fn run(opts: Options) -> i32 {
             DispatchMessageW(&msg);
         }
     }
+    // 03's tools end with the loop, giving nothing back; a pick's ticket ends with the session.
+    guarded("tools at exit", || {
+        picker::finish_exit();
+        info::close_exit();
+    });
     // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
     // engine. Copy path is refused from here on; a copy already handed to the engine is waited for, at most
     // `EXIT_WAIT`, and one still in flight then keeps the engine until the process ends.
@@ -607,6 +623,9 @@ impl System for Desk {
     }
     fn start(&self, s: &ft_actions_win::Start) -> ActionOutcome {
         ft_actions_win::Shell.start(s)
+    }
+    fn snip(&self) -> ActionOutcome {
+        ft_actions_win::Shell.snip()
     }
 }
 
@@ -1404,26 +1423,10 @@ fn apply(effect: Effect) {
             }) else {
                 return;
             };
-            #[cfg(feature = "desktop-tests")]
-            let direct = with(|a| a.direct_seen.clone());
+            let seen = seen_reporter(hwnd);
             let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
                 let _apartment = Apartment::enter();
-                #[cfg(feature = "desktop-tests")]
-                let seen = move |s: ft_actions_win::Seen| {
-                    use std::sync::atomic::Ordering;
-                    if let Some(d) = &direct {
-                        match s {
-                            ft_actions_win::Seen::OpenFailed => {
-                                d.opens_failed.fetch_add(1, Ordering::SeqCst);
-                            }
-                            ft_actions_win::Seen::Owner(ok) => d.owner.store(if ok { 2 } else { 1 }, Ordering::SeqCst),
-                        }
-                    }
-                    let _ = post_to(hwnd, WM_TEST_SEEN);
-                };
-                #[cfg(not(feature = "desktop-tests"))]
-                let seen = |_: ft_actions_win::Seen| {};
-                let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &seen };
+                let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &*seen };
                 // Sign out, restart and shut down wait for the data on this thread; the window thread never waits.
                 let outcome = run_action(&action, &run, || flusher.flush(FLUSH_WITHIN));
                 // Queued first, then announced; a lost announcement is made up by the next message.
@@ -1465,9 +1468,15 @@ fn apply(effect: Effect) {
             }
             after_modal();
         }
+        Effect::Tool { ticket, tool } => run_tool(ticket, tool),
         // An action's notice names its target, which the log never holds.
         Effect::Notify(n @ Notice::ActionFailed { .. }) => {
             log("notice: an action failed");
+            place_notice(&notice_text(&n));
+        }
+        // A picked colour is read from the user's screen: the log never holds it.
+        Effect::Notify(n @ Notice::ColorCopied(_)) => {
+            log("notice: a colour copied");
             place_notice(&notice_text(&n));
         }
         Effect::Notify(n) => show_notice(&notice_text(&n)),
@@ -1486,6 +1495,157 @@ fn apply(effect: Effect) {
         Effect::SaveUserData => {
             with(|a| a.store.save_user_data(a.session.user()));
         }
+    }
+}
+
+/// What a direct clipboard write saw, for a test build's state file; a normal build drops it.
+fn seen_reporter(hwnd: isize) -> Box<dyn Fn(ft_actions_win::Seen) + Send + Sync> {
+    #[cfg(feature = "desktop-tests")]
+    {
+        let direct = with(|a| a.direct_seen.clone());
+        Box::new(move |s: ft_actions_win::Seen| {
+            use std::sync::atomic::Ordering;
+            if let Some(d) = &direct {
+                match s {
+                    ft_actions_win::Seen::OpenFailed => {
+                        d.opens_failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ft_actions_win::Seen::Owner(ok) => d.owner.store(if ok { 2 } else { 1 }, Ordering::SeqCst),
+                }
+            }
+            let _ = post_to(hwnd, WM_TEST_SEEN);
+        })
+    }
+    #[cfg(not(feature = "desktop-tests"))]
+    {
+        let _ = hwnd;
+        Box::new(|_| {})
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- tools
+
+/// 03's tools that are windows of the launcher (REQ-334, REQ-335, REQ-337). Each opens inside the run's own message,
+/// while the launcher still shows, and lets it hide only once its own window has the foreground.
+fn run_tool(ticket: u64, tool: Tool) {
+    let h = handles();
+    let (origin, showing) = with(|a| (a.surface.origin(), a.showings)).unwrap_or((None, 0));
+    match tool {
+        // REQ-335: the history hotkey's switch. A refusal by the summon gate is silent (02's CW-14).
+        Tool::ClipboardHistory => {
+            on_hotkey(HISTORY_HOTKEY_ID);
+            let shown = with(|a| a.surface.shown() == Some(Mode::History)).unwrap_or(false);
+            action_finished(ticket, if shown { ActionOutcome::Done } else { ActionOutcome::Cancelled });
+        }
+        // REQ-334: the facts are read before anything shows; the start's answer completes the ticket.
+        Tool::WindowInfo => {
+            let look = with(info_look).flatten();
+            let started = match (info::read(origin), look) {
+                (Err(f), _) => Started::Failed(f),
+                (Ok(_), None) => Started::Failed(Failure::Refused),
+                (Ok(facts), Some(look)) => info::start(&facts, origin, h.hwnd, look, || tool_opened(showing, false)),
+            };
+            log(&format!("window info: {started:?}"));
+            match started {
+                Started::Up => action_finished(ticket, ActionOutcome::Done),
+                other => tool_not_started(ticket, other),
+            }
+        }
+        // REQ-337: once up, the pick owns its ticket until it ends.
+        Tool::ColorPicker => {
+            // SAFETY: plain queries: the time of the run's own input, and the system's double-click time.
+            let guard_until = unsafe { (GetMessageTime() as u32).wrapping_add(GetDoubleClickTime()) };
+            let started = picker::start(ticket, origin, h.hwnd, guard_until, picker_done, || tool_opened(showing, true));
+            log(&format!("picker: {started:?}"));
+            if started != Started::Up {
+                tool_not_started(ticket, started);
+            }
+        }
+    }
+}
+
+/// Where window info goes: on the launcher's place, at its width, in its palette.
+fn info_look(a: &mut App) -> Option<info::Look> {
+    let p = a.session.placement()?;
+    Some(info::Look { palette: a.palette, dpi: p.dpi.0, x: p.x, y: p.y, width: p.width, bottom: p.y + p.max_height })
+}
+
+/// A tool's window has the foreground and the focus: the launcher hides without handing the foreground on, unless
+/// a new showing began since the run (it cannot, inside the run's message; the check says so). For the pick, a
+/// notice showing now ends first, as its own timeout ends it.
+fn tool_opened(showing: u64, end_notice: bool) {
+    if with(|a| a.showings == showing) != Some(true) {
+        return;
+    }
+    let notice = handles().notice;
+    // SAFETY: a plain query on our own window.
+    if end_notice && unsafe { IsWindowVisible(notice).as_bool() } {
+        hide_notice(notice);
+    }
+    dispatch(Event::ToolOpened { hand_back: false });
+}
+
+/// A tool that did not open: a failure hands the foreground back with the launcher's hide, if it still shows, and
+/// gives its notice; a user who went elsewhere keeps the foreground where they put it, and nothing is said.
+fn tool_not_started(ticket: u64, started: Started) {
+    match started {
+        Started::Up => {}
+        Started::Failed(f) => {
+            dispatch(Event::ToolOpened { hand_back: true });
+            action_finished(ticket, ActionOutcome::Failed(f));
+        }
+        Started::WentElsewhere => {
+            dispatch(Event::ToolOpened { hand_back: false });
+            action_finished(ticket, ActionOutcome::Cancelled);
+        }
+    }
+}
+
+/// How a pick ended, from its window procedure. A picked colour is copied on an action thread; every cancel
+/// completes the ticket through the mailbox; exit completes nothing.
+fn picker_done(ticket: u64, origin: Option<HWND>, why: picker::Why) {
+    match why {
+        picker::Why::Picked(c) => copy_colour(ticket, origin, c),
+        picker::Why::Exit => {}
+        _ => {
+            let hwnd = handles().hwnd.0 as isize;
+            if let Some(mailbox) = with(|a| a.acted.clone()) {
+                if !mailbox.deliver(hwnd, WM_ACTED, ticket, ActionOutcome::Cancelled) {
+                    log("pick outcome queued; its message could not be posted");
+                }
+            }
+        }
+    }
+}
+
+/// The picked colour onto the clipboard, as copy path writes (03's REQ-331, SAFE-305): one deadline from the pick,
+/// in the showing it ended in. A failure gives the foreground to the window in front at summon when nothing was
+/// shown since, as for every failed action.
+fn copy_colour(ticket: u64, origin: Option<HWND>, c: Rgb) {
+    let hwnd = handles().hwnd.0 as isize;
+    let deadline = Instant::now() + RUN_WITHIN;
+    let Some((mailbox, system, engine, started)) = with(|a| {
+        if let Some(window) = origin {
+            a.running.insert(ticket, Summoner { window, showings: a.showings });
+        }
+        (a.acted.clone(), a.system.clone(), a.engine_slot.clone(), a.showings)
+    }) else {
+        return;
+    };
+    let seen = seen_reporter(hwnd);
+    let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
+        let _apartment = Apartment::enter();
+        let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &*seen };
+        let outcome = match guarded("colour copy", || run.copy_text(&c.hex())).unwrap_or(ActionOutcome::Failed(Failure::Refused)) {
+            ActionOutcome::Done => ActionOutcome::Picked(c),
+            other => other,
+        };
+        if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
+            log("pick outcome queued; its message could not be posted");
+        }
+    });
+    if spawned.is_err() {
+        action_finished(ticket, ActionOutcome::Failed(Failure::Refused));
     }
 }
 
@@ -1728,6 +1888,8 @@ fn apply_history(effect: clip::Effect) {
         clip::Effect::Show { placement, .. } => {
             // A take of an earlier showing that is still unanswered is no longer this window's (REQ-282).
             with(|a| a.pending_take = None);
+            // A press before this showing was not in the history: its double-click takes nothing.
+            with(|a| a.history_pressed = false);
             surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
             with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
             set_text("");
@@ -2085,6 +2247,8 @@ fn pre_translate_history(msg: &MSG) -> bool {
         (WM_KEYDOWN, VK_DOWN) => Some(clip::Key::Down),
         (WM_KEYDOWN, VK_ESCAPE) => Some(clip::Key::Escape),
         (WM_KEYDOWN, VK_TAB) => Some(clip::Key::Tab),
+        // A held Enter's repeat never takes, as from the launcher's entry (03); during a composition it goes on.
+        (WM_KEYDOWN | WM_SYSKEYDOWN, VK_RETURN) if held(msg.lParam) && !composing(h.edit) => return true,
         (WM_KEYDOWN | WM_SYSKEYDOWN, VK_RETURN) => Some(clip::Key::Enter),
         (WM_KEYDOWN, VK_APPS) => Some(clip::Key::Apps),
         (WM_SYSKEYDOWN, VK_F10) => Some(clip::Key::F10),
@@ -2294,6 +2458,7 @@ fn notice_text(n: &Notice) -> String {
             n.row().display
         ),
         Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
+        Notice::ColorCopied(c) => format!("已复制颜色值 {}", c.hex()),
     }
 }
 
@@ -2328,7 +2493,8 @@ fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
         Failure::ClipboardEmptied => "复制路径没有完成，剪贴板已被清空。".to_string(),
         Failure::ClipboardLate => "复制路径没有及时完成，剪贴板可能稍后改变。".to_string(),
         Failure::TooLate => format!("没有执行「{name}」：已超时或已重新呼出。"),
-        Failure::Refused => format!("无法{name}：系统拒绝了这个操作。"),
+        // The last three belong to the tools; a file action never fails with them.
+        Failure::Refused | Failure::NoWindow | Failure::Disabled | Failure::NoFocus => format!("无法{name}：系统拒绝了这个操作。"),
         Failure::Unsaved | Failure::DevelopmentBuild => format!("无法执行「{name}」。"),
     }
 }
@@ -2363,6 +2529,9 @@ fn action_failed_text(action: &Action, failure: Failure) -> String {
 /// A named action's failure (REQ-307, REQ-313): the action and why.
 fn named_failed_text(n: Named, failure: Failure) -> String {
     let name = n.row().display;
+    if let Some(text) = tool_failed_text(n, failure) {
+        return text;
+    }
     match failure {
         Failure::Unsupported => format!("无法{name}：这台电脑不支持{name}。"),
         Failure::Unsaved => format!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。"),
@@ -2383,8 +2552,31 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
         | Failure::ClipboardBusy
         | Failure::ClipboardEmptied
         | Failure::ClipboardLate
-        | Failure::TooLate => format!("无法执行「{name}」：系统拒绝了这个操作。"),
+        | Failure::TooLate
+        | Failure::NoWindow
+        | Failure::Disabled
+        | Failure::NoFocus => format!("无法执行「{name}」：系统拒绝了这个操作。"),
     }
+}
+
+/// A tool's own failures (03's REQ-307, REQ-334, REQ-336, REQ-337); `None` for the ones it shares with every named
+/// action. The colour's copy fails as copy path's does, said for the colour.
+fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
+    let name = n.row().display;
+    Some(match (n, failure) {
+        (Named::Screenshot, Failure::NotInstalled) => "无法截图：系统截图工具不可用。".to_string(),
+        (Named::Screenshot, Failure::Disabled) => "无法截图：系统截图工具已被策略禁用。".to_string(),
+        (Named::WindowInfo, Failure::NoWindow) => "无法显示窗口信息：呼出输入窗之前没有窗口在前台，或那个窗口已关闭。".to_string(),
+        (Named::ColorPicker, Failure::Unsupported) => "无法取色：无法确定屏幕的实际像素位置。".to_string(),
+        (Named::ColorPicker, Failure::ClipboardBusy) => "剪贴板被其他程序占用，没有复制颜色值。".to_string(),
+        (Named::ColorPicker, Failure::ClipboardEmptied) => "复制颜色值没有完成，剪贴板已被清空。".to_string(),
+        (Named::ColorPicker, Failure::ClipboardLate) => "复制颜色值没有及时完成，剪贴板可能稍后改变。".to_string(),
+        (Named::ColorPicker, Failure::TooLate) => "没有复制颜色值：已超时或已重新呼出。".to_string(),
+        (Named::WindowInfo | Named::ColorPicker, Failure::NoFocus) => {
+            format!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。")
+        }
+        _ => return None,
+    })
 }
 
 /// A user's text in a notice: its first 60 characters, and an ellipsis when it is longer.
@@ -3036,8 +3228,11 @@ fn on_hotkey(id: i32) {
         log("hotkey: no monitor is known; the window is not shown");
         return;
     }
+    // 03: an allowed summon ends a tool; its window goes once the launcher or the history took the foreground.
+    let ending = if allowed { (picker::take_for_summon(), info::take_for_summon()) } else { (None, None) };
     surface_step(surface::Event::Hotkey { mode, focused, allowed }, Some(at));
     surface_step(surface::Event::StepEnded, Some(at));
+    drop(ending);
 }
 
 /// The visible result line under a point of the client area.
@@ -3202,8 +3397,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let pointer = Monitors::pointer_now();
             match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
                 Some(at) => {
+                    let ending = (picker::take_for_summon(), info::take_for_summon());
                     surface_step(surface::Event::Summon { mode: Mode::Launcher }, Some(at));
                     surface_step(surface::Event::StepEnded, Some(at));
+                    drop(ending);
                 }
                 None => log("second start: no monitor is known; the window is not shown"),
             }
@@ -3276,10 +3473,16 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             history_window_menu();
             Some(LRESULT(0))
         }
-        // A double click on a row takes it as Enter does (REQ-276).
+        WM_LBUTTONDOWN if history_shown() => {
+            with(|a| a.history_pressed = true);
+            None
+        }
+        // A double click on a row takes it as Enter does (REQ-276), when its first press was in the history.
         WM_LBUTTONDBLCLK if history_shown() => {
-            if let Some(r) = history_row_at(lp) {
-                history_dispatch(clip::Event::RowDoubleClicked(r));
+            if with(|a| std::mem::take(&mut a.history_pressed)).unwrap_or(false) {
+                if let Some(r) = history_row_at(lp) {
+                    history_dispatch(clip::Event::RowDoubleClicked(r));
+                }
             }
             Some(LRESULT(0))
         }
@@ -3542,7 +3745,9 @@ fn place_notice(text: &str) {
         let height = rc.bottom + 2 * px(dpi, 12);
         let x = m.work.left + (m.work.width() - width) / 2;
         let y = m.work.bottom - height - px(dpi, 24);
-        let _ = SetWindowPos(h.notice, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // During a pick the notice goes right under the overlay: it never covers it or takes its clicks (03).
+        let after = picker::overlay().unwrap_or(HWND_TOPMOST);
+        let _ = SetWindowPos(h.notice, Some(after), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(Some(h.notice), None, true);
         SetTimer(Some(h.notice), NOTICE_TIMER, NOTICE_MS, None);
     }
@@ -3709,7 +3914,14 @@ fn write_test_state() {
                     let from = if custom { "custom" } else { "preset" };
                     format!("started\t{from}\t{exe}\t{dir}\t{}\n", args.join("\t"))
                 }
+                // A screenshot that would have started the snipping tool.
+                ft_actions_win::Handed::Snip => "snipped\n".to_string(),
             });
+        }
+        // 03's tools: window info's values while it is up, and the pick's phase.
+        out.push_str(&info::test_lines());
+        if let Some(phase) = picker::test_phase() {
+            out.push_str(&format!("picker\t{phase}\n"));
         }
         if let Some(c) = a.session.confirm() {
             let choice = match c.choice {
@@ -3956,6 +4168,42 @@ mod tests {
             assert_eq!(unique.len(), texts.len(), "{texts:?}");
             assert_eq!(action_failed_text(&Action::Named(r.action), Failure::Missing), texts[3], "missing reads as refused");
         }
+    }
+
+    /// 03's REQ-307 for the tools: each failure of its own has its own text, naming the tool, and the colour's
+    /// notice holds the value picked.
+    #[test]
+    fn each_tool_failure_has_its_own_text() {
+        let cases = [
+            (Named::Screenshot, Failure::NotInstalled),
+            (Named::Screenshot, Failure::Disabled),
+            (Named::WindowInfo, Failure::NoWindow),
+            (Named::WindowInfo, Failure::NoFocus),
+            (Named::ColorPicker, Failure::Unsupported),
+            (Named::ColorPicker, Failure::NoFocus),
+            (Named::ColorPicker, Failure::ClipboardBusy),
+            (Named::ColorPicker, Failure::ClipboardEmptied),
+            (Named::ColorPicker, Failure::ClipboardLate),
+            (Named::ColorPicker, Failure::TooLate),
+        ];
+        let texts: Vec<String> = cases.iter().map(|(n, f)| action_failed_text(&Action::Named(*n), *f)).collect();
+        let refused: Vec<String> = cases.iter().map(|(n, _)| action_failed_text(&Action::Named(*n), Failure::Refused)).collect();
+        for (((n, f), t), r) in cases.iter().zip(&texts).zip(&refused) {
+            assert_ne!(t, r, "{n:?} {f:?} has a text of its own");
+        }
+        let mut unique = texts.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), texts.len(), "{texts:?}");
+        for (t, n) in texts.iter().zip(cases.iter().map(|(n, _)| n)) {
+            let named = match n {
+                Named::Screenshot => "截图",
+                Named::WindowInfo => "窗口信息",
+                _ => "颜色值",
+            };
+            assert!(t.contains(named) || t.contains(n.row().display), "{t}");
+        }
+        assert_eq!(notice_text(&Notice::ColorCopied(Rgb(0x1E, 0x90, 0xFF))), "已复制颜色值 #1E90FF");
     }
 
     /// The confirm step says what will happen for each of the four that ask, and draws Cancel, then the action.

@@ -64,13 +64,14 @@ fn a_web_search_exposes_the_text_it_searches() {
     assert_eq!(queries, ["hello"; 3]);
 }
 
-/// REQ-306: a named action opens no window of its own, so the focus goes back to the window in front at summon.
+/// REQ-306: a named action opens no window of its own, so the focus goes back to the window in front at summon; only
+/// screenshot hands over to the system's snipping tool, a window of its own (REQ-336).
 #[test]
 fn named_actions_open_no_window() {
-    use ft_actions_core::registry::NAMED;
+    use ft_actions_core::registry::{Named, NAMED};
     for row in &NAMED {
         let a = Action::Named(row.action);
-        assert!(!a.opens_window(), "{:?}", row.action);
+        assert_eq!(a.opens_window(), row.action == Named::Screenshot, "{:?}", row.action);
         assert_eq!(a.display(), row.display, "the row shows the display name");
     }
 }

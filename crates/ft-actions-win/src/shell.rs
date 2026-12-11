@@ -293,6 +293,63 @@ pub(crate) fn select_in_explorer(path: &Path) -> Outcome {
     }
 }
 
+/// The system's snipping tool, asked for a rectangle capture (REQ-336), unless policy switches it off. Only the
+/// call's acceptance is known: the capture, and whether it reaches the clipboard, are the tool's. No `NOASYNC`: the
+/// flag is not for addresses (SHELLEXECUTEINFOW).
+#[cfg(not(feature = "desktop-tests"))]
+pub(crate) fn snip() -> Outcome {
+    use ft_actions_core::tools::{snip_failure, snip_policy_off};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    if snip_policy_off(policy(HKEY_CURRENT_USER), policy(HKEY_LOCAL_MACHINE)) {
+        return Outcome::Failed(Failure::Disabled);
+    }
+    let address = w!("ms-screenclip://capture/image?rectangle&user-agent=FinalTools");
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: address,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: every string the structure points at is static.
+    match unsafe { ShellExecuteExW(&mut sei) } {
+        Ok(()) => Outcome::Done,
+        Err(e) => {
+            // A failure from the system's last error comes back as HRESULT_FROM_WIN32; the shell's own code is in
+            // `hInstApp`, a value of 32 or less when the call failed.
+            let hr = e.code().0 as u32;
+            let last = (hr & 0xFFFF_0000 == 0x8007_0000).then_some(hr & 0xFFFF);
+            let inst = sei.hInstApp.0 as usize;
+            let inst = (inst <= 32).then_some(inst as u32);
+            Outcome::Failed(snip_failure(last, inst))
+        }
+    }
+}
+
+/// `DisableSnippingTool` under one root's policy key, if it is there as a number.
+#[cfg(not(feature = "desktop-tests"))]
+fn policy(root: windows::Win32::System::Registry::HKEY) -> Option<u32> {
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD};
+
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: the buffer is a u32 and `size` says so; the strings are static.
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            w!(r"SOFTWARE\Policies\Microsoft\TabletPC"),
+            w!("DisableSnippingTool"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    r.is_ok().then_some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

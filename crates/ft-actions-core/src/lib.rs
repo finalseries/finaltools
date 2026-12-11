@@ -13,6 +13,7 @@ pub mod registry;
 pub mod search;
 pub mod settings;
 pub mod terminal;
+pub mod tools;
 
 /// Whether `text` is one line (REQ-316, REQ-318, REQ-333): it holds none of LF, VT, FF, CR, NEL, LINE
 /// SEPARATOR and PARAGRAPH SEPARATOR.
