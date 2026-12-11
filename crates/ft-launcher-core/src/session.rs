@@ -10,7 +10,7 @@ pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome, Pow
 pub use ft_actions_core::settings::ActionSettings;
 pub use ft_common::summon::SummonGate;
 
-use ft_actions_core::content::{Attached, Context};
+use ft_actions_core::content::{Attached, Context, FileRef, FrontWindow, ItemKind};
 use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
@@ -50,6 +50,9 @@ pub enum Section {
     Recognized,
     /// One web search per enabled engine (03's REQ-301 section 3).
     WebSearch,
+    /// Copy path and open in terminal on the window in front at summon, below the pinned and recent areas, with no
+    /// header (03's REQ-303).
+    Front,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +112,7 @@ pub enum Status {
     NoMatch { loading: bool },
     /// Empty input, nothing pinned or recent (REQ-61).
     Guide { loading: bool },
-    /// Empty input, something attached, and no action takes it (03's REQ-302; files until PR 5).
+    /// Empty input, something attached, and no action takes it (03's REQ-302).
     NoActions,
 }
 
@@ -334,8 +337,15 @@ pub enum Event {
     /// Confirm step `step` ([`Session::confirm_unshown`]) is on the screen since `at`, on the message clock: input
     /// made before then was made against what showed before, and never chooses.
     StepShown { step: u64, at: u32 },
-    /// A left-button release while the confirm step shows; it replaces `RowClicked` then.
+    /// A left-button release while the confirm step shows, where it replaces `RowClicked`; outside the step, a
+    /// release on no row.
     Released { spot: Spot },
+    /// The window in front at summon, once known (03's REQ-303): `None` for none, or to take the rows of the showing
+    /// before away. Dropped while hidden.
+    Front(Option<FrontWindow>),
+    /// A drawn frame put `rows` ([`Session::front_unshown`]) of front generation `front` on the screen at `at`, on
+    /// the message clock: input made before then was made against what showed before, and never opens them.
+    FrontShown { front: u64, rows: u8, at: u32 },
     /// A click on pick `n`.
     RowClicked(usize),
     /// The item menu of pick `n`; an action has none.
@@ -463,6 +473,28 @@ pub struct Session {
     attached: Option<Attachment>,
     /// The copy given by [`Event::LastCopy`], for the one event after it.
     offered: Option<Copied>,
+    /// The window in front at summon and which of its rows a frame displayed, until the next hide.
+    front: FrontRows,
+    /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
+    /// change of the front rows.
+    last_press: Option<u32>,
+}
+
+/// The front window's rows: a new `generation` for every change of them, and per row (bit 0 copy path, bit 1 open in
+/// terminal) when a frame first displayed it in this generation, on the message clock.
+#[derive(Default)]
+struct FrontRows {
+    window: Option<FrontWindow>,
+    generation: u64,
+    shown_at: [Option<u32>; 2],
+}
+
+/// What a pick is, so a rebuild can find it again. A front row is the same pick whatever folder it carries.
+#[derive(PartialEq)]
+enum PickId {
+    Entry(EntryKey, Section),
+    Action(Action, Section),
+    Front(usize, Section),
 }
 
 /// The named actions a session can find, with their lookup names indexed once per process: they never change.
@@ -507,6 +539,8 @@ impl Session {
             attaches: true,
             attached: None,
             offered: None,
+            front: FrontRows::default(),
+            last_press: None,
         }
     }
 
@@ -556,6 +590,84 @@ impl Session {
         self.asking.as_ref().filter(|a| a.shown_at.is_none()).map(|a| a.step)
     }
 
+    /// The window in front at summon, once known, until the next hide (03's REQ-303).
+    pub fn front(&self) -> Option<&FrontWindow> {
+        self.front.window.as_ref()
+    }
+
+    /// Whether a frame displayed the front copy path row and the front terminal row in this generation.
+    pub fn front_shown(&self) -> [bool; 2] {
+        self.front.shown_at.map(|s| s.is_some())
+    }
+
+    /// The front rows on result lines `top .. top + lines` that no frame has displayed yet in this generation, as
+    /// `(generation, rows)`; `None` when there are none or the confirm step shows in their place. The window reports
+    /// them with [`Event::FrontShown`] once a drawn frame showing those lines is on the screen.
+    pub fn front_unshown(&self, lines: usize) -> Option<(u64, u8)> {
+        if self.asking.is_some() {
+            return None;
+        }
+        let v = &self.view;
+        let end = v.lines.len().min(v.top.saturating_add(lines));
+        let rows = v.lines.get(v.top..end).into_iter().flatten().fold(0u8, |rows, l| match *l {
+            Line::Action(j) => match self.front_row(&v.actions[j]) {
+                Some(b) if self.front.shown_at[b].is_none() => rows | (1 << b),
+                _ => rows,
+            },
+            _ => rows,
+        });
+        (rows != 0).then_some((self.front.generation, rows))
+    }
+
+    /// Which front row `a` is, when it was built from the window in front: with nothing attached, copy path and open
+    /// in terminal come from nothing else.
+    fn front_row(&self, a: &ActionRow) -> Option<usize> {
+        if self.attached.is_some() || self.front.window.is_none() {
+            return None;
+        }
+        match a.action {
+            Action::Content(ContentAction::CopyPath(_)) => Some(0),
+            Action::Content(ContentAction::OpenInTerminal(_)) => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Whether input made at `made` may open pick `n`: any pick but a front row; a front row only when a frame
+    /// displayed it and `made` is strictly after that moment on the wrapping message clock (an equal time cannot be
+    /// ordered, a zero or missing time is unknown).
+    fn may_open(&self, n: usize, made: Option<u32>) -> bool {
+        let Some(Pick::Action(a)) = self.view.pick(n) else { return true };
+        let Some(b) = self.front_row(a) else { return true };
+        match (self.front.shown_at[b], made) {
+            (Some(at), Some(made)) => made != 0 && made.wrapping_sub(at) as i32 > 0,
+            _ => false,
+        }
+    }
+
+    /// A new front window, or none: a new generation with no row displayed, and no press counts across it.
+    fn set_front(&mut self, window: Option<FrontWindow>) {
+        let generation = self.front.generation + 1;
+        self.front = FrontRows { window, generation, shown_at: [None; 2] };
+        self.last_press = None;
+    }
+
+    /// Something was attached or removed: the front rows left the view or came back, so they count as unshown until
+    /// a frame draws them again, in a new generation.
+    fn front_rows_moved(&mut self) {
+        let window = self.front.window.take();
+        self.set_front(window);
+    }
+
+    fn pick_id(&self, n: usize) -> Option<PickId> {
+        match self.view.pick(n)? {
+            Pick::Entry(r) => Some(PickId::Entry(r.entry.key.clone(), r.section)),
+            Pick::Action(a) => Some(match self.front_row(a) {
+                Some(b) => PickId::Front(b, a.section),
+                None => PickId::Action(a.action.clone(), a.section),
+            }),
+        }
+    }
+
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
@@ -596,6 +708,7 @@ impl Session {
             Event::Pasted(PastedPaths(paths)) => {
                 if self.visible && !paths.is_empty() {
                     self.attached = Some(Attachment::Files(paths));
+                    self.front_rows_moved();
                     self.refresh(&mut out);
                 }
             }
@@ -610,22 +723,51 @@ impl Session {
             }
             Event::Key { key, composing } => {
                 if self.visible && !composing {
-                    self.key(now_ms, key, &mut out);
+                    self.key_made(now_ms, key, None, &mut out);
                 }
             }
             // A held Enter opens nothing after its first press (03's REQ-311), and a held Backspace removes nothing
             // (the operator's item 5); the other keys repeat as before.
-            Event::KeyMade { key, composing, held, .. } => {
+            Event::KeyMade { key, composing, held, made } => {
                 if self.visible && !composing && !(held && matches!(key, Key::Enter | Key::Backspace)) {
-                    self.key(now_ms, key, &mut out);
+                    self.key_made(now_ms, key, Some(made), &mut out);
                 }
             }
             // A new click begins.
-            Event::Pressed { .. } => self.swallow_release = false,
-            Event::Released { .. } | Event::StepShown { .. } => {}
-            Event::RowClicked(_) if std::mem::take(&mut self.swallow_release) => {}
+            Event::Pressed { made, .. } => {
+                self.swallow_release = false;
+                self.last_press = Some(made);
+            }
+            Event::Released { .. } => self.last_press = None,
+            Event::StepShown { .. } => {}
+            Event::Front(window) => {
+                if self.visible || window.is_none() {
+                    let kept = self.view.selected.and_then(|n| self.pick_id(n));
+                    self.set_front(window);
+                    self.rebuild_view();
+                    if let Some(n) = kept.and_then(|id| (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(&id))) {
+                        self.view.selected = Some(n);
+                    }
+                    self.view.reveal(self.visible_lines());
+                    if self.visible {
+                        out.push(Effect::Redraw);
+                    }
+                }
+            }
+            Event::FrontShown { front, rows, at } => {
+                if front == self.front.generation {
+                    for (b, shown) in self.front.shown_at.iter_mut().enumerate() {
+                        if rows & (1 << b) != 0 && shown.is_none() {
+                            *shown = Some(at);
+                        }
+                    }
+                }
+            }
+            Event::RowClicked(_) if std::mem::take(&mut self.swallow_release) => self.last_press = None,
             Event::RowClicked(n) => {
-                if self.visible && n < self.view.pick_count() {
+                // The press this release ends; any change of the rows since cleared it.
+                let made = self.last_press.take();
+                if self.visible && n < self.view.pick_count() && self.may_open(n, made) {
                     self.view.selected = Some(n);
                     self.open(now_ms, n, &mut out);
                 }
@@ -800,6 +942,11 @@ impl Session {
     fn summon(&mut self, now: u64, at: PlaceInput, offered: Option<Copied>, out: &mut Vec<Effect>) {
         // A confirm step does not survive a summon (03's SAFE-301).
         self.end_step();
+        // Nor do the front rows of the showing before: the window reports this summon's front window.
+        if self.front.window.is_some() {
+            self.set_front(None);
+            self.rebuild_view();
+        }
         if self.visible {
             if let Some(placement) = self.placement {
                 out.push(Effect::Show { placement, text: self.text.clone() });
@@ -839,13 +986,20 @@ impl Session {
         self.hidden_at = Some(now);
         // 03's REQ-330: what was attached goes with the hide, whatever 01's input retention keeps, and so do the
         // actions built from it.
-        if self.attached.take().is_some() {
+        let had_front = self.front.window.is_some();
+        self.set_front(None);
+        if self.attached.take().is_some() || had_front {
             self.rebuild_view();
         }
         out.push(Effect::Hide { restore_previous });
     }
 
     fn key(&mut self, now: u64, key: Key, out: &mut Vec<Effect>) {
+        self.key_made(now, key, None, out);
+    }
+
+    /// A key made at `made` on the message clock, `None` when its time is unknown.
+    fn key_made(&mut self, now: u64, key: Key, made: Option<u32>, out: &mut Vec<Effect>) {
         match key {
             Key::Down | Key::Up => {
                 let n = self.view.pick_count();
@@ -857,7 +1011,7 @@ impl Session {
                 }
             }
             Key::Enter => {
-                if let Some(s) = self.view.selected {
+                if let Some(s) = self.view.selected.filter(|&s| self.may_open(s, made)) {
                     self.open(now, s, out);
                 }
             }
@@ -874,6 +1028,7 @@ impl Session {
             // 03's REQ-330: on an empty box it removes what is attached.
             Key::Backspace => {
                 if self.text.is_empty() && self.attached.take().is_some() {
+                    self.front_rows_moved();
                     self.refresh(out);
                 }
             }
@@ -884,7 +1039,7 @@ impl Session {
     fn row_query(&self, section: Section) -> Option<Box<str>> {
         match section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
-            Section::Pinned | Section::Recent | Section::Recognized | Section::WebSearch => None,
+            Section::Pinned | Section::Recent | Section::Recognized | Section::WebSearch | Section::Front => None,
         }
     }
 
@@ -1195,27 +1350,32 @@ impl Session {
     fn build_view(&mut self) -> View {
         let loading = !self.catalog.all_scanned();
         let mut view = View::default();
-        // What the content rules see of the attachment. Files carry no kind until PR 5 reads it: no action takes them.
+        // What the content rules see of the attachment: pasted items are of a kind not read yet (03's REQ-332).
+        let files = match &self.attached {
+            Some(Attachment::Files(paths)) => {
+                Some(Attached::Files(paths.iter().map(|p| FileRef { path: p.clone(), kind: ItemKind::Unknown }).collect()))
+            }
+            _ => None,
+        };
         let attached = match &self.attached {
             Some(Attachment::Text(a)) => Some(a),
-            Some(Attachment::Files(_)) | None => None,
+            Some(Attachment::Files(_)) => files.as_ref(),
+            None => None,
         };
-        let cx = Context { attached, typed: &self.text, window: None };
+        let cx = Context { attached, typed: &self.text, window: self.front.window.as_ref() };
         match Query::parse(&self.text) {
             Some(q) => {
                 let hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
                 // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
                 let on: Vec<Arc<NamedItem>> = self.named.iter().filter(|i| self.actions.enabled(i.action)).cloned().collect();
                 let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
-                // 03's REQ-302: with text attached, its content actions join the name search; nothing searches or
-                // recognizes the typed text.
-                let content = match attached.map(|_| offer(&cx, &self.actions)) {
-                    Some(Offer::Query { searched, .. }) => {
-                        let items = searched.into_iter().filter(runs).map(ContentItem::new).collect();
-                        search_content(&q, items, &mut self.matcher)
-                    }
-                    _ => Vec::new(),
+                // 03's REQ-302, REQ-303: the actions on what is attached, or else on the window in front, join the
+                // name search; with something attached nothing searches or recognizes the typed text.
+                let (searched, after) = match offer(&cx, &self.actions) {
+                    Offer::Query { searched, after } => (searched, after),
+                    Offer::Idle(_) | Offer::Attached(_) => (Vec::new(), Vec::new()),
                 };
+                let content = search_content(&q, searched.into_iter().map(ContentItem::new).collect(), &mut self.matcher);
                 for r in ranked(hits, named, content) {
                     match r {
                         Ranked::Entry(h) => {
@@ -1242,16 +1402,10 @@ impl Session {
                         }
                     }
                 }
-                // 03's REQ-301: the recognized actions, then the web searches. With nothing attached and no front
-                // window, nothing joins the name search.
-                if self.attached.is_none() {
-                    if let Offer::Query { searched, after } = offer(&cx, &self.actions) {
-                        debug_assert!(searched.is_empty());
-                        for c in after {
-                            view.lines.push(Line::Action(view.actions.len()));
-                            view.actions.push(ActionRow { action: Action::Content(c.clone()), section: section_of(&c), highlights: Vec::new(), matched: None });
-                        }
-                    }
+                // 03's REQ-301: the recognized actions, then the web searches, on the typed text.
+                for c in after {
+                    view.lines.push(Line::Action(view.actions.len()));
+                    view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }
                 if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::NoMatch { loading }));
@@ -1263,7 +1417,7 @@ impl Session {
                     Some(Offer::Attached(list)) => list,
                     _ => Vec::new(),
                 };
-                for c in list.into_iter().filter(runs) {
+                for c in list {
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }
@@ -1291,6 +1445,13 @@ impl Session {
                         }
                     }
                 }
+                // 03's REQ-303: the rows on the window in front, with no header.
+                if let Offer::Idle(list) = offer(&cx, &self.actions) {
+                    for c in list {
+                        view.lines.push(Line::Action(view.actions.len()));
+                        view.actions.push(ActionRow { action: Action::Content(c), section: Section::Front, highlights: Vec::new(), matched: None });
+                    }
+                }
                 if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::Guide { loading }));
                 }
@@ -1306,14 +1467,6 @@ fn section_of(c: &ContentAction) -> Section {
         Section::WebSearch
     } else {
         Section::Recognized
-    }
-}
-
-/// Whether this build runs a content action: copy path and open in terminal come with PR 5.
-fn runs(c: &ContentAction) -> bool {
-    match c {
-        ContentAction::OpenUrl(_) | ContentAction::GoToPath(_) | ContentAction::WebSearch(_) => true,
-        ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_) => false,
     }
 }
 
@@ -1407,6 +1560,8 @@ fn to_confirm(e: &Event) -> ToConfirm {
         Event::Key { .. } | Event::KeyMade { .. } | Event::Pressed { .. } | Event::Released { .. } | Event::StepShown { .. } => {
             ToConfirm::Acts
         }
+        // The rows behind the step change; the step stays.
+        Event::Front(_) | Event::FrontShown { .. } => ToConfirm::Keeps,
         Event::CatalogReady(_)
         | Event::UserItemsChecked(_)
         | Event::LaunchFinished { .. }

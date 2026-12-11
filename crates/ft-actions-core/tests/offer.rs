@@ -1,8 +1,8 @@
 //! Which content actions appear, and where (REQ-301 to REQ-303, REQ-309, REQ-323, REQ-331, REQ-332, K-06 to
 //! K-08, K-12, K-19, K-20, K-25).
 
-use ft_actions_core::content::{Attached, Context, FileKind, FileRef, FrontWindow, Rule, TextForm, WindowKind};
-use ft_actions_core::offer::{named_actions, offer, ContentAction, Offer};
+use ft_actions_core::content::{Attached, Context, FileKind, FileRef, FrontWindow, ItemKind, Rule, TextForm, Unread, WindowKind};
+use ft_actions_core::offer::{named_actions, offer, ContentAction, Offer, StartAt};
 use ft_actions_core::recognize::PathForm;
 use ft_actions_core::registry::{ContentKind, Named};
 use ft_actions_core::search::{Engine, SEARCH_TEXT_LIMIT};
@@ -23,8 +23,12 @@ fn view(action: &ContentAction) -> A {
         ContentAction::OpenUrl(a) => A::OpenUrl(a.address().into()),
         ContentAction::GoToPath(a) => A::GoToPath(a.text().into(), a.form()),
         ContentAction::WebSearch(a) => A::WebSearch { engine: a.engine().into(), url: a.url().into() },
-        ContentAction::CopyPath(a) => A::CopyPath(a.text().map(Into::into)),
-        ContentAction::OpenInTerminal(a) => A::OpenInTerminal(a.folder().map(Into::into)),
+        ContentAction::CopyPath(a) => A::CopyPath(a.text().ok().map(Into::into)),
+        ContentAction::OpenInTerminal(a) => A::OpenInTerminal(match a.at() {
+            Ok(StartAt::Folder(f)) => Some(f.clone()),
+            Ok(StartAt::Item(i)) => panic!("a known kind is offered its folder, not the item {}", i.len()),
+            Err(_) => None,
+        }),
     }
 }
 
@@ -60,15 +64,15 @@ fn cx<'a>(attached: Option<&'a Attached>, typed: &'a str, window: Option<&'a Fro
 }
 
 fn folder(path: &str) -> FileRef {
-    FileRef { path: path.into(), is_dir: true }
+    FileRef { path: path.into(), kind: ItemKind::Folder }
 }
 
 fn file(path: &str) -> FileRef {
-    FileRef { path: path.into(), is_dir: false }
+    FileRef { path: path.into(), kind: ItemKind::File }
 }
 
 fn explorer(folder: Option<&str>) -> FrontWindow {
-    FrontWindow { program: "explorer.exe".into(), kind: WindowKind::FileManager { folder: folder.map(Into::into) } }
+    FrontWindow { program: "explorer.exe".into(), kind: WindowKind::FileManager { folder: folder.map(Into::into).ok_or(Unread::NoPath) } }
 }
 
 fn editor() -> FrontWindow {
@@ -381,4 +385,48 @@ fn content_actions_are_found_by_their_names() {
             assert!(names.iter().any(|n| n == name), "{display}: {name}");
         }
     }
+}
+
+fn unknown(path: &str) -> FileRef {
+    FileRef { path: path.into(), kind: ItemKind::Unknown }
+}
+
+/// Spec 2.2: an item whose kind is not read yet satisfies "any" and neither "files" nor "folders".
+#[test]
+fn unknown_items_satisfy_any_only() {
+    let files = Attached::Files(vec![unknown(r"D:\x")]);
+    let c = cx(Some(&files), "", None);
+    let rule = |kind| Rule::Files { count: 1..=1, kind, extensions: &[] };
+    assert!(rule(FileKind::Any).holds(&c));
+    assert!(!rule(FileKind::Files).holds(&c));
+    assert!(!rule(FileKind::Folders).holds(&c));
+}
+
+/// The launcher attaches pasted or copied items without reading their kind: the terminal starts at the item,
+/// whose kind is read when it runs.
+#[test]
+fn req_332_unknown_item_offers_terminal_on_the_item() {
+    let files = Attached::Files(vec![unknown(r"D:\工程 A&B")]);
+    let Offer::Attached(list) = offer(&cx(Some(&files), "", None), &ActionSettings::default()) else { panic!("attached") };
+    let [ContentAction::CopyPath(copy), ContentAction::OpenInTerminal(term)] = list.as_slice() else { panic!("{list:?}") };
+    assert_eq!(copy.text(), Ok(r"D:\工程 A&B"));
+    assert_eq!(term.at(), Ok(&StartAt::Item(r"D:\工程 A&B".into())));
+}
+
+#[test]
+fn req_332_two_items_offer_copy_path_only() {
+    let files = Attached::Files(vec![unknown(r"D:\a.txt"), unknown(r"E:\b")]);
+    let Offer::Attached(list) = offer(&cx(Some(&files), "", None), &ActionSettings::default()) else { panic!("attached") };
+    let [ContentAction::CopyPath(copy)] = list.as_slice() else { panic!("{list:?}") };
+    assert_eq!(copy.text(), Ok("D:\\a.txt\r\nE:\\b"));
+}
+
+/// The terminal row carries the terminal setting it was offered with.
+#[test]
+fn req_332_the_terminal_row_carries_the_setting() {
+    let settings = ActionSettings::default();
+    let shown = explorer(Some(r"D:\资料"));
+    let Offer::Idle(list) = offer(&cx(None, "", Some(&shown)), &settings) else { panic!("idle") };
+    let Some(ContentAction::OpenInTerminal(term)) = list.get(1) else { panic!("{list:?}") };
+    assert_eq!(term.terminal(), &settings.terminal);
 }

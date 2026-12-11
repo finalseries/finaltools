@@ -334,21 +334,21 @@ fn pasted_files_replace_the_attachment() {
     h.ev(Event::Pasted(PastedPaths(vec![r"D:\工程 A&B".into(), r"D:\b.txt".into()])));
     let files = h.s.attachment().and_then(|a| a.files()).map(<[String]>::to_vec);
     assert_eq!(files, Some(vec![r"D:\工程 A&B".to_string(), r"D:\b.txt".to_string()]));
-    assert_eq!(h.s.view().lines, [Line::Status(Status::NoActions)]);
-    assert_eq!(h.s.view().selected, None);
+    assert_eq!(h.picks(), ["复制路径"]);
+    assert_eq!(h.s.view().selected, Some(0));
 }
 
-/// Attached files offer no action before PR 5: a status line with nothing typed, the names with text typed.
+/// One attached item offers copy path and open in terminal with nothing typed; typed text finds the names.
 #[test]
-fn attached_files_show_no_actions_before_pr5() {
+fn attached_files_offer_copy_path_and_terminal() {
     let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
     h.summon_with(None);
     h.ev(Event::Pasted(PastedPaths(vec![r"D:\a".into()])));
-    assert_eq!(h.s.view().lines, [Line::Status(Status::NoActions)]);
+    assert_eq!(h.picks(), ["复制路径", "在终端打开"]);
     h.type_text("readme");
     assert_eq!(h.picks(), ["readme.txt"]);
     h.type_text("复制路径");
-    assert_eq!(h.s.view().lines, [Line::Status(Status::NoMatch { loading: false })]);
+    assert_eq!(h.picks(), ["复制路径"]);
     h.type_text("");
     h.key(Key::Backspace);
     assert!(h.s.attachment().is_none());

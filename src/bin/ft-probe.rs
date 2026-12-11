@@ -24,7 +24,9 @@
 //! milliseconds are exact. With `FT_PROBE_LOG` set it logs each update, open, refusal and close there.
 //!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
-//! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds.
+//! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds. A copy named
+//! `ftchain.exe` (03's K-26 marker) writes no record; it leaves `ftchain.ran` beside itself instead, a file that stays
+//! after its window closed.
 #![windows_subsystem = "windows"]
 
 use ft_launcher_win::windows::core::{w, HSTRING, PCWSTR};
@@ -57,7 +59,10 @@ fn main() {
         };
         window(&title, x, y, Some(box_));
     } else {
-        if let Ok(record) = std::env::var("FT_PROBE_RECORD") {
+        let exe = std::env::current_exe().ok();
+        if let Some(marker) = exe.filter(|e| e.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ftchain.exe"))) {
+            let _ = std::fs::write(marker.with_extension("ran"), "ran\n");
+        } else if let Ok(record) = std::env::var("FT_PROBE_RECORD") {
             let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
             let _ = std::fs::write(record, format!("cwd\t{cwd}\nargs\t{}\n", args.join("\t")));
         }

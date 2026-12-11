@@ -3608,7 +3608,6 @@ mod attached_content {
 
     const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
     const BRING_IN_OFF: &str = r#"{ "v": 1, "data": { "bring_in_seconds": 0 } }"#;
-    const NO_ACTIONS: &str = "没有适用于附带内容的动作；输入名称可照常搜索";
 
     /// [`Setup::start_test_build`], then time for the clipboard thread to begin listening.
     fn start(setup: &Setup) -> Launcher {
@@ -4094,8 +4093,8 @@ mod attached_content {
         let files = AttachedLine { kind: "files".into(), count: 1, label: "资料".into(), age_ms: None };
         assert_eq!(s.attached, Some(files), "REQ-328: the chip");
         assert_eq!(s.text, "", "nothing pasted into the box");
-        assert!(s.actions.is_empty(), "no action before PR 5: {:?}", s.actions);
-        assert!(s.status.as_deref().is_some_and(|t| t.contains(NO_ACTIONS)), "the status line: {:?}", s.status);
+        assert_eq!(action_names(&s), ["复制路径", "在终端打开"], "REQ-331, REQ-332: the file actions");
+        assert_eq!(s.status, None, "no status line");
         let after = rect_of(l.edit());
         assert!(after.left > before.left, "the box moved right of the chip: {before:?} → {after:?}");
         type_text("ab");
@@ -4141,5 +4140,364 @@ mod attached_content {
         let s = summon_settled(&l);
         assert_eq!(s.text, "ab", "the typed text is kept");
         assert_eq!(s.attached, None, "the chip is not");
+    }
+}
+
+/// 03's file actions and the window in front (REQ-303, REQ-331 to REQ-333, SAFE-302, SAFE-305; K-17 to K-20, K-26).
+/// Run with `cargo test --features desktop-tests --test desktop -- --test-threads=1 front_and_files::`, only in a
+/// cleared slot. Terminal starts reach only the test's own probe copies (`Setup::helpers`); every other start is
+/// recorded and starts nothing. The three tests that write the clipboard save its text and put it back.
+mod front_and_files {
+    use super::*;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    use std::path::{Path, PathBuf};
+
+    const COPY: &str = "复制路径";
+    const TERMINAL: &str = "在终端打开";
+
+    /// A JSON string holding `s`.
+    fn json_text(s: &str) -> String {
+        let mut out = String::from('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// `actions.json` with bring-in off (a folder is attached only by a paste) and this terminal setting.
+    fn actions_json(terminal: &str, custom: &str) -> String {
+        format!(r#"{{ "v": 1, "data": {{ "bring_in_seconds": 0, "terminal": "{terminal}", "custom_command": {} }} }}"#, json_text(custom))
+    }
+
+    /// A path as the file system spells it, without the `\\?\` prefix.
+    fn plain(p: &Path) -> String {
+        let c = std::fs::canonicalize(p).unwrap().display().to_string();
+        c.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(c)
+    }
+
+    /// A copy of the probe as the custom terminal, the only file this test's starts may run.
+    fn helper(setup: &mut Setup) -> PathBuf {
+        let exe = setup.root.dir("helpers").join("term.exe");
+        probe_copy(&exe);
+        setup.helpers = vec![exe.clone()];
+        setup.write_actions_json(&actions_json("custom", &format!("\"{}\" {{path}}", plain(&exe))));
+        exe
+    }
+
+    /// [`Setup::start_test_build`], before any input, then time for the clipboard thread to begin listening.
+    fn start(setup: &Setup) -> Launcher {
+        let l = setup.start_test_build();
+        std::thread::sleep(Duration::from_millis(400));
+        l
+    }
+
+    fn action_names(s: &State) -> Vec<&str> {
+        s.actions.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    /// Summons the launcher and attaches `folder` with a paste of files (REQ-328).
+    fn attach(l: &Launcher, folder: &Path) -> State {
+        copy_files(&[&folder.display().to_string()]);
+        l.summon();
+        l.wait_shown("the launcher's view", |s| s.mode == "launcher");
+        chord(ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL, VIRTUAL_KEY(u16::from(b'V')));
+        l.wait_shown("the folder attached", |s| s.attached.as_ref().is_some_and(|a| a.kind == "files" && a.count == 1))
+    }
+
+    /// Moves the highlight to the action named `name` and presses Enter; returns once the window hid. At most one
+    /// Down per pick in the view and one more: a highlight that never gets there fails the test.
+    fn run_action(l: &Launcher, name: &str) {
+        let s = l.state();
+        let i = s.actions.iter().position(|a| a.name == name).unwrap_or_else(|| panic!("{name} in {:?}", s.actions));
+        let most = s.actions.len() + s.rows.len() + 1;
+        let mut downs = 0;
+        while l.state().pick != Some(("action".to_string(), i)) {
+            assert!(downs < most, "the highlight did not reach {name} after {downs} Down presses: {:?}", l.state().pick);
+            press(VK_DOWN);
+            downs += 1;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        press(VK_RETURN);
+        l.wait_hidden("the action hides the window");
+    }
+
+    /// The helpers a test started from its own folder, ended when it ends, pass or fail. Made right after the test's
+    /// `Setup`, so it drops before the folder is removed: their windows are closed and the processes waited for; at
+    /// 5 s, any still running whose program lies in the test's folder (checked on the handle it is ended and waited
+    /// through) is ended. The whole clean-up takes at most 7 s. What fails is said on stderr, naming no path.
+    struct Targets(PathBuf);
+
+    impl Targets {
+        fn of(setup: &Setup) -> Targets {
+            Targets(setup.root.0.clone())
+        }
+    }
+
+    impl Drop for Targets {
+        fn drop(&mut self) {
+            let started = Instant::now();
+            let (end_at, give_up) = (started + Duration::from_secs(5), started + Duration::from_secs(7));
+            loop {
+                close_targets();
+                let (left, unread) = match own_processes_under(&self.0) {
+                    Ok(found) => found,
+                    Err(what) => {
+                        eprintln!("helper clean-up failed: {what}; the test's helpers may still run");
+                        return;
+                    }
+                };
+                if unread > 0 {
+                    eprintln!("helper clean-up: the program of {unread} process(es) could not be read; they were left alone");
+                }
+                if left.is_empty() {
+                    return;
+                }
+                if Instant::now() >= end_at {
+                    for p in &left {
+                        if !p.end() {
+                            eprintln!("helper clean-up: ending one of the test's helpers failed");
+                        }
+                    }
+                    for p in &left {
+                        if !p.wait(give_up.saturating_duration_since(Instant::now())) {
+                            eprintln!("helper clean-up: one of the test's helpers had not ended within 7 s");
+                        }
+                    }
+                    return;
+                }
+                drop(left);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// What the helper wrote at its start: its start folder and its arguments.
+    fn helper_record(setup: &Setup) -> Option<(String, Vec<String>)> {
+        let text = record(setup)?;
+        let mut cwd = None;
+        let mut args = None;
+        for line in text.lines() {
+            match line.split_once('\t') {
+                Some(("cwd", v)) => cwd = Some(v.to_string()),
+                Some(("args", v)) => args = Some(v.split('\t').map(str::to_owned).collect()),
+                _ => {}
+            }
+        }
+        Some((cwd?, args?))
+    }
+
+    /// K-17: an attached folder whose name holds a space and `&` opens the custom terminal in it, with the folder
+    /// as its one argument.
+    #[test]
+    fn k17_attached_folder_opens_the_custom_terminal_in_it() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("k17-custom");
+        let _targets = Targets::of(&setup);
+        helper(&mut setup);
+        let folder = setup.root.dir("工程 A&B");
+        let l = start(&setup);
+        let _desk = Desk::new();
+        let s = attach(&l, &folder);
+        assert_eq!(action_names(&s), [COPY, TERMINAL], "REQ-331, REQ-332");
+        run_action(&l, TERMINAL);
+        assert!(wait_until(Duration::from_secs(5), || helper_record(&setup).is_some()), "K-17: the helper started");
+        let (cwd, args) = helper_record(&setup).unwrap();
+        assert!(same_path(Path::new(&cwd), &folder), "K-17: started in the folder: {cwd}");
+        assert_eq!(args, [folder.display().to_string()], "K-26: the folder is one argument");
+        let s = l.state();
+        assert!(s.started.is_empty(), "the helper was started, not recorded: {:?}", s.started);
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-17: each preset is looked for in its places; the first one installed is asked to start in the folder (the
+    /// test build records it and starts nothing). Command Prompt is always there, so the system default always
+    /// starts: the first of the three presets before it that was installed. Then the custom line `wt -d {path}`: its
+    /// bare name finds the same app execution alias the Windows Terminal preset found. This assumes no other `wt.exe`
+    /// lies earlier on `PATH` than the alias's folder.
+    #[test]
+    fn k17_each_preset_is_found_and_asked_to_start_in_the_folder() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut desk = None;
+        let mut wt_alias = None;
+        // What the first three presets started, in their order: the system default's choice is the first.
+        let mut installed: Vec<String> = Vec::new();
+        let presets: [(&str, &str, &[&str]); 5] = [
+            ("windows-terminal", "", &["wt.exe"]),
+            ("powershell", "", &["pwsh.exe", "powershell.exe"]),
+            ("command-prompt", "", &["cmd.exe"]),
+            ("system-default", "", &["wt.exe", "pwsh.exe", "powershell.exe", "cmd.exe"]),
+            ("custom", "wt -d {path}", &["wt.exe"]),
+        ];
+        for (terminal, custom, programs) in presets {
+            let setup = Setup::new(&format!("k17-{terminal}"));
+            setup.write_actions_json(&actions_json(terminal, custom));
+            let folder = setup.root.dir("工程 A&B");
+            let l = start(&setup);
+            if desk.is_none() {
+                desk = Some(Desk::new());
+            }
+            attach(&l, &folder);
+            run_action(&l, TERMINAL);
+            let found = wait_until(Duration::from_secs(5), || l.state().started.len() == 1 || l.notice_shown());
+            assert!(found, "{terminal}: a start was asked for, or a notice says why not");
+            let s = l.state();
+            let Some(start) = s.started.first() else {
+                assert_ne!(terminal, "command-prompt", "Command Prompt is always installed");
+                assert_ne!(terminal, "system-default", "the system default starts the first installed terminal");
+                assert!(terminal != "custom" || wt_alias.is_none(), "REQ-333: the bare name wt finds the alias the preset found");
+                println!("{terminal}: not installed here");
+                continue;
+            };
+            assert_eq!(s.started.len(), 1, "{terminal}: one start: {:?}", s.started);
+            assert_eq!(start.custom, terminal == "custom", "{terminal}: preset or custom");
+            let file = Path::new(&start.exe).file_name().unwrap().to_string_lossy().to_lowercase();
+            assert!(programs.contains(&file.as_str()), "{terminal}: {file} is one of {programs:?}");
+            assert!(Path::new(&start.exe).is_absolute(), "{terminal}: found in its place: {}", start.exe);
+            assert!(same_path(Path::new(&start.dir), &folder), "{terminal}: the start folder {}", start.dir);
+            let expected: &[&str] = if file == "wt.exe" { &["-d", "."] } else { &[] };
+            assert_eq!(start.args, expected, "{terminal}: the folder is in no argument");
+            assert!(!l.notice_shown(), "{terminal}: no failure");
+            match terminal {
+                "windows-terminal" => wt_alias = Some(start.exe.to_lowercase()),
+                "custom" => assert_eq!(Some(start.exe.to_lowercase()), wt_alias, "REQ-333: the same alias as the preset"),
+                "system-default" => {
+                    assert_eq!(installed.first(), Some(&start.exe.to_lowercase()), "REQ-332: the first installed terminal")
+                }
+                _ => {}
+            }
+            if matches!(terminal, "windows-terminal" | "powershell" | "command-prompt") {
+                installed.push(start.exe.to_lowercase());
+            }
+        }
+    }
+
+    /// K-18: copy path puts the folder on the clipboard exactly and into the history, with the source FinalTools.
+    #[test]
+    fn k18_copy_path_puts_the_folder_on_the_clipboard_and_in_the_history() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k18-engine");
+        setup.write_actions_json(&actions_json("system-default", ""));
+        let folder = setup.root.dir("资料 K18");
+        let l = start(&setup);
+        let _desk = Desk::new();
+        attach(&l, &folder);
+        run_action(&l, COPY);
+        let text = folder.display().to_string();
+        assert!(wait_until(Duration::from_secs(3), || clipboard_text().as_deref() == Some(text.as_str())), "K-18: {:?}", clipboard_text());
+        assert!(!l.notice_shown(), "no failure");
+        let s = l.history();
+        let row = s.hrows.iter().find(|r| r.text == text).unwrap_or_else(|| panic!("K-18: the copy in the history: {:?}", s.hrows));
+        assert!(row.source.contains("FinalTools"), "REQ-209: the source {:?}", row.source);
+        press(VK_ESCAPE);
+    }
+
+    /// K-18 without the engine (SAFE-305): the engine never starts, so copy path writes the clipboard itself. A
+    /// clipboard held by another program is waited for: the write is seen refused at least once, then lands within
+    /// the deadline, owned by the writer's own window.
+    #[test]
+    fn k18_copy_path_without_the_engine_writes_directly() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("k18-direct");
+        setup.engine_fail = true;
+        setup.write_actions_json(&actions_json("system-default", ""));
+        let folder = setup.root.dir("资料 直接");
+        let l = start(&setup);
+        let _desk = Desk::new();
+        let s = attach(&l, &folder);
+        assert_eq!(s.pick, Some(("action".to_string(), 0)), "copy path is highlighted");
+        assert_eq!(action_names(&s), [COPY, TERMINAL]);
+        let holder = hold_clipboard(Duration::from_millis(1_500));
+        let t = Instant::now();
+        press(VK_RETURN);
+        l.wait_hidden("Enter hides the window");
+        l.wait_for(Duration::from_secs(3), "the direct write found the clipboard held", |s| s.direct_opens_failed >= 1);
+        holder.join().unwrap();
+        let s = l.wait_for(Duration::from_secs(3), "the direct write's owner seen", |s| s.direct_owner_ok.is_some());
+        assert!(t.elapsed() < Duration::from_secs(3), "within the deadline: {:?}", t.elapsed());
+        assert_eq!(s.direct_owner_ok, Some(true), "the writer's own window owned the clipboard");
+        assert_eq!(clipboard_text(), Some(folder.display().to_string()), "K-18: the folder exactly");
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-19: with File Explorer in front at summon, both rows act on its folder, which their second line shows; the
+    /// first row is highlighted and runs once a frame showed it.
+    #[test]
+    fn k19_a_file_manager_in_front_offers_both_on_its_folder() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = Setup::new("k19");
+        setup.write_actions_json(&actions_json("system-default", ""));
+        let folder = setup.root.dir(&format!("k19 文件夹 {}", std::process::id()));
+        let l = start(&setup);
+        let _desk = Desk::new();
+        let own = OwnExplorer::open(&folder);
+        own.focus();
+        l.summon();
+        let text = folder.display().to_string();
+        let s = l.wait_shown("REQ-303: the folder read", |s| s.front.as_ref().is_some_and(|f| f.1 == text));
+        assert_eq!(s.front.as_ref().map(|f| f.0.to_lowercase()), Some("explorer.exe".to_string()));
+        assert_eq!(action_names(&s), [COPY, TERMINAL], "REQ-303");
+        assert!(s.actions.iter().all(|a| a.section == "Front" && a.target == text), "K-19: {:?}", s.actions);
+        assert_eq!(s.pick, Some(("action".to_string(), 0)), "the first row is highlighted");
+        l.wait_shown("the front rows on the screen", |s| s.front_shown == (true, true));
+        // Input in the same tick as the report cannot be ordered against it.
+        std::thread::sleep(Duration::from_millis(50));
+        press(VK_RETURN);
+        l.wait_hidden("Enter hides the window");
+        assert!(wait_until(Duration::from_secs(3), || clipboard_text().as_deref() == Some(text.as_str())), "K-19: {:?}", clipboard_text());
+        assert!(!l.notice_shown(), "no failure");
+    }
+
+    /// K-20: an editor in front gives no window rows.
+    #[test]
+    fn k20_no_file_manager_no_window_rows() {
+        let _one = serial();
+        let setup = Setup::new("k20");
+        let l = start(&setup);
+        let desk = Desk::new();
+        desk.focus_editor();
+        l.summon();
+        let s = l.wait_shown("the editor known as the window in front", |s| s.front.is_some());
+        assert_eq!(s.front.as_ref().map(|f| f.1.as_str()), Some("-"), "K-20: not a file manager");
+        std::thread::sleep(Duration::from_millis(300));
+        let s = l.state();
+        assert!(s.actions.is_empty(), "K-20: no window rows: {:?}", s.actions);
+    }
+
+    /// K-26: a folder named like a chained command starts the helper alone, with the name as its one argument.
+    #[test]
+    fn k26_a_chained_name_in_the_folder_starts_nothing_else() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let mut setup = Setup::new("k26");
+        let _targets = Targets::of(&setup);
+        helper(&mut setup);
+        let folders = [setup.root.dir("a & ftchain"), setup.root.dir("a&ftchain")];
+        let l = start(&setup);
+        let _desk = Desk::new();
+        for folder in &folders {
+            let marked = [setup.root.0.as_path(), folder.as_path()];
+            ftchain(&marked);
+            let _ = std::fs::remove_file(&setup.record);
+            attach(&l, folder);
+            run_action(&l, TERMINAL);
+            assert!(wait_until(Duration::from_secs(5), || helper_record(&setup).is_some()), "K-26: the helper started");
+            let (cwd, args) = helper_record(&setup).unwrap();
+            assert!(same_path(Path::new(&cwd), folder), "K-26: started in the folder: {cwd}");
+            assert_eq!(args, [folder.display().to_string()], "K-26: one argument, the folder");
+            // A run leaves a file that stays, so a short-lived one is seen too.
+            assert!(!wait_until(Duration::from_secs(2), || ftchain_ran(&marked)), "K-26: nothing named in the folder started");
+            assert!(l.state().started.is_empty(), "one start, the helper's");
+            close_targets();
+        }
     }
 }
