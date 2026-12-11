@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome, Power};
 pub use ft_actions_core::settings::ActionSettings;
+pub use ft_actions_core::tools::Rgb;
 pub use ft_common::summon::SummonGate;
 
 use ft_actions_core::content::{Attached, Context, FileRef, FrontWindow, ItemKind};
@@ -295,6 +296,17 @@ pub enum Notice {
     NoRoomToConfirm(Named),
     /// 03's REQ-307 for an action run on what was attached: its kind and engine, never the content.
     AttachedFailed { kind: ContentKind, engine: Option<Box<str>>, failure: Failure },
+    /// 03's REQ-337: the colour picked is on the clipboard.
+    ColorCopied(Rgb),
+}
+
+/// A named action that is a window of the launcher's own: it runs while the launcher still shows, and says when it
+/// has the foreground with [`Event::ToolOpened`] (03's REQ-334, REQ-335, REQ-337).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    WindowInfo,
+    ClipboardHistory,
+    ColorPicker,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +375,9 @@ pub enum Event {
     LaunchFinished { ticket: u64, outcome: LaunchOutcome },
     /// How the action of this ticket ended.
     ActionFinished { ticket: u64, outcome: ActionOutcome },
+    /// A tool's window has the foreground, or the tool ended before it had: the launcher hides if it still shows,
+    /// giving the foreground back to the window in front at summon only when `hand_back` says so.
+    ToolOpened { hand_back: bool },
     SettingsChanged(Settings),
     /// 03's settings (spec 2.8): applied at once, never saved by the launcher.
     ActionSettingsChanged(ActionSettings),
@@ -383,6 +398,8 @@ pub enum Effect {
     /// Run an action; its outcome comes back as `ActionFinished` with this ticket. Tickets are shared with
     /// launches.
     Run { ticket: u64, action: Action },
+    /// Open a tool while the launcher still shows; its outcome comes back as `ActionFinished` with this ticket.
+    Tool { ticket: u64, tool: Tool },
     /// Show the item menu of this entry, at the selected row.
     ShowMenu { key: EntryKey, items: Vec<MenuItem> },
     ShowWindowMenu(Vec<WindowItem>),
@@ -818,6 +835,11 @@ impl Session {
                     self.hide(now_ms, false, &mut out);
                 }
             }
+            Event::ToolOpened { hand_back } => {
+                if self.visible {
+                    self.hide(now_ms, hand_back, &mut out);
+                }
+            }
             Event::DragEnded { top_left, monitor } => {
                 let p = dragged(top_left, monitor, &self.monitors);
                 self.user.remembered_position = Some(PointPx { x: p.x, y: p.y });
@@ -863,7 +885,7 @@ impl Session {
             }
             Event::ActionFinished { ticket, outcome } => {
                 // A named action that ran becomes recent and is learned; a content action is not (03's REQ-305). A
-                // failure records nothing (03's REQ-307).
+                // failure records nothing (03's REQ-307), and neither does a cancelled tool.
                 if let Some(r) = self.running.remove(&ticket) {
                     match (r.ran, outcome) {
                         (Ran::Action(Action::Named(n)), ActionOutcome::Done) => {
@@ -871,7 +893,15 @@ impl Session {
                             out.push(Effect::SaveUserData);
                             self.refresh(&mut out);
                         }
-                        (Ran::Action(Action::Content(_)) | Ran::Attached { .. }, ActionOutcome::Done) => {}
+                        (Ran::Action(Action::Named(n)), ActionOutcome::Picked(c)) => {
+                            self.user.record_open(r.query.as_deref(), &EntryKey::for_named(n));
+                            out.push(Effect::SaveUserData);
+                            self.refresh(&mut out);
+                            out.push(Effect::Notify(Notice::ColorCopied(c)));
+                        }
+                        (Ran::Action(Action::Content(_)) | Ran::Attached { .. }, ActionOutcome::Done | ActionOutcome::Picked(_)) => {}
+                        // Ended by the user, or refused by the summon gate: nothing done and nothing to say.
+                        (_, ActionOutcome::Cancelled) => {}
                         (Ran::Action(action), ActionOutcome::Failed(failure)) => {
                             out.push(Effect::Notify(Notice::ActionFailed { action, failure }));
                         }
@@ -1104,6 +1134,14 @@ impl Session {
                 self.hide(now, true, out);
                 self.user.clear_history();
                 out.push(Effect::SaveUserData);
+            }
+            // The launcher stays until the tool's window has the foreground, so the foreground is never handed to a
+            // window outside this program in between.
+            Some(Route::Tool(tool)) => {
+                let ticket = self.next_ticket;
+                self.next_ticket += 1;
+                self.running.insert(ticket, Running { ran: Ran::Action(Action::Named(n)), query });
+                out.push(Effect::Tool { ticket, tool });
             }
             None => {}
         }
@@ -1508,13 +1546,15 @@ enum Target {
     Named,
 }
 
-/// How a named action runs. `None`: not in this build (the four tools come later); such an action shows nowhere.
+/// How a named action runs. `None`: not in this build; such an action shows nowhere.
 #[derive(Clone, Copy)]
 enum Route {
-    /// Through the system's power calls (03's REQ-312 to REQ-314).
+    /// Through the system: the power calls (03's REQ-312 to REQ-314) and the snipping tool (REQ-336).
     System,
     /// In the session itself (03's REQ-315).
     ClearUsageHistory,
+    /// A window of the launcher's own (REQ-334, REQ-335, REQ-337).
+    Tool(Tool),
 }
 
 /// The confirm step's room on the screen: one place for the rule, so it is easy to change.
@@ -1535,9 +1575,11 @@ pub mod confirm {
 
 fn route(n: Named) -> Option<Route> {
     match n {
-        Named::Lock | Named::Sleep | Named::SignOut | Named::Restart | Named::ShutDown => Some(Route::System),
+        Named::Lock | Named::Sleep | Named::SignOut | Named::Restart | Named::ShutDown | Named::Screenshot => Some(Route::System),
         Named::ClearUsageHistory => Some(Route::ClearUsageHistory),
-        Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker => None,
+        Named::WindowInfo => Some(Route::Tool(Tool::WindowInfo)),
+        Named::ClipboardHistory => Some(Route::Tool(Tool::ClipboardHistory)),
+        Named::ColorPicker => Some(Route::Tool(Tool::ColorPicker)),
     }
 }
 
@@ -1566,6 +1608,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::UserItemsChecked(_)
         | Event::LaunchFinished { .. }
         | Event::ActionFinished { .. }
+        | Event::ToolOpened { .. }
         | Event::HotkeyRegistered { .. }
         | Event::SettingsChanged(_)
         | Event::MonitorsChanged(_)

@@ -167,7 +167,7 @@ fn k12_typing_finds_names_and_the_web_search_still_searches_the_attached_text() 
     let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
     h.summon_after_copy("hello", 500);
     h.type_text("bing");
-    assert_eq!(h.picks(), ["用必应搜索"]);
+    assert_eq!(h.picks(), ["用必应搜索", "取色"]);
     let (_, action) = h.run("用必应搜索");
     assert_eq!(search_of(&action), ("必应".to_string(), "hello".to_string()));
 

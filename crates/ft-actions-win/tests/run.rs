@@ -349,15 +349,78 @@ fn a_system_without_power_is_inert() {
     assert_eq!(run(&Action::Named(Named::ShutDown), &ft_actions_win::Shell), Outcome::Failed(Failure::Refused));
 }
 
-/// Clear usage history is the session's own, and the four tools come later: none reaches the system.
+/// Clear usage history is the session's own, and window info, clipboard history and the colour picker are the
+/// launcher's windows: none reaches the system.
 #[test]
 fn the_other_named_actions_never_reach_the_system() {
     use ft_actions_core::registry::Named;
     let fake = PowerFake::default();
-    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::Screenshot, Named::ColorPicker] {
+    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::ColorPicker] {
         assert_eq!(run(&Action::Named(n), &fake), Outcome::Failed(Failure::Refused), "{n:?}");
     }
     assert!(fake.asked.lock().unwrap().is_empty());
+}
+
+/// A system that answers only the snipping call and counts it; every other call fails the test.
+#[derive(Default)]
+struct SnipFake {
+    snips: Mutex<usize>,
+    answer: Option<Failure>,
+}
+
+impl System for SnipFake {
+    fn home(&self) -> Option<String> {
+        panic!("a screenshot reads no home folder")
+    }
+    fn variable(&self, _: &str) -> Option<String> {
+        panic!("a screenshot reads no variable")
+    }
+    fn kind(&self, _: &Path) -> Option<Kind> {
+        panic!("a screenshot reads no disk")
+    }
+    fn open_address(&self, _: &str) -> Outcome {
+        panic!("a screenshot opens no address")
+    }
+    fn open_folder(&self, _: &Path) -> Outcome {
+        panic!("a screenshot opens no folder")
+    }
+    fn select_in_folder(&self, _: &Path) -> Outcome {
+        panic!("a screenshot selects no file")
+    }
+    fn select_in_explorer(&self, _: &Path) -> Outcome {
+        panic!("a screenshot hands nothing to Explorer")
+    }
+    fn power(&self, _: ft_actions_win::Power) -> Outcome {
+        panic!("a screenshot makes no power call")
+    }
+    fn snip(&self) -> Outcome {
+        *self.snips.lock().unwrap() += 1;
+        self.answer.map_or(Outcome::Done, Outcome::Failed)
+    }
+}
+
+/// REQ-336: screenshot reaches `System::snip` once and nothing else, and what the system answers is the outcome.
+#[test]
+fn screenshot_reaches_only_snip() {
+    use ft_actions_core::registry::Named;
+    let fake = SnipFake::default();
+    assert_eq!(run(&Action::Named(Named::Screenshot), &fake), Outcome::Done);
+    assert_eq!(*fake.snips.lock().unwrap(), 1);
+    for f in [Failure::NotInstalled, Failure::Disabled, Failure::Refused] {
+        let fake = SnipFake { answer: Some(f), ..SnipFake::default() };
+        assert_eq!(run(&Action::Named(Named::Screenshot), &fake), Outcome::Failed(f));
+        assert_eq!(*fake.snips.lock().unwrap(), 1);
+    }
+}
+
+/// A system that does not provide the snipping call refuses a screenshot and is asked nothing else. No test calls
+/// the real `Shell` here: that would start the snipping tool.
+#[test]
+fn screenshot_is_refused_by_a_system_without_it() {
+    use ft_actions_core::registry::Named;
+    let fake = Fake::new();
+    assert_eq!(run(&Action::Named(Named::Screenshot), &fake), Outcome::Failed(Failure::Refused));
+    assert_eq!(fake.calls(), []);
 }
 
 /// A file action offered for what is attached or for the window in front, with this terminal setting.

@@ -23,6 +23,10 @@
 //! then opens the clipboard and holds it open `hold` ms, timing both by spinning, not sleeping, so a few
 //! milliseconds are exact. With `FT_PROBE_LOG` set it logs each update, open, refusal and close there.
 //!
+//! `ft-probe swatch <title> <x> <y> <rrggbb> <size>`: a topmost square of one colour that never takes activation (03's
+//! colour picker). It counts the left and right button presses and releases it gets: `WM_APP + 4` to it answers the
+//! presses, `WM_APP + 5` the releases.
+//!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
 //! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds. A copy named
 //! `ftchain.exe` (03's K-26 marker) writes no record; it leaves `ftchain.ran` beside itself instead, a file that stays
@@ -48,6 +52,11 @@ fn main() {
     if mode == "rival" {
         let ms = |i: usize| args.get(i).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         rival(ms(1), ms(2));
+    } else if mode == "swatch" {
+        let title = args.get(1).cloned().unwrap_or_else(|| "ft-probe swatch".into());
+        let n = |i: usize, d: i32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+        let rgb = args.get(4).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0x1E90FF);
+        swatch(&title, n(2, 600), n(3, 120), rgb, n(5, 160));
     } else if matches!(mode, "editor" | "raw" | "richedit") {
         let title = args.get(1).cloned().unwrap_or_else(|| format!("ft-probe {mode}"));
         let x = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120);
@@ -182,6 +191,81 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+const WM_SWATCH_PRESSES: u32 = WM_APP + 4;
+const WM_SWATCH_RELEASES: u32 = WM_APP + 5;
+
+thread_local! {
+    /// The swatch's button presses and releases.
+    static SWATCH: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The swatch: one colour, `size` pixels square at (x, y), topmost, never activated.
+fn swatch(title: &str, x: i32, y: i32, rgb: u32, size: i32) {
+    use ft_launcher_win::windows::Win32::Foundation::COLORREF;
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    let colorref = COLORREF(((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16));
+    // SAFETY: a window of this test process and its message loop.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(swatch_proc),
+            hInstance: instance,
+            hbrBackground: CreateSolidBrush(colorref),
+            lpszClassName: w!("FtSwatch"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("FtSwatch"),
+            &HSTRING::from(title),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            size,
+            size,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .expect("swatch window");
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe extern "system" fn swatch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let count = |press: bool| SWATCH.with(|s| {
+        let (p, r) = s.get();
+        s.set(if press { (p + 1, r) } else { (p, r + 1) });
+    });
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK => {
+            count(true);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            count(false);
+            LRESULT(0)
+        }
+        WM_SWATCH_PRESSES => LRESULT(SWATCH.with(|s| s.get().0)),
+        WM_SWATCH_RELEASES => LRESULT(SWATCH.with(|s| s.get().1)),
+        WM_DESTROY => {
+            // SAFETY: ends this process's message loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: the default handling of this process's own window.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
 

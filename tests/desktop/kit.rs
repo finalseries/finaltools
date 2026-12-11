@@ -171,7 +171,7 @@ pub fn allow_process(pid: u32) {
     ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).push(pid);
 }
 
-fn pid_of(h: HWND) -> u32 {
+pub fn pid_of(h: HWND) -> u32 {
     let mut pid = 0u32;
     // SAFETY: plain query.
     unsafe {
@@ -180,7 +180,7 @@ fn pid_of(h: HWND) -> u32 {
     pid
 }
 
-fn image_of(pid: u32) -> Option<PathBuf> {
+pub fn image_of(pid: u32) -> Option<PathBuf> {
     // SAFETY: a limited query handle, closed below; the buffer outlives the call.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -265,7 +265,7 @@ fn check_keys() {
     }
 }
 
-fn window_at(x: i32, y: i32) -> HWND {
+pub fn window_at(x: i32, y: i32) -> HWND {
     // SAFETY: plain query.
     unsafe { WindowFromPoint(POINT { x, y }) }
 }
@@ -1233,6 +1233,14 @@ pub struct State {
     pub direct_owner_ok: Option<bool>,
     /// 03: every terminal start the test build recorded instead of making it, oldest first.
     pub started: Vec<StartedLine>,
+    /// 03: how many screenshots the test build recorded instead of starting the snipping tool.
+    pub snipped: u32,
+    /// 03: window info is up.
+    pub info_up: bool,
+    /// 03: window info's lines while it is up: label and value, in order.
+    pub info: Vec<(String, String)>,
+    /// 03: the colour picker's phase while one runs: `starting` or `up`.
+    pub picker: Option<String>,
 }
 
 /// A terminal start the test build recorded. Its `Debug` prints only whether it was the custom command and how many
@@ -1382,6 +1390,10 @@ fn parse(text: &str) -> Option<State> {
                 dir: f[3].to_string(),
                 args: if f.len() == 5 && f[4].is_empty() { Vec::new() } else { f[4..].iter().map(|x| x.to_string()).collect() },
             }),
+            "snipped" => s.snipped += 1,
+            "info" => s.info_up = f.get(1) == Some(&"up"),
+            "info_line" => s.info.push((f.get(1).unwrap_or(&"").to_string(), f[2..].join("	"))),
+            "picker" => s.picker = f.get(1).map(|x| x.to_string()),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -1802,6 +1814,76 @@ pub fn hold(vk: VIRTUAL_KEY, long: Duration) {
     }
     send_keys(&[key_input(vk, true)]);
     std::thread::sleep(Duration::from_millis(30));
+}
+
+/// A left press at a screen point, without its release (03's picker tests split a click).
+pub fn left_down_at(x: i32, y: i32) {
+    quiet_desk();
+    note(&format!("kit: left press at ({x}, {y}) over {}", describe_window(window_at(x, y))));
+    check_point(x, y);
+    // SAFETY: moving the pointer.
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    check_point(x, y);
+    send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTDOWN)]);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// The left release that ends [`left_down_at`], at the same point.
+pub fn left_up_at(x: i32, y: i32) {
+    note(&format!("kit: left release at ({x}, {y}) over {}", describe_window(window_at(x, y))));
+    check_point(x, y);
+    send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTUP)]);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// 03: a topmost square of one colour that never takes activation (`ft-probe swatch`), ended when dropped. It counts
+/// the button presses and releases it gets.
+pub struct Swatch {
+    _child: ChildGuard,
+    pub hwnd: HWND,
+    pub rect: RECT,
+}
+
+impl Swatch {
+    /// A `size` square of `rgb` (such as `1E90FF`) with its top-left at (x, y), in physical pixels.
+    pub fn new(name: &str, x: i32, y: i32, rgb: &str, size: i32) -> Swatch {
+        let title = format!("ft-probe swatch {name} {}", std::process::id());
+        let child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args([
+            "swatch",
+            &title,
+            &x.to_string(),
+            &y.to_string(),
+            rgb,
+            &size.to_string(),
+        ]));
+        let mut hwnd = HWND::default();
+        assert!(
+            wait_until(WAIT, || {
+                hwnd = find("FtSwatch", &title).unwrap_or_default();
+                !hwnd.is_invalid() && is_shown(hwnd)
+            }),
+            "the swatch {name}"
+        );
+        Swatch { _child: child, hwnd, rect: rect_of(hwnd) }
+    }
+
+    /// Its centre, in screen pixels.
+    pub fn centre(&self) -> (i32, i32) {
+        ((self.rect.left + self.rect.right) / 2, (self.rect.top + self.rect.bottom) / 2)
+    }
+
+    /// The button presses it got.
+    pub fn presses(&self) -> isize {
+        send_to(self.hwnd, WM_APP + 4, 0)
+    }
+
+    /// The button releases it got.
+    pub fn releases(&self) -> isize {
+        send_to(self.hwnd, WM_APP + 5, 0)
+    }
 }
 
 /// The system's double-click time.

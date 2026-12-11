@@ -3814,7 +3814,7 @@ mod attached_content {
         assert_eq!(action_names(&s), SEARCHES, "K-12: the three web searches");
         assert!(s.actions.iter().all(|a| a.kind == "web-search" && a.target == "hello"), "K-12: each on hello: {:?}", s.actions);
         let s = l.search("bing");
-        assert_eq!(action_names(&s), ["用必应搜索"], "K-12: bing");
+        assert_eq!(action_names(&s), ["用必应搜索", "取色"], "K-12: bing");
         assert_eq!(s.actions[0].target, "hello", "K-12: it searches the attached text");
         assert_eq!(s.pick, Some(("action".to_string(), 0)));
         press(VK_RETURN);
@@ -4499,5 +4499,611 @@ mod front_and_files {
             assert!(l.state().started.is_empty(), "one start, the helper's");
             close_targets();
         }
+    }
+}
+
+/// 03's four tools (REQ-334 to REQ-337), on the real build: the colour picker's frozen picture and its input, window
+/// info, the history entry, and screenshot through the recorder. Run with
+/// `cargo test --features desktop-tests --test desktop -- --test-threads=1 small_tools::`. Windows on the desk are the
+/// editor probe, swatches of the probe, and the launcher's own; no other program's window is clicked or read.
+mod small_tools {
+    use super::*;
+    use ft_launcher_core::placement::Dpi;
+    use ft_launcher_win::app::WM_TEST_FRONT;
+    use ft_launcher_win::windows::Win32::Foundation::RECT;
+    use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetGUIThreadInfo, GA_ROOT, GUITHREADINFO};
+    use ft_launcher_win::{info, picker};
+
+    /// What the clipboard holds before a pick: a cancel must leave it.
+    const SENTINEL: &str = "ft small tools sentinel";
+    /// A path that recognizes as one to go to and does not exist: its failure raises a notice.
+    const MISSING: &str = r"C:\ft-desktop-no-such-folder\x";
+
+    fn setup(name: &str) -> Setup {
+        let mut setup = Setup::new(name);
+        // Summoned again, the window shows the recent area, not the last text.
+        setup.settings.input_retention = InputRetention::Immediately;
+        setup
+    }
+
+    /// The section and id of every action line.
+    fn named(s: &State) -> Vec<(&str, &str)> {
+        s.actions.iter().map(|a| (a.section.as_str(), a.kind.as_str())).collect()
+    }
+
+    /// Types `q` into the shown launcher; the first line must be the action `id`, selected.
+    fn find_first(l: &Launcher, q: &str, id: &str) -> State {
+        let s = l.search(q);
+        assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some(id), "{q}: {:?}", s.actions);
+        assert_eq!(s.pick, Some(("action".to_string(), 0)), "{q}: the first line selected");
+        s
+    }
+
+    /// Waits until a pick is up and the launcher hid behind it, then past the run's double-click guard, so a press
+    /// arms.
+    fn picker_up(l: &Launcher, what: &str) {
+        l.wait(what, |s| s.picker.as_deref() == Some("up"));
+        l.wait_hidden(what);
+        assert_eq!(windows_of_process(picker::CLASS, l.pid()).len(), 1, "{what}: one overlay");
+        std::thread::sleep(double_click_time() + Duration::from_millis(150));
+    }
+
+    /// `quse` and Enter from a shown launcher, then [`picker_up`].
+    fn run_picker(l: &Launcher) {
+        find_first(l, "quse", "color-picker");
+        press(VK_RETURN);
+        picker_up(l, "the picker up");
+    }
+
+    fn picker_gone(l: &Launcher, what: &str) {
+        let pid = l.pid();
+        assert!(wait_until(WAIT, || windows_of_process(picker::CLASS, pid).is_empty()), "{what}: the overlay is gone");
+        l.wait(what, |s| s.picker.is_none());
+    }
+
+    fn info_window(l: &Launcher) -> Option<ft_launcher_win::windows::Win32::Foundation::HWND> {
+        windows_of_process(info::CLASS, l.pid()).into_iter().find(|h| is_shown(*h))
+    }
+
+    fn info_gone(l: &Launcher, what: &str) {
+        let pid = l.pid();
+        assert!(wait_until(WAIT, || windows_of_process(info::CLASS, pid).is_empty()), "{what}: window info is gone");
+    }
+
+    /// No tool window is left in the launcher's process, and the launcher ends when closed.
+    fn ends_clean(mut l: Launcher) {
+        let pid = l.pid();
+        assert!(
+            wait_until(WAIT, || windows_of_process(picker::CLASS, pid).is_empty() && windows_of_process(info::CLASS, pid).is_empty()),
+            "no tool window left"
+        );
+        close(l.hwnd);
+        assert!(wait_until(WAIT, || !l.alive()), "the launcher ends when closed");
+    }
+
+    /// A swatch beside the desk's editor.
+    fn swatch_beside(desk: &Desk, name: &str, rgb: &str) -> Swatch {
+        let e = rect_of(desk.editor);
+        Swatch::new(name, e.right + 40, e.top, rgb, 160)
+    }
+
+    fn sentinel() {
+        copy_text(SENTINEL);
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(SENTINEL)), "the sentinel on the clipboard");
+    }
+
+    fn recent(l: &Launcher, id: &str) -> bool {
+        named(&l.state()).contains(&("Recent", id))
+    }
+
+    /// K-23 (REQ-337): `quse` picks the swatch's colour: `#1E90FF` on the clipboard, a notice with it, nothing reaches
+    /// the swatch, the editor gets the foreground back, and 取色 is recent.
+    #[test]
+    fn k23_quse_picks_the_swatch_into_the_clipboard() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st01");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        let swatch = swatch_beside(&desk, "k23", "1E90FF");
+        sentinel();
+        l.summon();
+        run_picker(&l);
+        let (x, y) = swatch.centre();
+        click_at(x, y, false);
+        let s = l.wait_notice("K-23: the notice", "已复制颜色值");
+        assert_eq!(s.notice.as_deref(), Some("已复制颜色值 #1E90FF"));
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#1E90FF")), "K-23: {:?}", clipboard_text());
+        picker_gone(&l, "K-23: the pick ends");
+        assert_eq!((swatch.presses(), swatch.releases()), (0, 0), "K-23: the click went to the picture, not the swatch");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "K-23: the editor in front again");
+        l.summon();
+        l.wait_shown("取色 recent", |s| named(s).contains(&("Recent", "color-picker")));
+        press(VK_ESCAPE);
+        ends_clean(l);
+    }
+
+    /// Branch H on this build: the picture has neither the launcher nor a notice in it. Swatch B lies under the
+    /// launcher and C under a notice when the pick starts; the picks there give B's and C's colours.
+    #[test]
+    fn picker_sees_through_the_launcher_and_a_notice() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st02");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        let notice = || windows_of_process("FinalTools.Notice", l.pid()).into_iter().find(|h| is_shown(*h));
+        let fail_once = || {
+            l.summon();
+            find_first(&l, MISSING, "go-to-path");
+            press(VK_RETURN);
+            l.wait_hidden("the failing action hides");
+            l.wait_notice("its notice", "无法前往");
+            notice().expect("the notice window")
+        };
+        l.summon();
+        let launcher = rect_of(l.hwnd);
+        press(VK_ESCAPE);
+        l.wait_hidden("hidden");
+        let n = rect_of(fail_once());
+        // Inside the launcher's input row, and the middle of the notice.
+        let b = Swatch::new("b", (launcher.left + launcher.right) / 2 - 12, launcher.top + 8, "22AA44", 24);
+        let c = Swatch::new("c", (n.left + n.right) / 2 - 12, (n.top + n.bottom) / 2 - 12, "AA2244", 24);
+        let at = |sw: &Swatch| {
+            let (x, y) = sw.centre();
+            let h = window_at(x, y);
+            // SAFETY: plain query.
+            unsafe { GetAncestor(h, GA_ROOT) }
+        };
+        let n = fail_once();
+        assert_eq!(at(&c), n, "the notice covers C");
+        l.summon();
+        find_first(&l, "quse", "color-picker");
+        assert_eq!(at(&b), l.hwnd, "the launcher covers B");
+        assert_eq!(at(&c), n, "the notice still covers C");
+        press(VK_RETURN);
+        picker_up(&l, "the first pick up");
+        let (x, y) = c.centre();
+        click_at(x, y, false);
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#AA2244")), "C's colour, not the notice's: {:?}", clipboard_text());
+        picker_gone(&l, "the first pick ends");
+        l.summon();
+        find_first(&l, "quse", "color-picker");
+        assert_eq!(at(&b), l.hwnd, "the launcher covers B again");
+        press(VK_RETURN);
+        picker_up(&l, "the second pick up");
+        let (x, y) = b.centre();
+        click_at(x, y, false);
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#22AA44")), "B's colour, not the launcher's: {:?}", clipboard_text());
+        picker_gone(&l, "the second pick ends");
+        assert_eq!((b.presses(), c.presses()), (0, 0), "no click reached a swatch");
+        ends_clean(l);
+    }
+
+    /// REQ-337, SAFE-305: Esc cancels at once, also in the middle of a left press: the clipboard keeps the sentinel,
+    /// no press reaches the swatch (the release after the overlay went is the one L5 allows), nothing is said, and
+    /// 取色 is not recent.
+    #[test]
+    fn picker_escape_cancels_at_once() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st03");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        let swatch = swatch_beside(&desk, "esc", "1E90FF");
+        sentinel();
+        l.summon();
+        run_picker(&l);
+        press(VK_ESCAPE);
+        picker_gone(&l, "Esc ends the pick");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "Esc gives the foreground back");
+        l.summon();
+        run_picker(&l);
+        let (x, y) = swatch.centre();
+        left_down_at(x, y);
+        press(VK_ESCAPE);
+        picker_gone(&l, "Esc during a press ends the pick");
+        left_up_at(x, y);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(swatch.presses(), 0, "no press reached the swatch");
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "SAFE-305: the clipboard unchanged");
+        assert!(!l.notice_shown(), "nothing is said");
+        l.summon();
+        assert!(!recent(&l, "color-picker"), "a cancelled pick is not recent");
+        press(VK_ESCAPE);
+        ends_clean(l);
+    }
+
+    /// REQ-337: a right click cancels; nothing reaches the swatch and the clipboard keeps the sentinel.
+    #[test]
+    fn picker_right_button_cancels() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st04");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        let swatch = swatch_beside(&desk, "right", "1E90FF");
+        sentinel();
+        l.summon();
+        run_picker(&l);
+        let (x, y) = swatch.centre();
+        click_at(x, y, true);
+        picker_gone(&l, "a right click ends the pick");
+        assert_eq!((swatch.presses(), swatch.releases()), (0, 0), "the right click went to the picture");
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "SAFE-305: the clipboard unchanged");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "the foreground given back");
+        assert!(!l.notice_shown());
+        ends_clean(l);
+    }
+
+    /// The key or button that ran the pick picks nothing: a held Enter's repeats, and the second click of a
+    /// double-click on the 取色 row.
+    #[test]
+    fn picker_held_enter_and_a_double_click_on_the_row_pick_nothing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st05");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        let swatch = swatch_beside(&desk, "held", "1E90FF");
+        sentinel();
+        l.summon();
+        find_first(&l, "quse", "color-picker");
+        hold(VK_RETURN, Duration::from_secs(1));
+        picker_up(&l, "a held Enter runs the pick once");
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "the repeats picked nothing");
+        press(VK_ESCAPE);
+        picker_gone(&l, "Esc ends it");
+        l.summon();
+        find_first(&l, "quse", "color-picker");
+        // SAFETY: plain query on the launcher's window.
+        let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
+        double_click_client(l.hwnd, dpi.px(200), dpi.px(56 + 22));
+        l.wait("the click on the row runs the pick", |s| s.picker.as_deref() == Some("up"));
+        std::thread::sleep(double_click_time() + Duration::from_millis(150));
+        assert_eq!(windows_of_process(picker::CLASS, l.pid()).len(), 1, "the second click did not end it");
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "the second click picked nothing");
+        assert_eq!(swatch.presses(), 0);
+        press(VK_ESCAPE);
+        picker_gone(&l, "Esc ends it");
+        ends_clean(l);
+    }
+
+    /// Another window of ours coming forward ends the pick and nothing is given back (`WM_TEST_FRONT`, a window of
+    /// the launcher's process: it proves the ending, not another program's).
+    #[test]
+    fn picker_ends_when_another_window_of_ours_comes_forward_and_gives_nothing_back() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st06");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        sentinel();
+        l.summon();
+        run_picker(&l);
+        assert_eq!(send_to(l.hwnd, WM_TEST_FRONT, 0), 1);
+        picker_gone(&l, "the deactivation ends the pick");
+        assert_eq!(class_of(foreground()), "FinalTools.TestFront", "nothing given back");
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL));
+        assert!(!l.notice_shown());
+        send_to(l.hwnd, WM_TEST_FRONT, 1);
+        ends_clean(l);
+    }
+
+    /// An allowed hotkey ends the pick and shows the launcher, which has the foreground.
+    #[test]
+    fn picker_summon_ends_it_and_shows_the_launcher() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st07");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        sentinel();
+        l.summon();
+        run_picker(&l);
+        let s = l.summon();
+        assert_eq!(s.mode, "launcher");
+        picker_gone(&l, "the summon ends the pick");
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL));
+        press(VK_ESCAPE);
+        ends_clean(l);
+    }
+
+    /// A hotkey the summon gate refuses leaves the pick as it is.
+    #[test]
+    fn picker_stays_through_a_refused_hotkey() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st08");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        sentinel();
+        l.summon();
+        run_picker(&l);
+        std::fs::write(&setup.gate, "").unwrap();
+        hotkey();
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::remove_file(&setup.gate).unwrap();
+        assert!(!l.shown(), "the launcher did not show");
+        assert_eq!(windows_of_process(picker::CLASS, l.pid()).len(), 1, "the pick stays");
+        assert_eq!(l.state().picker.as_deref(), Some("up"));
+        press(VK_ESCAPE);
+        picker_gone(&l, "Esc ends it");
+        assert!(wait_until(WAIT, || foreground() == desk.editor));
+        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL));
+        ends_clean(l);
+    }
+
+    /// The window info facts the test reads itself: title, frame, process id and program path.
+    fn facts_of(w: ft_launcher_win::windows::Win32::Foundation::HWND) -> (String, RECT, u32, String) {
+        let mut r = RECT::default();
+        // SAFETY: plain query on the probe's window.
+        unsafe {
+            DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).unwrap();
+        }
+        let pid = pid_of(w);
+        let path = image_of(pid).expect("the probe's program").to_string_lossy().into_owned();
+        (title_of(w), r, pid, path)
+    }
+
+    /// Opens window info from a shown launcher and waits until it is up with the foreground.
+    fn run_info(l: &Launcher) -> (State, ft_launcher_win::windows::Win32::Foundation::HWND) {
+        find_first(l, "窗口信息", "window-info");
+        press(VK_RETURN);
+        let s = l.wait("window info up", |s| s.info_up);
+        l.wait_hidden("the launcher hides behind window info");
+        let w = info_window(l).expect("the window info window");
+        assert!(wait_until(WAIT, || foreground() == w), "window info has the foreground");
+        (s, w)
+    }
+
+    /// REQ-334, spec 4: the editor's seven facts, position and size in physical pixels as the labels say, and the
+    /// focus in the first box.
+    #[test]
+    fn window_info_shows_the_editor_in_physical_pixels() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st09");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        let (title, r, pid, path) = facts_of(desk.editor);
+        l.summon();
+        let (s, _) = run_info(&l);
+        let name = path.rsplit('\\').next().unwrap().to_string();
+        let want: Vec<(String, String)> = [
+            ("标题", title),
+            ("左上角坐标（物理像素）", format!("{}, {}", r.left, r.top)),
+            ("宽（物理像素）", (r.right - r.left).to_string()),
+            ("高（物理像素）", (r.bottom - r.top).to_string()),
+            ("进程编号", pid.to_string()),
+            ("程序名称", name),
+            ("程序所在位置", path),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b))
+        .collect();
+        assert_eq!(s.info, want, "REQ-334");
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: plain query about the foreground thread.
+        unsafe { GetGUIThreadInfo(0, &mut gui).unwrap() };
+        assert_eq!(class_of(gui.hwndFocus), "Edit", "the focus in a box");
+        press(VK_ESCAPE);
+        info_gone(&l, "Esc closes it");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "Esc gives the foreground back");
+        ends_clean(l);
+    }
+
+    /// L2: a copy from window info is an ordinary copy of the selected value; the window stays.
+    #[test]
+    fn window_info_copy_is_an_ordinary_copy() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st10");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        let title = title_of(desk.editor);
+        sentinel();
+        l.summon();
+        run_info(&l);
+        chord(VK_CONTROL, VIRTUAL_KEY(u16::from(b'C')));
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(title.as_str())), "the title copied: {:?}", clipboard_text());
+        assert!(info_window(&l).is_some(), "the window stays after a copy");
+        press(VK_ESCAPE);
+        info_gone(&l, "Esc closes it");
+        assert!(wait_until(WAIT, || foreground() == desk.editor));
+        ends_clean(l);
+    }
+
+    /// REQ-334: Esc closes it and gives the foreground back; a click on another window closes it and leaves the
+    /// foreground there. Neither says anything.
+    #[test]
+    fn window_info_escape_and_a_click_elsewhere_close_it() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st11");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        l.summon();
+        run_info(&l);
+        press(VK_ESCAPE);
+        info_gone(&l, "Esc closes it");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "Esc gives the foreground back");
+        l.summon();
+        let (_, w) = run_info(&l);
+        // A point of the editor that window info does not cover.
+        let e = rect_of(desk.editor);
+        let i = rect_of(w);
+        let point = [(e.left + 40, e.top + 60), (e.right - 40, e.top + 60), (e.left + 40, e.bottom - 30), (e.right - 40, e.bottom - 30)]
+            .into_iter()
+            .find(|&(x, y)| !(i.left..i.right).contains(&x) || !(i.top..i.bottom).contains(&y))
+            .expect("a point of the editor outside window info");
+        click_at(point.0, point.1, false);
+        info_gone(&l, "a click elsewhere closes it");
+        assert!(wait_until(WAIT, || foreground() == desk.editor), "the foreground where the click put it");
+        assert!(!l.notice_shown(), "nothing is said");
+        ends_clean(l);
+    }
+
+    /// REQ-334, REQ-307: summoned over a window of FinalTools, there is no window in front at summon: a notice, and
+    /// no window info.
+    #[test]
+    fn window_info_without_a_front_window_gives_a_notice() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st12");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        assert_eq!(send_to(l.hwnd, WM_TEST_FRONT, 0), 1);
+        assert!(wait_until(WAIT, || class_of(foreground()) == "FinalTools.TestFront"));
+        let s = l.summon();
+        assert_eq!(s.origin, None, "no window in front at summon");
+        find_first(&l, "窗口信息", "window-info");
+        press(VK_RETURN);
+        l.wait_notice("the notice", "无法显示窗口信息");
+        l.wait_hidden("the launcher hides");
+        assert!(windows_of_process(info::CLASS, l.pid()).is_empty(), "no window info");
+        send_to(l.hwnd, WM_TEST_FRONT, 1);
+        ends_clean(l);
+    }
+
+    /// The history's rows and place, once its list is read.
+    fn history_up(l: &Launcher, what: &str) -> State {
+        let s = l.wait_shown(what, |s| s.mode == "history" && !s.hrows.is_empty() && s.hselected.is_some());
+        assert!(wait_until(WAIT, || foreground() == l.hwnd), "{what}: the history has the foreground");
+        s
+    }
+
+    /// A copy the history holds, and past 03's bring-in time (3 s), so nothing is attached at the next summon.
+    fn history_with(text: &str) {
+        copy_text(text);
+        std::thread::sleep(Duration::from_millis(3_500));
+    }
+
+    /// K-24 (REQ-335): `jtb` opens the history as its hotkey does, and a take lands in the window in front before the
+    /// launcher was summoned.
+    #[test]
+    fn k24_jtb_opens_the_history_and_a_take_lands_in_the_editor() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st13");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        std::thread::sleep(Duration::from_millis(400));
+        history_with("hello k24");
+        l.summon();
+        find_first(&l, "jtb", "clipboard-history");
+        press(VK_RETURN);
+        let s = history_up(&l, "K-24: the history");
+        assert_eq!(s.hrows[0].text, "hello k24");
+        press(VK_RETURN);
+        l.wait_hidden("K-24: the take hides the history");
+        assert!(wait_until(WAIT, || desk.editor_text() == "hello k24"), "K-24: in the editor; it has {:?}", desk.editor_text());
+        l.summon();
+        l.wait_shown("剪贴板历史 recent", |s| named(s).contains(&("Recent", "clipboard-history")));
+        press(VK_ESCAPE);
+        ends_clean(l);
+    }
+
+    /// The operator's (S): the Enter that ran the entry, held, and the second click of a double-click on its row take
+    /// nothing in the history.
+    #[test]
+    fn k24_held_enter_and_a_double_click_take_nothing() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st14");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let desk = Desk::new();
+        std::thread::sleep(Duration::from_millis(400));
+        history_with("item k24");
+        l.summon();
+        find_first(&l, "jtb", "clipboard-history");
+        hold(VK_RETURN, Duration::from_millis(1_500));
+        history_up(&l, "a held Enter opens the history once");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(l.shown() && l.state().mode == "history", "the repeats took nothing: the history stays");
+        assert_eq!(desk.editor_text(), "", "nothing pasted");
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc hides the history");
+        l.summon();
+        find_first(&l, "jtb", "clipboard-history");
+        // SAFETY: plain query on the launcher's window.
+        let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
+        double_click_client(l.hwnd, dpi.px(200), dpi.px(56 + 22));
+        history_up(&l, "the click on the row opens the history");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(l.shown() && l.state().mode == "history", "the second click took nothing: the history stays");
+        assert_eq!(desk.editor_text(), "", "nothing pasted");
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc hides the history");
+        ends_clean(l);
+    }
+
+    /// 02's CW-14 through the entry: the gate refuses the switch; the launcher stays as it is, nothing is said, and
+    /// 剪贴板历史 is not recent.
+    #[test]
+    fn history_entry_refused_by_the_gate_leaves_the_launcher() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st15");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        find_first(&l, "jtb", "clipboard-history");
+        std::fs::write(&setup.gate, "").unwrap();
+        press(VK_RETURN);
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::remove_file(&setup.gate).unwrap();
+        let s = l.state();
+        assert!(l.shown(), "the launcher stays");
+        assert_eq!(s.mode, "launcher", "the history did not appear");
+        assert_eq!(foreground(), l.hwnd, "the focus stayed");
+        assert!(!l.notice_shown(), "CW-14: silent");
+        press(VK_ESCAPE);
+        let s = l.wait_shown("the text cleared", |s| s.text.is_empty());
+        assert!(!named(&s).contains(&("Recent", "clipboard-history")), "a refused entry is not recent");
+        press(VK_ESCAPE);
+        ends_clean(l);
+    }
+
+    /// REQ-336, K-22: the launcher hides first, then the run reaches the snipping call, which the test build
+    /// records; nothing is said, and 截图 is recent.
+    #[test]
+    fn screenshot_hides_then_reaches_the_double_through_the_run() {
+        let _one = serial();
+        let _clip = Clipboard::save();
+        let setup = setup("st16");
+        let l = setup.start_test_build();
+        // The build marker is checked above, before the editor probe's click or any other input.
+        let _desk = Desk::new();
+        l.summon();
+        find_first(&l, "jietu", "screenshot");
+        press(VK_RETURN);
+        l.wait_hidden("REQ-336: the launcher hides first");
+        let s = l.wait("the snip recorded", |s| s.snipped > 0);
+        assert_eq!(s.snipped, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!l.notice_shown(), "K-22: nothing is said");
+        l.summon();
+        l.wait_shown("截图 recent", |s| named(s).contains(&("Recent", "screenshot")));
+        press(VK_ESCAPE);
+        ends_clean(l);
     }
 }

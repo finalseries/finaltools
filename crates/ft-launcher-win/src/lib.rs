@@ -7,10 +7,12 @@ pub mod front;
 pub mod history;
 pub mod icons;
 pub mod indexer;
+pub mod info;
 pub mod instance;
 pub mod launch;
 pub mod live;
 pub mod paste_slot;
+pub mod picker;
 /// Test builds only: where the process's private bytes are, for the memory measurement.
 #[cfg(feature = "desktop-tests")]
 pub mod memprobe;
@@ -19,6 +21,7 @@ pub mod render;
 pub mod sources;
 pub mod storage;
 pub mod theme;
+pub mod tool;
 
 pub use ft_win_common::util;
 

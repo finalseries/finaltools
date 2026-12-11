@@ -36,17 +36,40 @@ unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
 /// nothing, the system's primary work area stands in; when that fails too, the list is empty and the window is
 /// not shown.
 pub fn enumerate() -> Monitors {
+    let (mut out, _) = read_all();
+    if out.infos.is_empty() {
+        match primary_from_system() {
+            Some(m) => {
+                log("monitor enumeration returned nothing; using the system's primary work area");
+                out.infos.push(m);
+                out.handles.push(0);
+            }
+            None => log("monitor enumeration and the primary work area both failed; the window is not shown"),
+        }
+    }
+    out
+}
+
+/// Every monitor, read now, when each one could be read (03's REQ-337: the picker's bounds and its check come from
+/// this one enumeration). `None` when the enumeration failed, found nothing, or a monitor's information could not be
+/// read; no stand-in is made.
+pub fn complete_now() -> Option<Vec<MonitorInfo>> {
+    let (out, complete) = read_all();
+    (complete && !out.infos.is_empty()).then_some(out.infos)
+}
+
+/// One enumeration: the monitors that could be read, and whether the enumeration and every read succeeded.
+fn read_all() -> (Monitors, bool) {
     let mut list: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback only pushes into `list`, which outlives the call.
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut list as *mut _ as isize));
-    }
+    let mut complete = unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut list as *mut _ as isize)) }.as_bool();
     let mut out = Monitors::default();
     for h in list {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: plain queries on a monitor handle the system just gave us.
         let ok = unsafe { GetMonitorInfoW(h, &mut mi) }.as_bool();
         if !ok {
+            complete = false;
             continue;
         }
         let (mut dx, mut dy) = (96u32, 96u32);
@@ -62,17 +85,7 @@ pub fn enumerate() -> Monitors {
         });
         out.handles.push(h.0 as isize);
     }
-    if out.infos.is_empty() {
-        match primary_from_system() {
-            Some(m) => {
-                log("monitor enumeration returned nothing; using the system's primary work area");
-                out.infos.push(m);
-                out.handles.push(0);
-            }
-            None => log("monitor enumeration and the primary work area both failed; the window is not shown"),
-        }
-    }
-    out
+    (out, complete)
 }
 
 /// The primary monitor as the system reports it outside monitor enumeration: its size, its work area and the

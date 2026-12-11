@@ -182,16 +182,15 @@ fn k01_suoping_finds_lock_and_enter_runs_it() {
     assert_eq!(h.s.confirm(), None);
 }
 
-/// REQ-308: every name of the six named actions finds it, and the four tools stay hidden until they are built.
+/// REQ-308: every name of every named action finds it, the four tools included.
 #[test]
-fn every_lookup_name_finds_its_action_and_the_tools_stay_hidden() {
+fn every_lookup_name_finds_its_action() {
     let mut h = H::new(UserData::default(), &[]);
     for row in &NAMED {
         for name in row.names {
             h.type_text(name);
             let found = h.named().iter().any(|(n, _)| *n == row.action);
-            let shown = !matches!(row.action, Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker);
-            assert_eq!(found, shown, "{name}: {:?}", h.picks());
+            assert!(found, "{name}: {:?}", h.picks());
         }
     }
 }
@@ -484,18 +483,23 @@ fn k25_a_disabled_action_is_hidden_everywhere() {
     assert_eq!(h.named(), [(Named::ShutDown, Section::Results)]);
 }
 
-/// The four tools show nowhere in this build, cannot be pinned, and a stored key of theirs is kept, not shown.
+/// The four tools show as the other named actions do: a stored pin or recent of theirs shows, they can be pinned,
+/// and their names find them (REQ-304, REQ-305).
 #[test]
-fn the_four_tools_stay_hidden() {
-    let tools = [Named::WindowInfo, Named::ClipboardHistory, Named::Screenshot, Named::ColorPicker];
-    let mut h = H::new(UserData { recents: tools.iter().map(|n| key(*n)).collect(), ..pinned(&tools) }, &[]);
-    assert!(h.named().is_empty());
+fn the_four_tools_show_pin_and_recent() {
+    let user = UserData { recents: vec![key(Named::ClipboardHistory), key(Named::ColorPicker)], ..pinned(&[Named::WindowInfo]) };
+    let mut h = H::new(user, &[]);
+    assert_eq!(
+        h.named(),
+        [(Named::WindowInfo, Section::Pinned), (Named::ClipboardHistory, Section::Recent), (Named::ColorPicker, Section::Recent)]
+    );
     let before = h.user_bytes();
     h.ev(Event::Command(Command::Pin(key(Named::Screenshot))));
-    assert_eq!(h.user_bytes(), before, "kept as it was");
-    for q in ["截图", "取色", "窗口信息", "剪贴板历史", "Screenshot"] {
+    assert_ne!(h.user_bytes(), before, "pinned");
+    assert_eq!(h.named()[..2], [(Named::WindowInfo, Section::Pinned), (Named::Screenshot, Section::Pinned)]);
+    for (q, n) in [("截图", Named::Screenshot), ("取色", Named::ColorPicker), ("窗口信息", Named::WindowInfo), ("剪贴板历史", Named::ClipboardHistory), ("Screenshot", Named::Screenshot)] {
         h.type_text(q);
-        assert!(h.named().is_empty(), "{q}");
+        assert_eq!(h.named().first(), Some(&(n, Section::Results)), "{q}");
     }
 }
 

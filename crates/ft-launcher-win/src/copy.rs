@@ -276,6 +276,9 @@ impl System for ThisRun<'_> {
     fn power(&self, p: Power) -> Outcome {
         self.base.power(p)
     }
+    fn snip(&self) -> Outcome {
+        self.base.snip()
+    }
     fn copy_text(&self, text: &str) -> Outcome {
         match self.engine.settled(self.deadline) {
             Found::Ready(engine) => self.by_engine(engine, text),
@@ -388,6 +391,45 @@ mod tests {
             }));
             Ok(())
         }
+    }
+
+    /// A run hands a screenshot to its base system, as every other call it does not own: without the delegation the
+    /// trait's default would refuse it.
+    #[test]
+    fn this_run_hands_snip_to_its_base() {
+        struct Snips(Mutex<u32>);
+        impl System for Snips {
+            fn home(&self) -> Option<String> {
+                None
+            }
+            fn variable(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn kind(&self, _: &Path) -> Option<Kind> {
+                None
+            }
+            fn open_address(&self, _: &str) -> Outcome {
+                Outcome::Failed(Failure::Refused)
+            }
+            fn open_folder(&self, _: &Path) -> Outcome {
+                Outcome::Failed(Failure::Refused)
+            }
+            fn select_in_folder(&self, _: &Path) -> Outcome {
+                Outcome::Failed(Failure::Refused)
+            }
+            fn select_in_explorer(&self, _: &Path) -> Outcome {
+                Outcome::Failed(Failure::Refused)
+            }
+            fn snip(&self) -> Outcome {
+                *self.0.lock().unwrap() += 1;
+                Outcome::Done
+            }
+        }
+        let base = Snips(Mutex::new(0));
+        let engine = EngineSlot::<Engine>::new();
+        let run = ThisRun { base: &base, engine: &engine, deadline: Instant::now() + RUN_WITHIN, started: 0, seen: &|_| {} };
+        assert_eq!(run.snip(), Outcome::Done);
+        assert_eq!(*base.0.lock().unwrap(), 1);
     }
 
     #[test]

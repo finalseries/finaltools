@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use crate::offer::ContentAction;
 use crate::registry::Named;
+use crate::tools::Rgb;
 
 /// What an action row runs (REQ-304). Every match on it is exhaustive, so a new kind is handled everywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,13 +24,14 @@ impl Action {
         }
     }
 
-    /// It hands its target to a window of its own (a browser, the file manager, a terminal); when it does not, the
-    /// focus goes back to the window in front at summon (REQ-306). Copy path opens none.
+    /// It hands its target to a window of its own (a browser, the file manager, a terminal, the system's snipping
+    /// tool); when it does not, the focus goes back to the window in front at summon (REQ-306). Copy path opens none,
+    /// and of the named actions only screenshot does (REQ-336).
     pub fn opens_window(&self) -> bool {
         match self {
             Action::Content(ContentAction::CopyPath(_)) => false,
             Action::Content(_) => true,
-            Action::Named(_) => false,
+            Action::Named(n) => *n == Named::Screenshot,
         }
     }
 }
@@ -38,6 +40,11 @@ impl Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
+    /// Ended with nothing done and nothing to say: the history switch refused by the summon gate (02's CW-14), a
+    /// cancelled pick, or a tool whose user went to another window before it showed.
+    Cancelled,
+    /// The colour picker picked this colour and it is on the clipboard (REQ-337).
+    Picked(Rgb),
     Failed(Failure),
 }
 
@@ -79,6 +86,12 @@ pub enum Failure {
     ClipboardLate,
     /// The action's time ran out, or the launcher was summoned again, before it acted.
     TooLate,
+    /// Window info: no window was in front at summon, or it has closed since (REQ-334).
+    NoWindow,
+    /// Screenshot: the system's snipping tool is switched off by policy (REQ-336).
+    Disabled,
+    /// A tool's window did not get the foreground and the keyboard focus, so it did not stay.
+    NoFocus,
 }
 
 /// The system calls behind the five power and session actions (REQ-312 to REQ-314).

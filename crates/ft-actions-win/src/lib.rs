@@ -1,7 +1,8 @@
 //! Every operating-system effect of a built-in action, and every read one needs, behind [`System`]. [`run`] is the
 //! only caller; tests hand it a fake. A `desktop-tests` build has no [`Shell`]: the program uses [`Recorder`],
 //! which keeps the addresses and network paths it is handed instead of handing them to a browser or to Explorer,
-//! and every terminal start but one of the test helpers a test names.
+//! every terminal start but one of the test helpers a test names, and every screenshot instead of starting the
+//! snipping tool.
 //! This line names `Shell`; it compiles in every build but a `desktop-tests` one:
 //!
 #![cfg_attr(feature = "desktop-tests", doc = "```compile_fail")]
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use ft_actions_core::content::Unread;
 use ft_actions_core::offer::{ContentAction, OpenInTerminal, StartAt};
 use ft_actions_core::recognize::{expand_path, PathForm};
+use ft_actions_core::registry::Named;
 use ft_actions_core::terminal::{launches, refused_spelling, start_folder, CustomCommand, Launch, Refusal, Started, Terminal};
 
 pub use ft_actions_core::action::{Action, Failure, Outcome, Power};
@@ -74,6 +76,11 @@ pub trait System: Send + Sync {
         let _ = p;
         Outcome::Failed(Failure::Refused)
     }
+    /// The system's snipping tool, asked for a rectangle capture (REQ-336). Refused unless a system provides it:
+    /// [`Shell`] calls the tool, and [`Recorder`] keeps it in a test build.
+    fn snip(&self) -> Outcome {
+        Outcome::Failed(Failure::Refused)
+    }
     /// The text on the clipboard for copy path (REQ-331).
     fn copy_text(&self, text: &str) -> Outcome {
         let _ = text;
@@ -109,7 +116,9 @@ pub trait System: Send + Sync {
 pub fn run(action: &Action, system: &dyn System) -> Outcome {
     let c = match action {
         Action::Content(c) => c,
-        // Clear usage history is the launcher's own, and the tools come later: neither reaches the system here.
+        // Screenshot hands over to the system's snipping tool. Clear usage history is the launcher's own, and window
+        // info, clipboard history and the colour picker are the launcher's windows: none of them reaches the system.
+        Action::Named(Named::Screenshot) => return system.snip(),
         Action::Named(n) => return n.power().map_or(Outcome::Failed(Failure::Refused), |p| system.power(p)),
     };
     match c {
@@ -295,6 +304,9 @@ impl System for Shell {
     fn start(&self, s: &Start) -> Outcome {
         start::start(s)
     }
+    fn snip(&self) -> Outcome {
+        shell::snip()
+    }
 }
 
 /// What a [`Recorder`] was handed instead of a browser or Explorer. Its `Debug` names the kind only.
@@ -307,6 +319,8 @@ pub enum Handed {
     /// A terminal start that was not a test helper's: the file, the arguments, the start folder, and whether it
     /// came from the custom command.
     Start { exe: String, args: Vec<String>, dir: String, custom: bool },
+    /// A screenshot: the snipping tool would have been asked for a capture.
+    Snip,
 }
 
 #[cfg(feature = "desktop-tests")]
@@ -317,13 +331,14 @@ impl std::fmt::Debug for Handed {
             Handed::Explorer(_) => f.write_str("Explorer(..)"),
             Handed::Power(p) => write!(f, "Power({p:?})"),
             Handed::Start { custom, .. } => f.debug_struct("Start").field("custom", custom).finish_non_exhaustive(),
+            Handed::Snip => f.write_str("Snip"),
         }
     }
 }
 
 /// The system of a `desktop-tests` build: real reads and real file manager windows on local paths, and a record in
-/// place of every address, network path and power call, so a test never starts a browser, contacts a host, or locks,
-/// sleeps, signs out, restarts or shuts down the machine. A terminal starts only when its file is one of `helpers`,
+/// place of every address, network path, power call and screenshot, so a test never starts a browser or the snipping
+/// tool, contacts a host, or locks, sleeps, signs out, restarts or shuts down the machine. A terminal starts only when its file is one of `helpers`,
 /// the test's own copies; every other start is recorded. Clones share the record.
 #[cfg(feature = "desktop-tests")]
 #[derive(Clone, Default)]
@@ -377,6 +392,9 @@ impl System for Recorder {
     }
     fn power(&self, p: Power) -> Outcome {
         self.keep(Handed::Power(p))
+    }
+    fn snip(&self) -> Outcome {
+        self.keep(Handed::Snip)
     }
     fn find(&self, file: &str) -> Option<PathBuf> {
         shell::find(file)

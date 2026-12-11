@@ -64,12 +64,13 @@ fn windows_folder() -> Option<String> {
     Some(unsafe { crate::util::take_co_string(p) }).filter(|w| !w.is_empty())
 }
 
-/// The full path of process `pid`'s program, with no message to any of its windows.
-fn program_of(pid: u32) -> Option<String> {
+/// The full path of process `pid`'s program, with no message to any of its windows. The buffer holds the longest
+/// path Windows has (32 767 units and the end).
+pub(crate) fn program_of(pid: u32) -> Option<String> {
     // SAFETY: a query-only handle, closed once; the buffer outlives the call.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 1024];
+        let mut buf = vec![0u16; 32_768];
         let mut len = buf.len() as u32;
         let named = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(process);
