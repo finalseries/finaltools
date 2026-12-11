@@ -2202,6 +2202,7 @@ pub fn double_click_client(hwnd: HWND, x: i32, y: i32) {
     let click = [mouse_at(p.x, p.y, MOUSEEVENTF_LEFTDOWN), mouse_at(p.x, p.y, MOUSEEVENTF_LEFTUP)];
     send_raw(&click);
     std::thread::sleep(Duration::from_millis(40));
+    check_point(p.x, p.y);
     send_raw(&click);
     std::thread::sleep(Duration::from_millis(50));
 }

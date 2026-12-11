@@ -4510,8 +4510,9 @@ mod small_tools {
     use super::*;
     use ft_launcher_core::placement::Dpi;
     use ft_launcher_win::app::WM_TEST_FRONT;
-    use ft_launcher_win::windows::Win32::Foundation::RECT;
+    use ft_launcher_win::windows::Win32::Foundation::{POINT, RECT};
     use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
     use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
     use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
     use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetGUIThreadInfo, GA_ROOT, GUITHREADINFO};
@@ -4855,8 +4856,55 @@ mod small_tools {
         find_first(&l, "quse", "color-picker");
         // SAFETY: plain query on the launcher's window.
         let dpi = Dpi(unsafe { GetDpiForWindow(l.hwnd) });
-        double_click_client(l.hwnd, dpi.px(200), dpi.px(56 + 22));
-        l.wait("the click on the row runs the pick", |s| s.picker.as_deref() == Some("up"));
+        // The 取色 row, in screen pixels.
+        let mut row = POINT { x: dpi.px(200), y: dpi.px(56 + 22) };
+        // SAFETY: plain conversion on the launcher's window.
+        unsafe {
+            let _ = ClientToScreen(l.hwnd, &mut row);
+        }
+        // A double-click on the row whose second press can never reach a window behind the launcher: the first
+        // press runs the pick; the second goes out only once the overlay covers the row. `click_at` checks the point
+        // right before each press. `first` is taken before the first click's own checks, and the span is read after
+        // the second click returned, so the span is never shorter than the real one between the two presses.
+        let first = Instant::now();
+        click_at(row.x, row.y, false);
+        let pid = l.pid();
+        let at_row = || {
+            let h = window_at(row.x, row.y);
+            // SAFETY: plain query.
+            let root = unsafe { GetAncestor(h, GA_ROOT) };
+            if root.is_invalid() {
+                h
+            } else {
+                root
+            }
+        };
+        let mut last = None;
+        let covered = wait_until(WAIT, || {
+            last = l.try_state();
+            let w = at_row();
+            let up = last.as_ref().is_some_and(|s| s.picker.as_deref() == Some("up"));
+            up && class_of(w) == picker::CLASS && pid_of(w) == pid
+        });
+        assert!(
+            covered,
+            "the click on the row runs the pick and its overlay covers the row: not reached {} ms after the first press; \
+             at the row {}; picker {:?}; the launcher pid {pid}; {}",
+            first.elapsed().as_millis(),
+            describe_window(at_row()),
+            last.map(|s| s.picker),
+            desk_report()
+        );
+        click_at(row.x, row.y, false);
+        let span = first.elapsed();
+        let double = double_click_time();
+        assert!(
+            span <= double,
+            "the second press went out up to {} ms after the first, past the double-click time of {} ms: the rule was not \
+             tested",
+            span.as_millis(),
+            double.as_millis()
+        );
         std::thread::sleep(double_click_time() + Duration::from_millis(150));
         assert_eq!(windows_of_process(picker::CLASS, l.pid()).len(), 1, "the second click did not end it");
         assert!(clipboard_text().as_deref() == Some(SENTINEL), "the second click picked nothing");

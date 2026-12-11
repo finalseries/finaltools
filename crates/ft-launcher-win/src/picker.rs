@@ -668,6 +668,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            #[cfg(feature = "desktop-tests")]
+            log(&format!("picker: inactive, to {}, live {live}", test_window(HWND(lp.0 as *mut _))));
             if live {
                 deactivated(hwnd);
                 return Some(LRESULT(0));
@@ -722,6 +724,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: the time of the message being handled.
             let time = unsafe { GetMessageTime() } as u32;
             input(hwnd, In::LeftDown(time));
+            #[cfg(feature = "desktop-tests")]
+            {
+                if let Some((guard_until, armed)) = with_picker(hwnd, |p| (p.guard_until, p.armed)) {
+                    log(&format!("picker: left press at {time}, guard until {guard_until}, armed {armed}"));
+                }
+            }
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
@@ -768,4 +776,25 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_DPICHANGED => Some(LRESULT(0)),
         _ => None,
     }
+}
+
+/// Test builds only: a window for the launcher log, by handle, class and process (its id and the image's file name);
+/// never a caption or a path.
+#[cfg(feature = "desktop-tests")]
+fn test_window(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return "none".into();
+    }
+    let mut pid = 0u32;
+    let mut class = [0u16; 128];
+    // SAFETY: plain queries; the buffer outlives the call.
+    let n = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetClassNameW(hwnd, &mut class)
+    };
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    let image = crate::front::program_of(pid)
+        .and_then(|p| std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    format!("{:?} class {class:?} process {pid} {image}", hwnd.0)
 }
