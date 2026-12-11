@@ -26,7 +26,8 @@
 //! `ft-probe swatch <title> <x> <y> <rrggbb> <size> [plain]`: a topmost square of one colour that never takes
 //! activation (03's colour picker); with `plain`, not topmost, so every topmost window lies above it. It counts the
 //! left and right button presses and releases it gets: `WM_APP + 4` to it answers the presses, `WM_APP + 5` the
-//! releases.
+//! releases. It alone of the modes is Per-Monitor v2 aware, so `x`, `y` and `size` are physical pixels; if that
+//! awareness cannot be set it exits with status 2 and an error on stderr.
 //!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
 //! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds. A copy named
@@ -205,9 +206,17 @@ thread_local! {
 }
 
 /// The swatch: one colour, `size` pixels square at (x, y), topmost unless `topmost` is false, never activated.
+/// It is Per-Monitor v2 aware, so place and size are physical pixels, as the tests read them;
+/// if the awareness cannot be set it exits with status 2 and says why on stderr.
 fn swatch(title: &str, x: i32, y: i32, rgb: u32, size: i32, topmost: bool) {
     use ft_launcher_win::windows::Win32::Foundation::COLORREF;
     use ft_launcher_win::windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    // SAFETY: a plain call, made once before this process creates any window.
+    if let Err(e) = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        eprintln!("ft-probe swatch: Per-Monitor v2 awareness could not be set: {e}");
+        std::process::exit(2);
+    }
     let colorref = COLORREF(((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16));
     // SAFETY: a window of this test process and its message loop.
     unsafe {

@@ -8,7 +8,7 @@
 //! closed only when they were opened by the test and show one of its own folders, matched by full path.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -2123,21 +2123,41 @@ impl Swatch {
 
     fn spawn(name: &str, x: i32, y: i32, rgb: &str, size: i32, topmost: bool) -> Swatch {
         let title = format!("ft-probe swatch {name} {}", std::process::id());
-        let (x, y, size) = (x.to_string(), y.to_string(), size.to_string());
-        let mut args = vec!["swatch", title.as_str(), x.as_str(), y.as_str(), rgb, size.as_str()];
+        let (xs, ys, sizes) = (x.to_string(), y.to_string(), size.to_string());
+        let mut args = vec!["swatch", title.as_str(), xs.as_str(), ys.as_str(), rgb, sizes.as_str()];
         if !topmost {
             args.push("plain");
         }
-        let child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(args));
+        let mut child =
+            ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(args).stderr(Stdio::piped()));
         let mut hwnd = HWND::default();
+        let mut ended = None;
+        let shown = wait_until(WAIT, || {
+            if let Ok(Some(status)) = child.0.try_wait() {
+                ended = Some(status);
+                return true;
+            }
+            hwnd = find("FtSwatch", &title).unwrap_or_default();
+            !hwnd.is_invalid() && is_shown(hwnd)
+        });
+        if let Some(status) = ended {
+            use std::io::Read;
+            let mut err = String::new();
+            if let Some(mut pipe) = child.0.stderr.take() {
+                let _ = pipe.read_to_string(&mut err);
+            }
+            panic!("the swatch {name}: ft-probe ended before showing it ({status}): {}", err.trim());
+        }
+        assert!(shown, "the swatch {name}");
+        // Its real place and size must be the ones asked: a test that places it in physical pixels relies on that.
+        let rect = rect_of(hwnd);
+        let real = (rect.left, rect.top, rect.right, rect.bottom);
+        let asked = (x, y, x + size, y + size);
         assert!(
-            wait_until(WAIT, || {
-                hwnd = find("FtSwatch", &title).unwrap_or_default();
-                !hwnd.is_invalid() && is_shown(hwnd)
-            }),
-            "the swatch {name}"
+            real == asked,
+            "the swatch {name} is at {real:?}, not at {asked:?} as asked (left, top, right, bottom in screen pixels)"
         );
-        Swatch { _child: child, hwnd, rect: rect_of(hwnd) }
+        Swatch { _child: child, hwnd, rect }
     }
 
     /// Its centre, in screen pixels.

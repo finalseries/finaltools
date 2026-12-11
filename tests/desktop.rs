@@ -4714,8 +4714,11 @@ mod small_tools {
             // SAFETY: plain query.
             unsafe { GetAncestor(h, GA_ROOT) }
         };
-        // What is at a swatch's centre, for a failure: handle, process, image and class; never a caption.
-        let seen = |sw: &Swatch| format!("at its centre {}; the swatch {:?}", describe_window(at(sw)), sw.hwnd);
+        // What is at a swatch's centre, for a failure: handle, process, image and class; never a caption. Then the
+        // swatch's handle and rectangle.
+        let seen = |sw: &Swatch| {
+            format!("at its centre {}; the swatch {:?} at {:?}", describe_window(at(sw)), sw.hwnd, sw.rect)
+        };
         // Before the launcher and the notice are meant to cover them, nothing does: each swatch is the window at
         // its centre.
         for (name, sw) in [("B", &b), ("C", &c)] {
@@ -4723,11 +4726,22 @@ mod small_tools {
         }
         let n = fail_once();
         // The notice is topmost and C is not: once the notice shows, it covers C.
-        assert!(wait_until(WAIT, || at(&c) == n), "the notice covers C: {}; the notice {n:?}", seen(&c));
+        assert!(
+            wait_until(WAIT, || at(&c) == n),
+            "the notice covers C: {}; the notice {n:?} at {:?}",
+            seen(&c),
+            rect_of(n)
+        );
         l.summon();
         find_first(&l, "quse", "color-picker");
-        assert!(at(&b) == l.hwnd, "the launcher covers B: {}; the launcher {:?}", seen(&b), l.hwnd);
-        assert!(at(&c) == n, "the notice still covers C: {}; the notice {n:?}", seen(&c));
+        assert!(
+            at(&b) == l.hwnd,
+            "the launcher covers B: {}; the launcher {:?} at {:?}",
+            seen(&b),
+            l.hwnd,
+            rect_of(l.hwnd)
+        );
+        assert!(at(&c) == n, "the notice still covers C: {}; the notice {n:?} at {:?}", seen(&c), rect_of(n));
         press(VK_RETURN);
         picker_up(&l, "the first pick up");
         let (x, y) = c.centre();
@@ -4736,7 +4750,13 @@ mod small_tools {
         picker_gone(&l, "the first pick ends");
         l.summon();
         find_first(&l, "quse", "color-picker");
-        assert!(at(&b) == l.hwnd, "the launcher covers B again: {}; the launcher {:?}", seen(&b), l.hwnd);
+        assert!(
+            at(&b) == l.hwnd,
+            "the launcher covers B again: {}; the launcher {:?} at {:?}",
+            seen(&b),
+            l.hwnd,
+            rect_of(l.hwnd)
+        );
         press(VK_RETURN);
         picker_up(&l, "the second pick up");
         let (x, y) = b.centre();
