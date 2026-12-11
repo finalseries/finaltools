@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -196,9 +196,15 @@ pub fn image_of(pid: u32) -> Option<PathBuf> {
 /// the values it named. `None` for every other test, whose output is as it always was.
 static WITHHELD: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
+/// Counts the guards installed. The foreground watcher notes the count it prepared an entry under, and an entry
+/// prepared before the latest [`withhold`] is dropped, so a caption formatted without a guard never reaches a
+/// guarded timeline.
+static GUARDS: AtomicU64 = AtomicU64::new(0);
+
 /// While this lives, failure output withholds at its source what can come from a person's screen: no window caption
-/// at all ([`describe_window`]); in the state's `Debug` no action target, notice, history row text or preview,
-/// attached label, front folder or opened address; in a timeout's launcher log no line holding a notice or a path.
+/// at all ([`describe_window`]); in the state's `Debug` no edit contents (the launcher's query, the history's search
+/// text), action target, notice, history row text or preview, attached label, front folder or opened address; in a
+/// timeout's launcher log no line holding a notice or a path.
 /// Class names, handles, process ids, action ids and counts stay. A value named with [`withhold_value`] is also
 /// replaced wherever it appears, a second layer that nothing depends on. Tests still compare the raw fields.
 pub struct Withholding(());
@@ -206,6 +212,8 @@ pub struct Withholding(());
 /// Starts withholding; see [`Withholding`]. The timeline starts empty, so it holds nothing noted before.
 pub fn withhold() -> Withholding {
     *WITHHELD.lock().unwrap_or_else(|p| p.into_inner()) = Some(Vec::new());
+    // Counted before the clear: an entry prepared earlier and appended after the clear sees the new count.
+    GUARDS.fetch_add(1, Ordering::SeqCst);
     TIMELINE.lock().unwrap_or_else(|p| p.into_inner()).clear();
     Withholding(())
 }
@@ -472,8 +480,17 @@ pub fn person_typed() -> bool {
 }
 
 pub fn note(what: &str) {
+    note_prepared(None, what);
+}
+
+/// Appends `what` unless it was prepared under a guard count (`prepared`) that is no longer the current one. The
+/// count is read under the timeline's lock, so a [`withhold`] either clears the entry or makes it stale.
+fn note_prepared(prepared: Option<u64>, what: &str) {
     let ms = since_start_ms();
     let mut t = TIMELINE.lock().unwrap_or_else(|p| p.into_inner());
+    if prepared.is_some_and(|g| g != GUARDS.load(Ordering::SeqCst)) {
+        return;
+    }
     if t.len() < 2000 {
         t.push(format!("+{ms:>6} ms {what}"));
     }
@@ -494,7 +511,9 @@ fn restart_timeline() {
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
-    note(&format!("foreground -> {}", describe_window(hwnd)));
+    // The count is read before the description is formatted: a guard installed in between makes the entry stale.
+    let guards = GUARDS.load(Ordering::SeqCst);
+    note_prepared(Some(guards), &format!("foreground -> {}", describe_window(hwnd)));
 }
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1368,8 +1387,11 @@ impl std::fmt::Debug for StateFields<'_> {
         let addresses = |v: &Vec<String>| -> Vec<String> { if private { vec!["(withheld)".to_string(); v.len()] } else { v.clone() } };
         let (opened, explorer) = (addresses(&this.opened), addresses(&this.explorer));
         let info: Vec<String> = this.info.iter().map(|(label, _)| format!("{label}: (withheld)")).collect();
+        // Edit contents can be pasted without a key being typed, so a guard withholds both whatever was seen.
+        let edit = |t: &String| if private { "(withheld)".to_string() } else { t.clone() };
+        let (text, htext) = (edit(&this.text), edit(&this.htext));
         f.debug_struct("State")
-            .field("text", &this.text)
+            .field("text", &text)
             .field("rect", &this.rect)
             .field("selected", &this.selected)
             .field("rows", &this.rows)
@@ -1381,7 +1403,7 @@ impl std::fmt::Debug for StateFields<'_> {
             .field("entries", &this.entries)
             .field("mode", &this.mode)
             .field("origin", &this.origin)
-            .field("htext", &this.htext)
+            .field("htext", &htext)
             .field("hsearching", &this.hsearching)
             .field("hfilter", &this.hfilter)
             .field("hselected", &this.hselected)
