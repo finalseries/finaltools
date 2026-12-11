@@ -579,11 +579,69 @@ fn every_refusal_starts_nothing() {
     assert_eq!(fake.starts(), [start(PWSH, &[], r"D:\a;b", false)]);
 }
 
+/// A system every call to which fails the test.
+struct NoCall;
+
+impl System for NoCall {
+    fn home(&self) -> Option<String> {
+        panic!("home was asked")
+    }
+    fn variable(&self, _: &str) -> Option<String> {
+        panic!("a variable was asked")
+    }
+    fn kind(&self, _: &Path) -> Option<Kind> {
+        panic!("a kind was read")
+    }
+    fn open_address(&self, _: &str) -> Outcome {
+        panic!("an address was opened")
+    }
+    fn open_folder(&self, _: &Path) -> Outcome {
+        panic!("a folder was opened")
+    }
+    fn select_in_folder(&self, _: &Path) -> Outcome {
+        panic!("a file was selected")
+    }
+    fn select_in_explorer(&self, _: &Path) -> Outcome {
+        panic!("Explorer was handed a path")
+    }
+    fn power(&self, _: ft_actions_win::Power) -> Outcome {
+        panic!("a power call was made")
+    }
+    fn copy_text(&self, _: &str) -> Outcome {
+        panic!("text was copied")
+    }
+    fn find(&self, _: &str) -> Option<PathBuf> {
+        panic!("a preset was looked for")
+    }
+    fn identify(&self, _: &str) -> Result<(PathBuf, String), Failure> {
+        panic!("a program was identified")
+    }
+    fn start(&self, _: &Start) -> Outcome {
+        panic!("a terminal was started")
+    }
+    fn go_ahead(&self) -> bool {
+        panic!("the deadline was asked")
+    }
+    fn wt_dot(&self) -> bool {
+        panic!("the Windows Terminal switch was asked")
+    }
+}
+
 /// REQ-333, SAFE-302 and the operator's decision 3: the settings file keeps a custom command the check refuses, so
-/// the check when it runs is the one that stops it, before any call to the system: no variable, no identification,
-/// no start. The last line names a program that is no shell and hands the folder to `cmd` after it.
+/// the check when it runs is the one that stops it. It comes first, before the target is resolved: whatever the
+/// target (a folder, an item whose kind is read only when it runs, one that is gone, a network folder, the File
+/// Explorer window in front, one that gave no folder), the refusal is `CommandRefused` and no call reaches the
+/// system. The last line names a program that is no shell and hands the folder to `cmd` after it.
 #[test]
 fn req_333_a_kept_command_the_check_refuses_is_refused_when_it_runs() {
+    let targets = [
+        (items(&[r"D:\a & calc"], ItemKind::Folder), None),
+        (items(&[r"D:\a & calc"], ItemKind::Unknown), None),
+        (items(&[r"D:\gone\a.txt"], ItemKind::Unknown), None),
+        (items(&[r"\\host\share\x"], ItemKind::Unknown), None),
+        (None, explorer(Ok(r"D:\a & calc".into()))),
+        (None, explorer(Err(Unread::NoPath))),
+    ];
     for (json, line) in [
         (r#""""#, ""),
         (r#""term.exe""#, "term.exe"),
@@ -595,15 +653,14 @@ fn req_333_a_kept_command_the_check_refuses_is_refused_when_it_runs() {
         let text = format!(r#"{{ "v": 1, "data": {{ "terminal": "custom", "custom_command": {json} }} }}"#);
         let settings = decode(&text).unwrap_or_else(|e| panic!("{line:?}: {e:?}"));
         assert_eq!(settings.terminal.custom_command(), line, "kept as written");
-        let attached = items(&[r"D:\a & calc"], ItemKind::Folder);
-        let list = match offer(&Context { attached: attached.as_ref(), typed: "", window: None }, &settings) {
-            Offer::Attached(list) => list,
-            other => panic!("{other:?}"),
-        };
-        let action = Action::Content(list.into_iter().find(|c| c.kind() == ContentKind::OpenInTerminal).expect("open in terminal"));
-        let fake = Fake::new().identifies(r"C:\Tools\tool.exe", r"C:\Tools\tool.exe").found("wt.exe", WT);
-        assert_eq!(run(&action, &fake), Outcome::Failed(Failure::CommandRefused), "{line:?}");
-        assert_eq!(fake.calls(), [], "{line:?}: no call to the system");
+        for (n, (attached, window)) in targets.iter().enumerate() {
+            let list = match offer(&Context { attached: attached.as_ref(), typed: "", window: window.as_ref() }, &settings) {
+                Offer::Attached(list) | Offer::Idle(list) => list,
+                other => panic!("{other:?}"),
+            };
+            let action = Action::Content(list.into_iter().find(|c| c.kind() == ContentKind::OpenInTerminal).expect("open in terminal"));
+            assert_eq!(run(&action, &NoCall), Outcome::Failed(Failure::CommandRefused), "{line:?}, target {n}");
+        }
     }
 }
 
