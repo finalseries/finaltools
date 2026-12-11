@@ -80,7 +80,7 @@ fn spec_2_8_an_unknown_action_id_is_skipped() {
 }
 
 #[test]
-fn req_321_333_a_value_that_is_refused_makes_the_file_unusable() {
+fn req_321_a_value_that_is_refused_makes_the_file_unusable() {
     let engines = |second: &str| {
         format!(
             r#"{{ "v": 1, "data": {{ "engines": [
@@ -106,22 +106,35 @@ fn req_321_333_a_value_that_is_refused_makes_the_file_unusable() {
             engines(r#"{ "name": " ", "template": "https://b.example/?q={q}", "enabled": true }"#),
             LoadError::Engine { index: 1, error: EngineError::EmptyName },
         ),
-        (
-            r#"{ "v": 1, "data": { "terminal": "custom" } }"#.to_owned(),
-            LoadError::CustomCommand(CommandError::Empty),
-        ),
-        (
-            r#"{ "v": 1, "data": { "terminal": "custom", "custom_command": "wt.exe -d ." } }"#.to_owned(),
-            LoadError::CustomCommand(CommandError::NoPlaceholder),
-        ),
-        (
-            r#"{ "v": 1, "data": { "terminal": "custom", "custom_command": "{path}\\t.exe" } }"#.to_owned(),
-            LoadError::CustomCommand(CommandError::PlaceholderInProgram),
-        ),
     ];
     for (text, error) in cases {
         assert_eq!(decode(&text), Err(error), "{text}");
     }
+}
+
+/// REQ-333 and the operator's decision 3: a custom command the check refuses is kept as written with the custom
+/// terminal chosen, and costs none of the other settings; it is refused when it runs.
+#[test]
+fn req_333_a_refused_custom_command_is_kept_with_the_other_settings() {
+    for (json, line) in [
+        (r#""""#, ""),
+        (r#""term.exe""#, "term.exe"),
+        (r#""term.exe\n{path}""#, "term.exe\n{path}"),
+        (r#""{path}\\t.exe""#, r"{path}\t.exe"),
+        (r#""cmd /k cd {path}""#, "cmd /k cd {path}"),
+    ] {
+        let text = format!(
+            r#"{{ "v": 1, "data": {{ "bring_in_seconds": 10, "terminal": "custom", "custom_command": {json}, "disabled": ["shut-down"] }} }}"#
+        );
+        let s = decode(&text).unwrap_or_else(|e| panic!("{line:?}: {e:?}"));
+        assert_eq!((s.terminal.choice(), s.terminal.custom_command()), (Terminal::Custom, line), "{line:?}");
+        assert_eq!(s.bring_in, BringIn::TenSeconds, "{line:?}");
+        assert_eq!(s.disabled, BTreeSet::from([Named::ShutDown.into()]), "{line:?}");
+        assert_eq!(s.engines, default_engines(), "{line:?}");
+        assert_eq!(decode(&encode(&s)), Ok(s), "{line:?}");
+    }
+    let none = decode(r#"{ "v": 1, "data": { "terminal": "custom" } }"#).unwrap();
+    assert_eq!((none.terminal.choice(), none.terminal.custom_command()), (Terminal::Custom, ""));
 }
 
 #[test]

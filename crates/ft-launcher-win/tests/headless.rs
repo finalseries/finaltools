@@ -466,6 +466,27 @@ fn an_unreadable_actions_file_is_set_aside_and_defaults_apply() {
     assert!(!store.load_action_settings().enabled(ft_actions_core::registry::ContentKind::WebSearch), "a good file is read");
 }
 
+/// The operator's decision 3 on 7.3: a custom command the check refuses does not make `actions.json` unusable at
+/// start. The file stays where it is, nothing is set aside, and every setting in it is read; the command is
+/// checked when it runs.
+#[test]
+fn an_actions_file_with_a_refused_custom_command_is_kept() {
+    use ft_actions_core::registry::ContentKind::WebSearch;
+    use ft_actions_core::settings::{BringIn, FILE};
+    use ft_actions_core::terminal::Terminal;
+    let t = Temp::new("actions-custom-kept");
+    let text = r#"{ "v": 1, "data": { "bring_in_seconds": 10, "terminal": "custom", "custom_command": "cmd /k cd {path}", "disabled": ["web-search"] } }"#;
+    std::fs::write(t.0.join(FILE), text).unwrap();
+    let store = Store::open(&t.0).unwrap();
+    let s = store.load_action_settings();
+    assert_eq!((s.terminal.choice(), s.terminal.custom_command()), (Terminal::Custom, "cmd /k cd {path}"));
+    assert_eq!(s.bring_in, BringIn::TenSeconds);
+    assert!(!s.enabled(WebSearch), "the other settings are read");
+    assert_eq!(std::fs::read_to_string(t.0.join(FILE)).unwrap(), text, "the file is where it was, unchanged");
+    let aside = std::fs::read_dir(&t.0).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("actions.json.unreadable-")).count();
+    assert_eq!(aside, 0, "nothing set aside");
+}
+
 /// Spec 2.8: a change to `actions.json` while running reaches the link; a change that does not parse is left alone,
 /// so the last good settings stay (the operator's decision 7.3).
 #[test]

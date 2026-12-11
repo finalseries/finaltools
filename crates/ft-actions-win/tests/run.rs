@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use ft_actions_core::content::{Attached, Context, FileRef, FrontWindow, ItemKind, Unread, WindowKind};
 use ft_actions_core::offer::{offer, Offer};
 use ft_actions_core::registry::ContentKind;
-use ft_actions_core::settings::{ActionSettings, TerminalSetting};
+use ft_actions_core::settings::{decode, ActionSettings, TerminalSetting};
 use ft_actions_core::terminal::Terminal;
 use ft_actions_win::{is_test_helper, run, Action, Failure, Kind, Outcome, Start, System};
 
@@ -577,6 +577,34 @@ fn every_refusal_starts_nothing() {
     let fake = Fake { no_dot: true, ..setup() };
     assert_eq!(run(&terminal_in(r"D:\a;b", Terminal::SystemDefault, ""), &fake), Outcome::Done);
     assert_eq!(fake.starts(), [start(PWSH, &[], r"D:\a;b", false)]);
+}
+
+/// REQ-333, SAFE-302 and the operator's decision 3: the settings file keeps a custom command the check refuses, so
+/// the check when it runs is the one that stops it, before any call to the system: no variable, no identification,
+/// no start. The last line names a program that is no shell and hands the folder to `cmd` after it.
+#[test]
+fn req_333_a_kept_command_the_check_refuses_is_refused_when_it_runs() {
+    for (json, line) in [
+        (r#""""#, ""),
+        (r#""term.exe""#, "term.exe"),
+        (r#""term.exe\n{path}""#, "term.exe\n{path}"),
+        (r#""{path}\\t.exe""#, r"{path}\t.exe"),
+        (r#""cmd /k cd {path}""#, "cmd /k cd {path}"),
+        (r#""C:\\Tools\\tool.exe cmd /c {path}""#, r"C:\Tools\tool.exe cmd /c {path}"),
+    ] {
+        let text = format!(r#"{{ "v": 1, "data": {{ "terminal": "custom", "custom_command": {json} }} }}"#);
+        let settings = decode(&text).unwrap_or_else(|e| panic!("{line:?}: {e:?}"));
+        assert_eq!(settings.terminal.custom_command(), line, "kept as written");
+        let attached = items(&[r"D:\a & calc"], ItemKind::Folder);
+        let list = match offer(&Context { attached: attached.as_ref(), typed: "", window: None }, &settings) {
+            Offer::Attached(list) => list,
+            other => panic!("{other:?}"),
+        };
+        let action = Action::Content(list.into_iter().find(|c| c.kind() == ContentKind::OpenInTerminal).expect("open in terminal"));
+        let fake = Fake::new().identifies(r"C:\Tools\tool.exe", r"C:\Tools\tool.exe").found("wt.exe", WT);
+        assert_eq!(run(&action, &fake), Outcome::Failed(Failure::CommandRefused), "{line:?}");
+        assert_eq!(fake.calls(), [], "{line:?}: no call to the system");
+    }
 }
 
 /// A desktop-tests build starts a terminal only when its file is exactly one of the test's helpers.

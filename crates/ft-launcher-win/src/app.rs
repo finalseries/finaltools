@@ -2320,7 +2320,7 @@ fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
         Failure::Gone => format!("无法{name}：文件资源管理器窗口已关闭。"),
         Failure::Missing => format!("无法{name}：文件或文件夹不存在，或没有访问权限。"),
         Failure::NotInstalled => "无法在终端打开：所选的终端没有安装。".to_string(),
-        Failure::CommandRefused => "没有执行自定义终端命令：它在运行时被拒绝（程序或 {path} 的位置不安全）。请在设置中检查这条命令。".to_string(),
+        Failure::CommandRefused => "没有执行自定义终端命令：它在运行时被拒绝（命令无效，或程序、{path} 的位置不安全）。请在设置中检查这条命令。".to_string(),
         Failure::TooLong => "无法在终端打开：文件夹路径太长。".to_string(),
         Failure::Semicolon => "文件夹名含有「;」，Windows Terminal 无法在此打开。".to_string(),
         Failure::Unsupported => "无法在终端打开：不在网络文件夹中打开终端。".to_string(),

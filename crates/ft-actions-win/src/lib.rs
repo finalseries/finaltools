@@ -211,7 +211,7 @@ fn presets(preset: Terminal, dir: &str, system: &dyn System) -> Outcome {
 /// names identified without starting it, an `.exe`, then the line planned for that file (SAFE-302).
 fn custom(line: &str, dir: &str, system: &dyn System) -> Outcome {
     let refused = |r: Refusal| Outcome::Failed(if r == Refusal::Semicolon { Failure::Semicolon } else { Failure::CommandRefused });
-    // The settings keep only a command `parse` accepts while the custom terminal is chosen.
+    // The settings file keeps the line as written, so this is where a line `parse` refuses stops: before any call.
     let Ok(command) = CustomCommand::parse(line) else { return Outcome::Failed(Failure::CommandRefused) };
     let word = match expand_variables(command.program(), system) {
         Some(word) => word,
