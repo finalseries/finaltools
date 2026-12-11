@@ -2128,8 +2128,9 @@ impl Swatch {
         if !topmost {
             args.push("plain");
         }
+        // The probe's stderr is neither captured nor shown: an early exit is reported from its exit status alone.
         let mut child =
-            ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(args).stderr(Stdio::piped()));
+            ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(args).stderr(Stdio::null()));
         let mut hwnd = HWND::default();
         let mut ended = None;
         let shown = wait_until(WAIT, || {
@@ -2141,12 +2142,12 @@ impl Swatch {
             !hwnd.is_invalid() && is_shown(hwnd)
         });
         if let Some(status) = ended {
-            use std::io::Read;
-            let mut err = String::new();
-            if let Some(mut pipe) = child.0.stderr.take() {
-                let _ = pipe.read_to_string(&mut err);
+            match status.code() {
+                Some(2) => {
+                    panic!("the swatch {name}: ft-probe could not make the swatch Per-Monitor v2 aware (exit status 2)")
+                }
+                code => panic!("the swatch {name}: ft-probe ended before showing it (exit status {code:?})"),
             }
-            panic!("the swatch {name}: ft-probe ended before showing it ({status}): {}", err.trim());
         }
         assert!(shown, "the swatch {name}");
         // Its real place and size must be the ones asked: a test that places it in physical pixels relies on that.
