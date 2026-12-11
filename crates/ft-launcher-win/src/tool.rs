@@ -67,6 +67,18 @@ pub fn check(window: HWND, focus: HWND, lost: Lost) -> Result<(), Started> {
     }
 }
 
+/// Every return of a start after the launcher hid that is not [`Started::Up`] passes here, so all are classed alike
+/// (the sketch's §3.2 table): a destruction of the tool's window is row 4, a refusal, whatever else was found; a
+/// deactivation recorded before this return is row 1, the user going elsewhere, silent, whatever else failed;
+/// otherwise what was found stands.
+pub fn after_hide(found: Started, lost: Lost) -> Started {
+    match lost {
+        Lost::Destroyed => Started::Failed(Failure::Refused),
+        Lost::Inactive => Started::WentElsewhere,
+        Lost::Nothing => found,
+    }
+}
+
 /// After the launcher hid, a start that did not come up gives the foreground back itself (the sketch's §3.2): only
 /// for a failure, never when the user went elsewhere, and then by [`give_back`]'s rule.
 pub fn give_back_after(failed: Started, window: HWND, origin: Option<HWND>) {

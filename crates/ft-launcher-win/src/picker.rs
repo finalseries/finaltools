@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::FONT;
-use crate::tool::{check, give_back, give_back_after, Lost, Started};
+use crate::tool::{after_hide, check, give_back, give_back_after, Lost, Started};
 use crate::util::{guarded, log};
 
 /// The overlay's class; the desktop tests find it by this name in the launcher's process.
@@ -354,8 +354,11 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
         return s;
     }
     opened();
-    // From here the launcher is hidden: a failure gives back here; a user who went elsewhere keeps the foreground.
-    let fail = |s: Started| {
+    // From here the launcher is hidden. Every return but `Up` goes through `fail`: classed once more against what was
+    // lost before it, so a remembered deactivation is silent whatever failed; a failure gives back here, and a user
+    // who went elsewhere keeps the foreground.
+    let fail = |found: Started| {
+        let s = after_hide(found, lost());
         if let Some(p) = take() {
             give_back_after(s, p.hwnd, p.origin);
         }

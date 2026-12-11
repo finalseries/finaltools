@@ -192,6 +192,63 @@ pub fn image_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// Values from a person's screen while a test of 03's small tools runs: `Some` while its [`Withholding`] lives, with
+/// the values it named. `None` for every other test, whose output is as it always was.
+static WITHHELD: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// While this lives, failure output withholds what came from a person's screen: the history's row texts and preview,
+/// the attached chip's label, and every value named with [`withhold_value`] (a window title, a program path, a
+/// picked value), wherever it appears. Tests still compare the raw fields.
+pub struct Withholding(());
+
+/// Starts withholding; see [`Withholding`].
+pub fn withhold() -> Withholding {
+    *WITHHELD.lock().unwrap_or_else(|p| p.into_inner()) = Some(Vec::new());
+    Withholding(())
+}
+
+/// Names one more value to withhold while a [`Withholding`] lives; nothing otherwise.
+pub fn withhold_value(value: &str) {
+    if let Some(v) = WITHHELD.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        if !value.is_empty() {
+            v.push(value.to_string());
+        }
+    }
+}
+
+impl Drop for Withholding {
+    fn drop(&mut self) {
+        *WITHHELD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+fn withholding() -> bool {
+    WITHHELD.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
+/// `text` with every withheld value, as written and as `Debug` escapes it, replaced; unchanged when nothing is
+/// withheld.
+pub fn redacted(text: &str) -> String {
+    let Some(mut values) = WITHHELD.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return text.to_string() };
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for v in &values {
+        out = out.replace(v.as_str(), "(withheld)");
+        let escaped = v.escape_debug().to_string();
+        if escaped != *v {
+            out = out.replace(escaped.as_str(), "(withheld)");
+        }
+    }
+    out
+}
+
+/// Whether `h` is 03's window info or one of its boxes: their text is a value of the window it describes.
+fn in_window_info(h: HWND) -> bool {
+    // SAFETY: plain query.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    class_of(if root.is_invalid() { h } else { root }) == ft_launcher_win::info::CLASS
+}
+
 /// A window for a failure message: handle, process id and image name, class, title, and whether it is shown.
 pub fn describe_window(h: HWND) -> String {
     if h.is_invalid() {
@@ -199,9 +256,16 @@ pub fn describe_window(h: HWND) -> String {
     }
     let pid = pid_of(h);
     let image = image_of(pid).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-    // Only a window this test drives is named by its title; another window's title stays private.
-    let title = if driven(h) { format!("{:?}", title_of(h)) } else { "(not shown: not a test window)".into() };
-    format!("{:?} pid {pid} {image} class {:?} title {title} shown {}", h.0, class_of(h), is_shown(h))
+    // Only a window this test drives is named by its title; another window's title stays private, and so does the
+    // text of window info and its boxes, which holds another window's values.
+    let title = if !driven(h) {
+        "(not shown: not a test window)".into()
+    } else if in_window_info(h) {
+        "(withheld: window info's text)".into()
+    } else {
+        format!("{:?}", title_of(h))
+    };
+    redacted(&format!("{:?} pid {pid} {image} class {:?} title {title} shown {}", h.0, class_of(h), is_shown(h)))
 }
 
 /// What the desk looks like now, for a failure message: the foreground window and the window under the pointer.
@@ -211,13 +275,13 @@ pub fn desk_report() -> String {
     unsafe {
         let _ = GetCursorPos(&mut p);
     }
-    format!(
+    redacted(&format!(
         "foreground: {}; pointer at ({}, {}) over: {}",
         describe_window(foreground()),
         p.x,
         p.y,
         describe_window(window_at(p.x, p.y))
-    )
+    ))
 }
 
 /// Whether a window belongs to a process this test drives: one it registered, or a probe copy in one of the
@@ -400,8 +464,8 @@ pub fn note(what: &str) {
 
 /// The recorded timeline, one event per line.
 pub fn timeline() -> String {
-    TIMELINE.lock().unwrap_or_else(|p| p.into_inner()).join("
-")
+    redacted(&TIMELINE.lock().unwrap_or_else(|p| p.into_inner()).join("
+"))
 }
 
 fn restart_timeline() {
@@ -519,18 +583,20 @@ pub fn unicode_input(u: u16, up: bool) -> INPUT {
     }
 }
 
-fn send_raw(inputs: &[INPUT]) {
+/// Injects `inputs`; returns how many events Windows accepted.
+fn send_raw(inputs: &[INPUT]) -> u32 {
     // SAFETY: injecting input structures built here.
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if n as usize != inputs.len() {
         note(&format!("SendInput injected {n} of {} events", inputs.len()));
     }
+    n
 }
 
-/// Keys, after a quiet desk (unless the test is in the middle of its own chord or holds its own button) and checking
-/// the foreground window.
+/// Keys, after a quiet desk (unless the test is in the middle of its own chord) and checking the foreground
+/// window.
 pub fn send_keys(inputs: &[INPUT]) {
-    if KIT_HELD.lock().unwrap_or_else(|p| p.into_inner()).is_empty() && !KIT_BUTTON.load(Ordering::SeqCst) {
+    if KIT_HELD.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
         quiet_desk();
     }
     check_keys();
@@ -1247,55 +1313,75 @@ pub struct State {
 const PICKED: &str = "已复制颜色值";
 
 /// Withholds what came from a person's screen: window info's values (a title, a program's path) and a picked colour
-/// show as withheld, the labels and the rest as they are. Tests compare the fields themselves.
+/// show as withheld, the labels and the rest as they are; while a [`Withholding`] lives, also the history's texts,
+/// the attached label and every value it names. Tests compare the fields themselves.
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let notice = self.notice.as_deref().map(|n| if n.starts_with(PICKED) { format!("{PICKED} (value withheld)") } else { n.to_string() });
-        let info: Vec<String> = self.info.iter().map(|(label, _)| format!("{label}: (withheld)")).collect();
+        let shown = if f.alternate() { format!("{:#?}", StateFields(self)) } else { format!("{:?}", StateFields(self)) };
+        f.write_str(&redacted(&shown))
+    }
+}
+
+/// [`State`]'s fields for its `Debug`.
+struct StateFields<'a>(&'a State);
+
+impl std::fmt::Debug for StateFields<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let this = self.0;
+        let private = withholding();
+        let hrows: Vec<HRow> = this
+            .hrows
+            .iter()
+            .map(|r| if private { HRow { text: "(withheld)".into(), ..r.clone() } } else { r.clone() })
+            .collect();
+        let hpreview = this.hpreview.as_ref().map(|p| if private { "(withheld)".to_string() } else { p.clone() });
+        let attached = this.attached.as_ref().map(|a| if private { AttachedLine { label: "(withheld)".into(), ..a.clone() } } else { a.clone() });
+        let notice = this.notice.as_deref().map(|n| if n.starts_with(PICKED) { format!("{PICKED} (value withheld)") } else { n.to_string() });
+        let info: Vec<String> = this.info.iter().map(|(label, _)| format!("{label}: (withheld)")).collect();
         f.debug_struct("State")
-            .field("text", &self.text)
-            .field("rect", &self.rect)
-            .field("selected", &self.selected)
-            .field("rows", &self.rows)
-            .field("status", &self.status)
-            .field("headers", &self.headers)
-            .field("menu", &self.menu)
+            .field("text", &this.text)
+            .field("rect", &this.rect)
+            .field("selected", &this.selected)
+            .field("rows", &this.rows)
+            .field("status", &this.status)
+            .field("headers", &this.headers)
+            .field("menu", &this.menu)
             .field("notice", &notice)
-            .field("all_scanned", &self.all_scanned)
-            .field("entries", &self.entries)
-            .field("mode", &self.mode)
-            .field("origin", &self.origin)
-            .field("htext", &self.htext)
-            .field("hsearching", &self.hsearching)
-            .field("hfilter", &self.hfilter)
-            .field("hselected", &self.hselected)
-            .field("htop", &self.htop)
-            .field("hstatus", &self.hstatus)
-            .field("hplace", &self.hplace)
-            .field("hrows", &self.hrows)
-            .field("hpreview", &self.hpreview)
-            .field("hreadouts", &self.hreadouts)
-            .field("hscroll", &self.hscroll)
-            .field("dialog", &self.dialog)
-            .field("actions", &self.actions)
-            .field("pick", &self.pick)
-            .field("opened", &self.opened)
-            .field("explorer", &self.explorer)
-            .field("build", &self.build)
-            .field("confirm", &self.confirm)
-            .field("step_shown", &self.step_shown)
-            .field("ran", &self.ran)
-            .field("lines", &self.lines)
-            .field("attached", &self.attached)
-            .field("front", &self.front)
-            .field("front_shown", &self.front_shown)
-            .field("direct_opens_failed", &self.direct_opens_failed)
-            .field("direct_owner_ok", &self.direct_owner_ok)
-            .field("started", &self.started)
-            .field("snipped", &self.snipped)
-            .field("info_up", &self.info_up)
+            .field("all_scanned", &this.all_scanned)
+            .field("entries", &this.entries)
+            .field("mode", &this.mode)
+            .field("origin", &this.origin)
+            .field("htext", &this.htext)
+            .field("hsearching", &this.hsearching)
+            .field("hfilter", &this.hfilter)
+            .field("hselected", &this.hselected)
+            .field("htop", &this.htop)
+            .field("hstatus", &this.hstatus)
+            .field("hplace", &this.hplace)
+            .field("hrows", &hrows)
+            .field("hpreview", &hpreview)
+            .field("hreadouts", &this.hreadouts)
+            .field("hscroll", &this.hscroll)
+            .field("dialog", &this.dialog)
+            .field("actions", &this.actions)
+            .field("pick", &this.pick)
+            .field("opened", &this.opened)
+            .field("explorer", &this.explorer)
+            .field("build", &this.build)
+            .field("confirm", &this.confirm)
+            .field("step_shown", &this.step_shown)
+            .field("ran", &this.ran)
+            .field("lines", &this.lines)
+            .field("attached", &attached)
+            .field("front", &this.front)
+            .field("front_shown", &this.front_shown)
+            .field("direct_opens_failed", &this.direct_opens_failed)
+            .field("direct_owner_ok", &this.direct_owner_ok)
+            .field("started", &this.started)
+            .field("snipped", &this.snipped)
+            .field("info_up", &this.info_up)
             .field("info", &info)
-            .field("picker", &self.picker)
+            .field("picker", &this.picker)
             .finish()
     }
 }
@@ -1536,7 +1622,7 @@ impl Launcher {
             last = self.try_state();
             last.as_ref().is_some_and(&pred)
         });
-        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let log = redacted(&std::fs::read_to_string(&self.log).unwrap_or_default());
         let shown_state = match &last {
             Some(s) if person_typed() => {
                 let mut s = s.clone();
@@ -1893,11 +1979,14 @@ pub fn hold(vk: VIRTUAL_KEY, long: Duration) {
     std::thread::sleep(Duration::from_millis(30));
 }
 
-/// The left button the kit pressed and has not released yet, as [`KIT_HELD`] holds its keys.
-static KIT_BUTTON: AtomicBool = AtomicBool::new(false);
+/// What a test is told when the kit could not let its left button go.
+const LEFT_MAY_BE_DOWN: &str = "the left mouse button may still be down: Windows refused its release three times; \
+press and release the left button once";
 
-/// A left press at a screen point, without its release (03's picker tests split a click). The returned guard owns
-/// the button: [`LeftHeld::release`] lets it go, and so does dropping it, on a failed assertion or a timeout too.
+/// A left press at a screen point, without its release (03's picker tests split a click). The press must be accepted
+/// by Windows, or the test fails here: it cannot pass without having held the button. The returned guard owns the
+/// button: [`LeftHeld::release`] lets it go, and so does dropping it, on a failed assertion or a timeout too. The
+/// desk's quiet check needs no exception for it: the activity monitor counts only a person's (not injected) buttons.
 #[must_use = "the button stays down until the guard is released or dropped"]
 pub fn left_down_at(x: i32, y: i32) -> LeftHeld {
     quiet_desk();
@@ -1909,39 +1998,55 @@ pub fn left_down_at(x: i32, y: i32) -> LeftHeld {
     }
     std::thread::sleep(Duration::from_millis(30));
     check_point(x, y);
+    let accepted = send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTDOWN)]);
+    assert_eq!(accepted, 1, "the left press at ({x}, {y}) was not accepted by Windows: no button is held");
     let held = LeftHeld { down: true };
-    KIT_BUTTON.store(true, Ordering::SeqCst);
-    send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTDOWN)]);
     std::thread::sleep(Duration::from_millis(50));
     held
 }
 
-/// A left button the kit holds down; see [`left_down_at`].
+/// A left button the kit holds down, armed only for a press Windows accepted; see [`left_down_at`].
 pub struct LeftHeld {
     down: bool,
 }
 
 impl LeftHeld {
-    /// Releases the button where the pointer is.
+    /// Releases the button where the pointer is; fails the test when Windows refuses every try, keeping the guard,
+    /// which tries again when it drops.
     pub fn release(mut self) {
-        self.up();
+        assert!(self.up(), "{LEFT_MAY_BE_DOWN}");
     }
 
     /// The release: a button event with no move, so the pointer stays where it is, and no check of the window under
-    /// it, since a button the kit pressed is always let go.
-    fn up(&mut self) {
-        if std::mem::take(&mut self.down) {
-            note("kit: left release where the pointer is");
-            send_raw(&[mouse(MOUSEEVENTF_LEFTUP)]);
-            KIT_BUTTON.store(false, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(50));
+    /// it, since a button the kit pressed is always let go. Up to three tries; the guard owns the button until one
+    /// is accepted. Returns whether the button is up.
+    fn up(&mut self) -> bool {
+        if !self.down {
+            return true;
         }
+        for attempt in 1..=3 {
+            if send_raw(&[mouse(MOUSEEVENTF_LEFTUP)]) == 1 {
+                self.down = false;
+                note("kit: left release where the pointer is");
+                std::thread::sleep(Duration::from_millis(50));
+                return true;
+            }
+            note(&format!("kit: the left release was refused (try {attempt} of 3)"));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 }
 
 impl Drop for LeftHeld {
     fn drop(&mut self) {
-        self.up();
+        if !self.up() {
+            if std::thread::panicking() {
+                eprintln!("{LEFT_MAY_BE_DOWN}");
+            } else {
+                panic!("{LEFT_MAY_BE_DOWN}");
+            }
+        }
     }
 }
 

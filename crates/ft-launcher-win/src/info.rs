@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::FONT;
 use crate::theme::Palette;
-use crate::tool::{check, give_back, give_back_after, Lost, Started};
+use crate::tool::{after_hide, check, give_back, give_back_after, Lost, Started};
 use crate::util::{guarded, log};
 
 /// The window's class; the desktop tests find it by this name in the launcher's process.
@@ -35,9 +35,10 @@ pub const CLASS: &str = "FinalTools.WindowInfo";
 /// Posted to a window closed when it lost activation: it is destroyed once the activation change is over. Its
 /// `wParam` names that closing; any other is ignored.
 const WM_INFO_CLOSE: u32 = WM_APP + 17;
-/// The longest title read, in UTF-16 units. No caption a person reads is this long; a longer one shows the
-/// placeholder, never a cut title.
-pub const TITLE_CEILING: usize = 1 << 20;
+/// The longest title shown, in UTF-16 units: 1,048,574. No caption a person reads is this long; a longer one shows
+/// the placeholder, never a cut title. The read's largest buffer is two units more, one for the terminator and one
+/// that tells a title that fits from a cut one.
+pub const TITLE_MAX: usize = (1 << 20) - 2;
 const ROWS: usize = 7;
 
 /// Where the window goes and how it looks: the launcher's placement and palette at the run.
@@ -141,8 +142,9 @@ pub fn read(origin: Option<HWND>) -> Result<WindowFacts, Failure> {
 }
 
 /// The whole title of another process's window, read without a message to it: the buffer grows until the title fits
-/// with room to spare. `None` (the placeholder) past [`TITLE_CEILING`].
+/// with room to spare. `None` (the placeholder) for a title longer than [`TITLE_MAX`].
 fn title_of(w: HWND) -> Option<String> {
+    const LARGEST: usize = TITLE_MAX + 2;
     let mut size = 1024usize;
     loop {
         let mut buf = vec![0u16; size];
@@ -151,10 +153,10 @@ fn title_of(w: HWND) -> Option<String> {
         if n + 1 < size {
             return Some(String::from_utf16_lossy(&buf[..n]));
         }
-        if size >= TITLE_CEILING {
+        if size >= LARGEST {
             return None;
         }
-        size = (size * 2).min(TITLE_CEILING);
+        size = (size * 2).min(LARGEST);
     }
 }
 
@@ -218,16 +220,21 @@ pub fn start(facts: &WindowFacts, origin: Option<HWND>, launcher: HWND, look: Lo
         return s;
     }
     opened();
-    if let Err(s) = check(hwnd, edits[0], LOST.with(|l| l.get())) {
-        // After the hide: a failure gives back here; a user who went elsewhere keeps the foreground.
+    // After the hide, every return but `Up` is classed against what was lost before it: a failure gives back here; a
+    // user who went elsewhere keeps the foreground.
+    let fail = |found: Started| {
+        let s = after_hide(found, LOST.with(|l| l.get()));
         if let Some(i) = take() {
             give_back_after(s, i.hwnd, i.origin);
         }
-        return s;
+        s
+    };
+    if let Err(s) = check(hwnd, edits[0], LOST.with(|l| l.get())) {
+        return fail(s);
     }
     // Live right after B. The slot still holds it: only a new start could replace it, and none runs inside `opened`.
     if with_info(hwnd, |i| i.live = true).is_none() {
-        return Started::Failed(Failure::Refused);
+        return fail(Started::Failed(Failure::Refused));
     }
     Started::Up
 }

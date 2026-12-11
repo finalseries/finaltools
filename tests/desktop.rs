@@ -4537,7 +4537,8 @@ mod small_tools {
     /// Types `q` into the shown launcher; the first line must be the action `id`, selected.
     fn find_first(l: &Launcher, q: &str, id: &str) -> State {
         let s = l.search(q);
-        assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some(id), "{q}: {:?}", s.actions);
+        let kinds: Vec<&str> = s.actions.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds.first().copied(), Some(id), "{q}: the lines' actions {kinds:?}");
         assert_eq!(s.pick, Some(("action".to_string(), 0)), "{q}: the first line selected");
         s
     }
@@ -4586,6 +4587,7 @@ mod small_tools {
 
     /// A swatch beside the desk's editor.
     fn swatch_beside(desk: &Desk, name: &str, rgb: &str) -> Swatch {
+        withhold_value(&format!("#{rgb}"));
         let e = rect_of(desk.editor);
         Swatch::new(name, e.right + 40, e.top, rgb, 160)
     }
@@ -4596,12 +4598,40 @@ mod small_tools {
     }
 
     /// Text on the clipboard that 02 does not record (the exclusion format beside it).
+    /// Confirmed: it returns once the clipboard holds the text and the exclusion format.
     fn put_uncollected_text(s: &str) {
         let bytes: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
         let exclude = register_format("ExcludeClipboardContentFromMonitorProcessing");
         set_clipboard_formats(&[(13, bytes), (exclude, vec![0])]);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(clipboard_text().as_deref() == Some(s), "the uncollected text on the clipboard");
+        assert!(
+            wait_until(WAIT, || clipboard_text().as_deref() == Some(s) && clipboard_has(exclude)),
+            "the uncollected text and its exclusion on the clipboard"
+        );
+    }
+
+    /// The length of 02's history log in the test's data folder: 02 appends a record there for each copy it records.
+    fn log_len(setup: &Setup) -> u64 {
+        std::fs::metadata(setup.data.join("clipboard").join("history.log")).map_or(0, |m| m.len())
+    }
+
+    /// The log's length once it has not changed for half a second: no record of an earlier copy is on its way.
+    fn settled_log(setup: &Setup) -> u64 {
+        let start = Instant::now();
+        let (mut last, mut since) = (log_len(setup), Instant::now());
+        while since.elapsed() < Duration::from_millis(500) {
+            assert!(start.elapsed() < WAIT, "02's history log kept changing");
+            std::thread::sleep(Duration::from_millis(50));
+            let now = log_len(setup);
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
+        last
+    }
+
+    /// Waits until 02 recorded a copy made after the log was `before` long.
+    fn recorded(setup: &Setup, before: u64, what: &str) {
+        assert!(wait_until(WAIT, || log_len(setup) > before), "{what}: 02 recorded the copy");
     }
 
     fn recent(l: &Launcher, id: &str) -> bool {
@@ -4614,6 +4644,8 @@ mod small_tools {
     fn k23_quse_picks_the_swatch_into_the_clipboard() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st01");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4625,7 +4657,7 @@ mod small_tools {
         let (x, y) = swatch.centre();
         click_at(x, y, false);
         let s = l.wait_notice("K-23: the notice", "已复制颜色值");
-        assert_eq!(s.notice.as_deref(), Some("已复制颜色值 #1E90FF"));
+        assert!(s.notice.as_deref() == Some("已复制颜色值 #1E90FF"), "K-23: the notice names the picked value");
         assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#1E90FF")), "K-23: the picked value on the clipboard");
         picker_gone(&l, "K-23: the pick ends");
         assert_eq!((swatch.presses(), swatch.releases()), (0, 0), "K-23: the click went to the picture, not the swatch");
@@ -4642,6 +4674,8 @@ mod small_tools {
     fn picker_sees_through_the_launcher_and_a_notice() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st02");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4661,6 +4695,8 @@ mod small_tools {
         l.wait_hidden("hidden");
         let n = rect_of(fail_once());
         // Inside the launcher's input row, and the middle of the notice.
+        withhold_value("#22AA44");
+        withhold_value("#AA2244");
         let b = Swatch::new("b", (launcher.left + launcher.right) / 2 - 12, launcher.top + 8, "22AA44", 24);
         let c = Swatch::new("c", (n.left + n.right) / 2 - 12, (n.top + n.bottom) / 2 - 12, "AA2244", 24);
         let at = |sw: &Swatch| {
@@ -4701,6 +4737,8 @@ mod small_tools {
     fn picker_escape_cancels_at_once() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st03");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4735,6 +4773,8 @@ mod small_tools {
     fn picker_right_button_cancels() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st04");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4759,6 +4799,8 @@ mod small_tools {
     fn picker_held_enter_and_a_double_click_on_the_row_pick_nothing() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st05");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4793,6 +4835,8 @@ mod small_tools {
     fn picker_ends_when_another_window_of_ours_comes_forward_and_gives_nothing_back() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st06");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4814,6 +4858,8 @@ mod small_tools {
     fn picker_summon_ends_it_and_shows_the_launcher() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st07");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4834,6 +4880,8 @@ mod small_tools {
     fn picker_stays_through_a_refused_hotkey() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st08");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4864,7 +4912,10 @@ mod small_tools {
         }
         let pid = pid_of(w);
         let path = image_of(pid).expect("the probe's program").to_string_lossy().into_owned();
-        (title_of(w), r, pid, path)
+        let title = title_of(w);
+        withhold_value(&title);
+        withhold_value(&path);
+        (title, r, pid, path)
     }
 
     /// Opens window info from a shown launcher and waits until it is up with the foreground.
@@ -4884,6 +4935,8 @@ mod small_tools {
     fn window_info_shows_the_editor_in_physical_pixels() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st09");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4926,16 +4979,22 @@ mod small_tools {
     fn window_info_copy_is_an_ordinary_copy() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st10");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
         let desk = Desk::new();
         let title = title_of(desk.editor);
+        withhold_value(&title);
         sentinel();
         l.summon();
         run_info(&l);
+        let before = settled_log(&setup);
         chord(VK_CONTROL, VIRTUAL_KEY(u16::from(b'C')));
         assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(title.as_str())), "the title copied");
+        // 02 reads the program in front when it records: window info stays until the record is there.
+        recorded(&setup, before, "while window info is in front");
         assert!(info_window(&l).is_some(), "the window stays after a copy");
         press(VK_ESCAPE);
         info_gone(&l, "Esc closes it");
@@ -4947,7 +5006,7 @@ mod small_tools {
         assert!(row.is_some(), "02 recorded the copy");
         let source = &row.unwrap().source;
         assert!(source != "FinalTools", "an ordinary copy, not FinalTools' own write");
-        assert_eq!(*source, exe, "the copy's program is the one in front: the launcher's, by its file name");
+        assert!(*source == exe, "the copy's program is the one in front: the launcher's, by its file name");
         press(VK_ESCAPE);
         l.wait_hidden("Esc hides the history");
         ends_clean(l);
@@ -4959,6 +5018,8 @@ mod small_tools {
     fn window_info_escape_and_a_click_elsewhere_close_it() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st11");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -4990,6 +5051,8 @@ mod small_tools {
     fn window_info_without_a_front_window_gives_a_notice() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st12");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -5026,6 +5089,8 @@ mod small_tools {
     fn k24_jtb_opens_the_history_and_a_take_lands_in_the_editor() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st13");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -5036,10 +5101,10 @@ mod small_tools {
         find_first(&l, "jtb", "clipboard-history");
         press(VK_RETURN);
         let s = history_up(&l, "K-24: the history");
-        assert_eq!(s.hrows[0].text, "hello k24");
+        assert!(s.hrows[0].text == "hello k24", "K-24: the newest row is the copy");
         press(VK_RETURN);
         l.wait_hidden("K-24: the take hides the history");
-        assert!(wait_until(WAIT, || desk.editor_text() == "hello k24"), "K-24: in the editor; it has {:?}", desk.editor_text());
+        assert!(wait_until(WAIT, || desk.editor_text() == "hello k24"), "K-24: the copy in the editor");
         l.summon();
         l.wait_shown("剪贴板历史 recent", |s| named(s).contains(&("Recent", "clipboard-history")));
         press(VK_ESCAPE);
@@ -5053,12 +5118,15 @@ mod small_tools {
     fn k24_held_enter_and_a_double_click_take_nothing() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st14");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
         let desk = Desk::new();
-        std::thread::sleep(Duration::from_millis(400));
+        let before = settled_log(&setup);
         copy_text("item k24");
+        recorded(&setup, before, "the history's item");
         put_uncollected_text(SENTINEL);
         // Past the bring-in time: nothing is attached at the summon.
         std::thread::sleep(Duration::from_millis(3_500));
@@ -5066,7 +5134,7 @@ mod small_tools {
         let untouched = |what: &str| {
             assert_eq!(clipboard_seq(), seq, "{what}: the clipboard unchanged");
             assert!(clipboard_text().as_deref() == Some(SENTINEL), "{what}: the clipboard still holds the sentinel");
-            assert_eq!(desk.editor_text(), "", "{what}: nothing pasted");
+            assert!(desk.editor_text().is_empty(), "{what}: nothing pasted");
         };
         l.summon();
         find_first(&l, "jtb", "clipboard-history");
@@ -5099,6 +5167,8 @@ mod small_tools {
     fn history_entry_refused_by_the_gate_leaves_the_launcher() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st15");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
@@ -5127,6 +5197,8 @@ mod small_tools {
     fn screenshot_hides_then_reaches_the_double_through_the_run() {
         let _one = serial();
         let _clip = Clipboard::save();
+        // Titles, paths, clipboard and history texts and picked values stay out of failure output.
+        let _private = withhold();
         let setup = setup("st16");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
