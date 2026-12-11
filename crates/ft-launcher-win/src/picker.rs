@@ -5,7 +5,8 @@
 //!
 //! One picker at a time lives in this thread's slot. Until its start is done it acts on no ending: its window
 //! procedure paints and records a deactivation or a destruction, which the start's checks then class. From then on
-//! [`finish`] is the only completer: it takes the picker out of its slot, so it completes the ticket at most once.
+//! whatever ends it takes the picker out of its slot first ([`finish`], [`take_for_summon`], [`deactivated`]), so
+//! the ticket is completed at most once and no input acts after the ending.
 
 use std::cell::{Cell, RefCell};
 
@@ -29,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::FONT;
-use crate::tool::{check, give_back, Lost, Started};
+use crate::tool::{check, give_back, give_back_after, Lost, Started};
 use crate::util::{guarded, log};
 
 /// The overlay's class; the desktop tests find it by this name in the launcher's process.
@@ -37,8 +38,12 @@ pub const CLASS: &str = "FinalTools.Picker";
 /// Frames flushed between the launcher's hide and the screen read: the probe's measured count (0) plus one, as the
 /// operator ruled (branch H, k_H = 1).
 const FLUSHES: u32 = 1;
-/// Posted to the overlay when it loses activation: the pick ends once the activation change is over.
+/// Posted to an overlay whose pick ended when it lost activation: it is destroyed once the activation change is
+/// over. Its `wParam` names that ending; any other is ignored.
 const WM_PICKER_END: u32 = WM_APP + 18;
+/// The widest and tallest the screens may be, in physical pixels: the overlay's mouse messages carry client
+/// coordinates in 16 unsigned bits, which hold 0 to 65 535. A larger desktop refuses the pick.
+const MAX_SIDE: i32 = 65_536;
 /// The lens: source pixels per side, and its zoom, label height and distance from the pointer in DIP.
 const LENS_PIXELS: i32 = 15;
 const LENS_ZOOM_DIP: u32 = 10;
@@ -131,6 +136,13 @@ impl Capture {
                 }
             };
             let old = SelectObject(mem, dib.into());
+            if old.is_invalid() {
+                // Not selected: a blit would land in whatever the DC holds, not in this picture.
+                let _ = DeleteObject(dib.into());
+                let _ = DeleteDC(mem);
+                ReleaseDC(None, screen);
+                return None;
+            }
             let read = BitBlt(mem, 0, 0, w, h, Some(screen), area.left, area.top, SRCCOPY | CAPTUREBLT).is_ok();
             ReleaseDC(None, screen);
             let flushed = GdiFlush().as_bool();
@@ -194,6 +206,10 @@ pub struct Ending(#[allow(dead_code)] Picker);
 
 thread_local! {
     static SLOT: RefCell<Option<Picker>> = const { RefCell::new(None) };
+    /// A pick that ended on a deactivation, its overlay waiting for the posted end that names it.
+    static DYING: RefCell<Option<(usize, Picker)>> = const { RefCell::new(None) };
+    /// The last name given to such an end.
+    static ENDS: Cell<usize> = const { Cell::new(0) };
     static LOST: Cell<Lost> = const { Cell::new(Lost::Nothing) };
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
@@ -204,6 +220,19 @@ fn take() -> Option<Picker> {
 
 fn take_live() -> Option<Picker> {
     SLOT.with(|s| s.try_borrow_mut().ok().and_then(|mut s| if s.as_ref().is_some_and(|p| p.live) { s.take() } else { None }))
+}
+
+/// The pick that ended on a deactivation, when it is `hwnd`'s and, with `end`, that posted end's.
+fn take_dying(hwnd: Option<HWND>, end: Option<usize>) -> Option<Picker> {
+    DYING.with(|d| {
+        let mut d = d.try_borrow_mut().ok()?;
+        let fits = d.as_ref().is_some_and(|(e, p)| hwnd.is_none_or(|h| h == p.hwnd) && end.is_none_or(|n| n == *e));
+        if fits {
+            d.take().map(|(_, p)| p)
+        } else {
+            None
+        }
+    })
 }
 
 fn with_picker<R>(hwnd: HWND, f: impl FnOnce(&mut Picker) -> R) -> Option<R> {
@@ -246,6 +275,10 @@ fn register() -> bool {
 /// failure before the hide leaves the hand-back to the caller; one after it gives back here, when the overlay holds
 /// the foreground. `guard_until` is the run's input time plus the double-click time.
 pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32, done: Done, opened: impl FnOnce()) -> Started {
+    // No pick runs here: a run needs the launcher shown, and both ways it shows take the pick first (§6 lines 1 and
+    // 2). Should one run all the same, it ends as a second start does, its ticket completed as `Summon`. No pick is
+    // still starting either: every way out of `start` leaves the slot empty or live.
+    drop(take_for_summon());
     drop(take());
     // SAFETY: plain queries.
     let aware = unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() };
@@ -261,7 +294,10 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
             Some(u) => Area { left: u.left.min(a.left), top: u.top.min(a.top), right: u.right.max(a.right), bottom: u.bottom.max(a.bottom) },
         })
     });
-    let Some(area) = area else { return Started::Failed(Failure::Unsupported) };
+    let Some(area) = area.filter(|a| a.width() <= MAX_SIDE && a.height() <= MAX_SIDE) else {
+        log("picker: refused, the screens are larger than the overlay's coordinates hold");
+        return Started::Failed(Failure::Unsupported);
+    };
     // SAFETY: a plain query.
     if unsafe { GetForegroundWindow() } != launcher {
         return Started::WentElsewhere;
@@ -318,10 +354,10 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
         return s;
     }
     opened();
-    // From here the launcher is hidden: a failure gives back here.
+    // From here the launcher is hidden: a failure gives back here; a user who went elsewhere keeps the foreground.
     let fail = |s: Started| {
         if let Some(p) = take() {
-            give_back(p.hwnd, p.origin);
+            give_back_after(s, p.hwnd, p.origin);
         }
         log(&format!("picker: start failed after the hide: {s:?}"));
         s
@@ -339,9 +375,11 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
     if with_picker(hwnd, |p| p.capture = Some(capture)).is_none() {
         return fail(Started::Failed(Failure::Refused));
     }
-    // SAFETY: moving and painting our own window.
+    // SAFETY: moving and painting our own window. The move asks for no activation: a window the user activated
+    // since keeps it, and C classes that as row 1.
     let moved = unsafe {
-        let moved = SetWindowPos(hwnd, Some(HWND_TOPMOST), area.left, area.top, area.width(), area.height(), SWP_SHOWWINDOW).is_ok();
+        let moved =
+            SetWindowPos(hwnd, Some(HWND_TOPMOST), area.left, area.top, area.width(), area.height(), SWP_SHOWWINDOW | SWP_NOACTIVATE).is_ok();
         let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = UpdateWindow(hwnd);
         moved
@@ -352,18 +390,25 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
     if let Err(s) = check(hwnd, hwnd, lost()) {
         return fail(s);
     }
-    // SAFETY: registering our own window for session notices, and a plain query.
-    let (wts, mut at) = unsafe { (WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok(), POINT::default()) };
+    // Live right after C, with no call between: from here the window procedure ends the pick, and whatever ends it
+    // completes the ticket. `start` only adds the session notices and the first lens.
+    if with_picker(hwnd, |p| p.live = true).is_none() {
+        return fail(Started::Failed(Failure::Refused));
+    }
+    // SAFETY: registering our own window for session notices.
+    let wts = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok() };
     if !wts {
         log("picker: no session notices; a lock may leave the pick up");
+    } else if with_picker(hwnd, |p| p.wts = true).is_none() {
+        // The pick ended meanwhile, its ticket completed by that ending: let the notices go with it.
+        // SAFETY: as above.
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+        }
     }
+    let mut at = POINT::default();
     // SAFETY: a plain query.
-    let pointer = unsafe { GetCursorPos(&mut at).is_ok() };
-    let _ = with_picker(hwnd, |p| {
-        p.live = true;
-        p.wts = wts;
-    });
-    if pointer {
+    if unsafe { GetCursorPos(&mut at).is_ok() } {
         move_lens(hwnd, at);
     }
     Started::Up
@@ -394,9 +439,39 @@ fn finish(why: Why, destroying: bool) {
     drop(p);
 }
 
+/// A live pick lost activation (the sketch's §3.3, Deactivated): the decision is made now. The pick leaves its
+/// slot, so no later input acts on it, and its ticket is completed here, once; nothing is given back. Only the
+/// overlay's destruction waits until the activation change is over, by a posted message that names this ending.
+/// If that cannot be posted, the overlay goes now; a start, a summon or the exit also takes it.
+fn deactivated(hwnd: HWND) {
+    let taken = SLOT.with(|s| {
+        let mut s = s.try_borrow_mut().ok()?;
+        if s.as_ref().is_some_and(|p| p.live && p.hwnd == hwnd) {
+            s.take()
+        } else {
+            None
+        }
+    });
+    let Some(p) = taken else { return };
+    log("picker: ended, Deactivated");
+    (p.done)(p.ticket, p.origin, Why::Deactivated);
+    let end = ENDS.with(|n| {
+        n.set(n.get().wrapping_add(1));
+        n.get()
+    });
+    drop(take_dying(None, None));
+    DYING.with(|d| *d.borrow_mut() = Some((end, p)));
+    // SAFETY: posting to our own window.
+    if unsafe { PostMessageW(Some(hwnd), WM_PICKER_END, WPARAM(end), LPARAM(0)) }.is_err() {
+        log("picker: its end could not be posted; the overlay goes now");
+        drop(take_dying(Some(hwnd), Some(end)));
+    }
+}
+
 /// An allowed summon or a second start ends the pick with nothing given back; the overlay goes when the returned
 /// value drops, after the launcher or the history took the foreground.
 pub fn take_for_summon() -> Option<Ending> {
+    drop(take_dying(None, None));
     let p = take_live()?;
     log("picker: ended, Summon");
     (p.done)(p.ticket, p.origin, Why::Summon);
@@ -407,6 +482,7 @@ pub fn take_for_summon() -> Option<Ending> {
 pub fn finish_exit() {
     finish(Why::Exit, false);
     drop(take());
+    drop(take_dying(None, None));
 }
 
 /// The overlay while a pick runs: a notice is placed right under it.
@@ -552,9 +628,16 @@ unsafe fn draw_lens(hdc: HDC, p: &Picker, cap: &Capture, at: POINT) {
     }
 }
 
+/// The client point of a mouse message to the overlay. Not captured, it gets them only for its own client points,
+/// 0 up to its side less one, and `start` refuses a side over [`MAX_SIDE`]: the halves are read unsigned, which
+/// holds them all, where signed halves would turn a point past 32 767 negative.
+fn client_point(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as i32, ((lp.0 >> 16) & 0xFFFF) as i32)
+}
+
 /// The colour under a client point of the overlay.
 fn colour_at(hwnd: HWND, lp: LPARAM) -> Option<Rgb> {
-    let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+    let (x, y) = client_point(lp);
     with_picker(hwnd, |p| p.capture.as_ref().and_then(|c| pixel_at(c.bits(), c.area, x + c.area.left, y + c.area.top))).flatten()
 }
 
@@ -572,7 +655,9 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let live = with_picker(hwnd, |p| p.live).unwrap_or(false);
+    // Whether the slot holds this window, and whether it is live; a window that left the slot records nothing.
+    let held = with_picker(hwnd, |p| p.live);
+    let live = held == Some(true);
     match msg {
         WM_PAINT => {
             paint(hwnd);
@@ -581,11 +666,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             if live {
-                // SAFETY: posting to our own window.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_PICKER_END, WPARAM(0), LPARAM(0));
-                }
-            } else {
+                deactivated(hwnd);
+                return Some(LRESULT(0));
+            }
+            if held == Some(false) {
                 Lost::record(&LOST, Lost::Inactive);
             }
             None
@@ -593,17 +677,27 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_NCDESTROY => {
             if live {
                 finish(Why::Closed, true);
-            } else {
+            } else if let Some(mut p) = take_dying(Some(hwnd), None) {
+                // Destroyed before its posted end came: what holds it goes without destroying it again.
+                // SAFETY: as in `Drop`.
+                unsafe {
+                    if p.wts {
+                        let _ = WTSUnRegisterSessionNotification(hwnd);
+                    }
+                }
+                p.wts = false;
+                p.hwnd = HWND::default();
+            } else if held == Some(false) {
                 Lost::record(&LOST, Lost::Destroyed);
             }
             None
         }
-        // Until the start is done, nothing else acts.
-        _ if !live => None,
         WM_PICKER_END => {
-            finish(Why::Deactivated, false);
+            drop(take_dying(Some(hwnd), Some(wp.0)));
             Some(LRESULT(0))
         }
+        // Until the start is done, and after the ending, nothing else acts.
+        _ if !live => None,
         WM_SETCURSOR => {
             // SAFETY: the system's cross cursor.
             unsafe {
@@ -614,7 +708,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         WM_MOUSEMOVE => {
-            let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+            let (x, y) = client_point(lp);
             let origin = with_picker(hwnd, |p| p.capture.as_ref().map(|c| (c.area.left, c.area.top))).flatten();
             if let Some((ox, oy)) = origin {
                 move_lens(hwnd, POINT { x: x + ox, y: y + oy });

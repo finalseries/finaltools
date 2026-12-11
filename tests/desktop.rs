@@ -4595,6 +4595,15 @@ mod small_tools {
         assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(SENTINEL)), "the sentinel on the clipboard");
     }
 
+    /// Text on the clipboard that 02 does not record (the exclusion format beside it).
+    fn put_uncollected_text(s: &str) {
+        let bytes: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let exclude = register_format("ExcludeClipboardContentFromMonitorProcessing");
+        set_clipboard_formats(&[(13, bytes), (exclude, vec![0])]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(clipboard_text().as_deref() == Some(s), "the uncollected text on the clipboard");
+    }
+
     fn recent(l: &Launcher, id: &str) -> bool {
         named(&l.state()).contains(&("Recent", id))
     }
@@ -4617,7 +4626,7 @@ mod small_tools {
         click_at(x, y, false);
         let s = l.wait_notice("K-23: the notice", "已复制颜色值");
         assert_eq!(s.notice.as_deref(), Some("已复制颜色值 #1E90FF"));
-        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#1E90FF")), "K-23: {:?}", clipboard_text());
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#1E90FF")), "K-23: the picked value on the clipboard");
         picker_gone(&l, "K-23: the pick ends");
         assert_eq!((swatch.presses(), swatch.releases()), (0, 0), "K-23: the click went to the picture, not the swatch");
         assert!(wait_until(WAIT, || foreground() == desk.editor), "K-23: the editor in front again");
@@ -4670,7 +4679,7 @@ mod small_tools {
         picker_up(&l, "the first pick up");
         let (x, y) = c.centre();
         click_at(x, y, false);
-        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#AA2244")), "C's colour, not the notice's: {:?}", clipboard_text());
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#AA2244")), "C's colour, not the notice's");
         picker_gone(&l, "the first pick ends");
         l.summon();
         find_first(&l, "quse", "color-picker");
@@ -4679,7 +4688,7 @@ mod small_tools {
         picker_up(&l, "the second pick up");
         let (x, y) = b.centre();
         click_at(x, y, false);
-        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#22AA44")), "B's colour, not the launcher's: {:?}", clipboard_text());
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some("#22AA44")), "B's colour, not the launcher's");
         picker_gone(&l, "the second pick ends");
         assert_eq!((b.presses(), c.presses()), (0, 0), "no click reached a swatch");
         ends_clean(l);
@@ -4706,13 +4715,14 @@ mod small_tools {
         l.summon();
         run_picker(&l);
         let (x, y) = swatch.centre();
-        left_down_at(x, y);
+        // The guard lets the button go on every way out of this test.
+        let held = left_down_at(x, y);
         press(VK_ESCAPE);
         picker_gone(&l, "Esc during a press ends the pick");
-        left_up_at(x, y);
+        held.release();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(swatch.presses(), 0, "no press reached the swatch");
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "SAFE-305: the clipboard unchanged");
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "SAFE-305: the clipboard unchanged");
         assert!(!l.notice_shown(), "nothing is said");
         l.summon();
         assert!(!recent(&l, "color-picker"), "a cancelled pick is not recent");
@@ -4737,7 +4747,7 @@ mod small_tools {
         click_at(x, y, true);
         picker_gone(&l, "a right click ends the pick");
         assert_eq!((swatch.presses(), swatch.releases()), (0, 0), "the right click went to the picture");
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "SAFE-305: the clipboard unchanged");
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "SAFE-305: the clipboard unchanged");
         assert!(wait_until(WAIT, || foreground() == desk.editor), "the foreground given back");
         assert!(!l.notice_shown());
         ends_clean(l);
@@ -4759,7 +4769,7 @@ mod small_tools {
         find_first(&l, "quse", "color-picker");
         hold(VK_RETURN, Duration::from_secs(1));
         picker_up(&l, "a held Enter runs the pick once");
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "the repeats picked nothing");
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "the repeats picked nothing");
         press(VK_ESCAPE);
         picker_gone(&l, "Esc ends it");
         l.summon();
@@ -4770,7 +4780,7 @@ mod small_tools {
         l.wait("the click on the row runs the pick", |s| s.picker.as_deref() == Some("up"));
         std::thread::sleep(double_click_time() + Duration::from_millis(150));
         assert_eq!(windows_of_process(picker::CLASS, l.pid()).len(), 1, "the second click did not end it");
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL), "the second click picked nothing");
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "the second click picked nothing");
         assert_eq!(swatch.presses(), 0);
         press(VK_ESCAPE);
         picker_gone(&l, "Esc ends it");
@@ -4793,7 +4803,7 @@ mod small_tools {
         assert_eq!(send_to(l.hwnd, WM_TEST_FRONT, 0), 1);
         picker_gone(&l, "the deactivation ends the pick");
         assert_eq!(class_of(foreground()), "FinalTools.TestFront", "nothing given back");
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL));
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "the clipboard unchanged");
         assert!(!l.notice_shown());
         send_to(l.hwnd, WM_TEST_FRONT, 1);
         ends_clean(l);
@@ -4814,7 +4824,7 @@ mod small_tools {
         let s = l.summon();
         assert_eq!(s.mode, "launcher");
         picker_gone(&l, "the summon ends the pick");
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL));
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "the clipboard unchanged");
         press(VK_ESCAPE);
         ends_clean(l);
     }
@@ -4841,7 +4851,7 @@ mod small_tools {
         press(VK_ESCAPE);
         picker_gone(&l, "Esc ends it");
         assert!(wait_until(WAIT, || foreground() == desk.editor));
-        assert_eq!(clipboard_text().as_deref(), Some(SENTINEL));
+        assert!(clipboard_text().as_deref() == Some(SENTINEL), "the clipboard unchanged");
         ends_clean(l);
     }
 
@@ -4894,7 +4904,12 @@ mod small_tools {
         .into_iter()
         .map(|(a, b)| (a.to_string(), b))
         .collect();
-        assert_eq!(s.info, want, "REQ-334");
+        // Compared line by line; a failure names the label, never a value (a title or a path).
+        assert_eq!(s.info.len(), want.len(), "REQ-334: seven lines");
+        for ((label, got), (want_label, want_value)) in s.info.iter().zip(&want) {
+            assert_eq!(label, want_label, "REQ-334: the labels in order");
+            assert!(got == want_value, "REQ-334: the value of {label} differs from the editor's own");
+        }
         let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         // SAFETY: plain query about the foreground thread.
         unsafe { GetGUIThreadInfo(0, &mut gui).unwrap() };
@@ -4905,7 +4920,8 @@ mod small_tools {
         ends_clean(l);
     }
 
-    /// L2: a copy from window info is an ordinary copy of the selected value; the window stays.
+    /// L2: a copy from window info is an ordinary copy of the selected value: the window stays, and 02 records it as
+    /// a copy of the program in front (the launcher's executable by its file name), not as FinalTools' own write.
     #[test]
     fn window_info_copy_is_an_ordinary_copy() {
         let _one = serial();
@@ -4919,11 +4935,21 @@ mod small_tools {
         l.summon();
         run_info(&l);
         chord(VK_CONTROL, VIRTUAL_KEY(u16::from(b'C')));
-        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(title.as_str())), "the title copied: {:?}", clipboard_text());
+        assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(title.as_str())), "the title copied");
         assert!(info_window(&l).is_some(), "the window stays after a copy");
         press(VK_ESCAPE);
         info_gone(&l, "Esc closes it");
         assert!(wait_until(WAIT, || foreground() == desk.editor));
+        let exe = image_of(l.pid()).expect("the launcher's program");
+        let exe = exe.file_name().expect("a file name").to_string_lossy().into_owned();
+        let s = l.history();
+        let row = s.hrows.iter().find(|r| r.text == title);
+        assert!(row.is_some(), "02 recorded the copy");
+        let source = &row.unwrap().source;
+        assert!(source != "FinalTools", "an ordinary copy, not FinalTools' own write");
+        assert_eq!(*source, exe, "the copy's program is the one in front: the launcher's, by its file name");
+        press(VK_ESCAPE);
+        l.wait_hidden("Esc hides the history");
         ends_clean(l);
     }
 
@@ -5021,7 +5047,8 @@ mod small_tools {
     }
 
     /// The operator's (S): the Enter that ran the entry, held, and the second click of a double-click on its row take
-    /// nothing in the history.
+    /// nothing in the history. The history's item differs from what the clipboard holds, a text 02 does not record:
+    /// a take would change the clipboard and paste the item.
     #[test]
     fn k24_held_enter_and_a_double_click_take_nothing() {
         let _one = serial();
@@ -5031,14 +5058,25 @@ mod small_tools {
         // The build marker is checked above, before the editor probe's click or any other input.
         let desk = Desk::new();
         std::thread::sleep(Duration::from_millis(400));
-        history_with("item k24");
+        copy_text("item k24");
+        put_uncollected_text(SENTINEL);
+        // Past the bring-in time: nothing is attached at the summon.
+        std::thread::sleep(Duration::from_millis(3_500));
+        let seq = clipboard_seq();
+        let untouched = |what: &str| {
+            assert_eq!(clipboard_seq(), seq, "{what}: the clipboard unchanged");
+            assert!(clipboard_text().as_deref() == Some(SENTINEL), "{what}: the clipboard still holds the sentinel");
+            assert_eq!(desk.editor_text(), "", "{what}: nothing pasted");
+        };
         l.summon();
         find_first(&l, "jtb", "clipboard-history");
         hold(VK_RETURN, Duration::from_millis(1_500));
-        history_up(&l, "a held Enter opens the history once");
+        let s = history_up(&l, "a held Enter opens the history once");
+        assert!(s.hrows.iter().any(|r| r.text == "item k24"), "the item in the history");
+        assert!(!s.hrows.iter().any(|r| r.text == SENTINEL), "the sentinel is not recorded");
         std::thread::sleep(Duration::from_millis(500));
         assert!(l.shown() && l.state().mode == "history", "the repeats took nothing: the history stays");
-        assert_eq!(desk.editor_text(), "", "nothing pasted");
+        untouched("a held Enter");
         press(VK_ESCAPE);
         l.wait_hidden("Esc hides the history");
         l.summon();
@@ -5049,7 +5087,7 @@ mod small_tools {
         history_up(&l, "the click on the row opens the history");
         std::thread::sleep(Duration::from_millis(500));
         assert!(l.shown() && l.state().mode == "history", "the second click took nothing: the history stays");
-        assert_eq!(desk.editor_text(), "", "nothing pasted");
+        untouched("a double-click");
         press(VK_ESCAPE);
         l.wait_hidden("Esc hides the history");
         ends_clean(l);

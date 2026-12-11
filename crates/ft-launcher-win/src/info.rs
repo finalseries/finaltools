@@ -5,7 +5,8 @@
 //!
 //! One window at a time lives in this thread's slot. Until its start is done, its window procedure paints but acts
 //! on no ending: it records a deactivation or a destruction, which the start's checks then class. Its ticket is
-//! completed once, by the start's answer; closing it completes nothing.
+//! completed once, by the start's answer; closing it completes nothing. Whatever closes it takes it out of the slot
+//! first, so no key acts on it after that.
 
 use std::cell::{Cell, RefCell};
 
@@ -26,13 +27,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::FONT;
 use crate::theme::Palette;
-use crate::tool::{check, give_back, Lost, Started};
+use crate::tool::{check, give_back, give_back_after, Lost, Started};
 use crate::util::{guarded, log};
 
 /// The window's class; the desktop tests find it by this name in the launcher's process.
 pub const CLASS: &str = "FinalTools.WindowInfo";
-/// Posted to the window when it loses activation: it closes once the activation change is over.
+/// Posted to a window closed when it lost activation: it is destroyed once the activation change is over. Its
+/// `wParam` names that closing; any other is ignored.
 const WM_INFO_CLOSE: u32 = WM_APP + 17;
+/// The longest title read, in UTF-16 units. No caption a person reads is this long; a longer one shows the
+/// placeholder, never a cut title.
+pub const TITLE_CEILING: usize = 1 << 20;
 const ROWS: usize = 7;
 
 /// Where the window goes and how it looks: the launcher's placement and palette at the run.
@@ -82,12 +87,29 @@ pub struct Ending(#[allow(dead_code)] Info);
 
 thread_local! {
     static SLOT: RefCell<Option<Info>> = const { RefCell::new(None) };
+    /// A window closed when it lost activation, waiting for the posted message that names its closing.
+    static DYING: RefCell<Option<(usize, Info)>> = const { RefCell::new(None) };
+    /// The last name given to such a closing.
+    static ENDS: Cell<usize> = const { Cell::new(0) };
     static LOST: Cell<Lost> = const { Cell::new(Lost::Nothing) };
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn take() -> Option<Info> {
     SLOT.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.take()))
+}
+
+/// The window closed on a deactivation, when it is `hwnd`'s and, with `end`, that posted closing's.
+fn take_dying(hwnd: Option<HWND>, end: Option<usize>) -> Option<Info> {
+    DYING.with(|d| {
+        let mut d = d.try_borrow_mut().ok()?;
+        let fits = d.as_ref().is_some_and(|(e, i)| hwnd.is_none_or(|h| h == i.hwnd) && end.is_none_or(|n| n == *e));
+        if fits {
+            d.take().map(|(_, i)| i)
+        } else {
+            None
+        }
+    })
 }
 
 /// Runs `f` on the window in the slot when it is `hwnd`'s.
@@ -101,10 +123,7 @@ pub fn read(origin: Option<HWND>) -> Result<WindowFacts, Failure> {
     // SAFETY: plain queries on a window handle; every buffer outlives its call.
     unsafe {
         let Some(w) = origin.filter(|w| IsWindow(Some(*w)).as_bool()) else { return Err(Failure::NoWindow) };
-        // Another process's window: the text is read without a message. A longer title is cut.
-        let mut buf = [0u16; 1024];
-        let n = GetWindowTextW(w, &mut buf).max(0) as usize;
-        let title = Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]));
+        let title = title_of(w);
         let frame = if IsIconic(w).as_bool() {
             None
         } else {
@@ -118,6 +137,24 @@ pub fn read(origin: Option<HWND>) -> Result<WindowFacts, Failure> {
         let pid = (pid != 0).then_some(pid);
         let program = pid.and_then(crate::front::program_of);
         Ok(WindowFacts { title, frame, pid, program })
+    }
+}
+
+/// The whole title of another process's window, read without a message to it: the buffer grows until the title fits
+/// with room to spare. `None` (the placeholder) past [`TITLE_CEILING`].
+fn title_of(w: HWND) -> Option<String> {
+    let mut size = 1024usize;
+    loop {
+        let mut buf = vec![0u16; size];
+        // SAFETY: a plain query into a buffer that outlives the call.
+        let n = unsafe { GetWindowTextW(w, &mut buf) }.max(0) as usize;
+        if n + 1 < size {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        if size >= TITLE_CEILING {
+            return None;
+        }
+        size = (size * 2).min(TITLE_CEILING);
     }
 }
 
@@ -157,7 +194,9 @@ fn register() -> bool {
 /// postcondition A; `opened` (the launcher hides); postcondition B. Any failure destroys the window; one after the
 /// hide gives the foreground back first, when the window holds it.
 pub fn start(facts: &WindowFacts, origin: Option<HWND>, launcher: HWND, look: Look, opened: impl FnOnce()) -> Started {
+    // Its ticket was completed when it opened: a window still here goes, completing nothing.
     drop(take());
+    drop(take_dying(None, None));
     // SAFETY: a plain query.
     if unsafe { GetForegroundWindow() } != launcher {
         return Started::WentElsewhere;
@@ -166,7 +205,7 @@ pub fn start(facts: &WindowFacts, origin: Option<HWND>, launcher: HWND, look: Lo
         return Started::Failed(Failure::Refused);
     }
     LOST.with(|l| l.set(Lost::Nothing));
-    let Some((hwnd, edits)) = create(facts, look) else { return Started::Failed(Failure::Refused) };
+    let Some((hwnd, edits)) = create(facts, origin, look) else { return Started::Failed(Failure::Refused) };
     // SAFETY: showing, activating and focusing our own window.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -180,21 +219,21 @@ pub fn start(facts: &WindowFacts, origin: Option<HWND>, launcher: HWND, look: Lo
     }
     opened();
     if let Err(s) = check(hwnd, edits[0], LOST.with(|l| l.get())) {
+        // After the hide: a failure gives back here; a user who went elsewhere keeps the foreground.
         if let Some(i) = take() {
-            give_back(i.hwnd, i.origin);
+            give_back_after(s, i.hwnd, i.origin);
         }
         return s;
     }
-    // The window may have been replaced inside `opened` only by a new start, which cannot run there.
-    let _ = with_info(hwnd, |i| {
-        i.origin = origin;
-        i.live = true;
-    });
+    // Live right after B. The slot still holds it: only a new start could replace it, and none runs inside `opened`.
+    if with_info(hwnd, |i| i.live = true).is_none() {
+        return Started::Failed(Failure::Refused);
+    }
     Started::Up
 }
 
-/// Creates the hidden window and its boxes, and puts it in the slot (not live).
-fn create(facts: &WindowFacts, look: Look) -> Option<(HWND, [HWND; ROWS])> {
+/// Creates the hidden window and its boxes, and puts it in the slot (not live), with the window to give back to.
+fn create(facts: &WindowFacts, origin: Option<HWND>, look: Look) -> Option<(HWND, [HWND; ROWS])> {
     let (pad, row, _, _) = metrics(look.dpi);
     let height = 2 * pad + ROWS as i32 * row + 2;
     let y = look.y.min(look.bottom - height);
@@ -234,7 +273,7 @@ fn create(facts: &WindowFacts, look: Look) -> Option<(HWND, [HWND; ROWS])> {
             FONT,
         );
         let brush = CreateSolidBrush(look.palette.background.colorref());
-        let mut info = Info { hwnd, edits: [HWND::default(); ROWS], origin: None, lines, font, brush, palette: look.palette, dpi: look.dpi, live: false };
+        let mut info = Info { hwnd, edits: [HWND::default(); ROWS], origin, lines, font, brush, palette: look.palette, dpi: look.dpi, live: false };
         for (i, (_, value)) in info.lines.iter().enumerate() {
             let (x, y, w, h) = box_rect(look.dpi, look.width, i);
             let edit = CreateWindowExW(
@@ -288,12 +327,46 @@ fn close(hwnd: HWND, back: bool) {
 /// An allowed summon or a second start takes the window: it is destroyed once the returned value drops, after the
 /// launcher or the history took the foreground. Nothing is given back.
 pub fn take_for_summon() -> Option<Ending> {
+    drop(take_dying(None, None));
     take().map(Ending)
 }
 
 /// At exit: the window goes, giving nothing back.
 pub fn close_exit() {
     drop(take());
+    drop(take_dying(None, None));
+}
+
+/// The live window lost activation: it is closed now, leaving the foreground where it went. It leaves its slot, so
+/// no key acts on it; only its destruction waits until the activation change is over, by a posted message that
+/// names this closing. If that cannot be posted, it goes now; a start, a summon or the exit also takes it.
+fn deactivated(hwnd: HWND) {
+    let taken = SLOT.with(|s| {
+        let mut s = s.try_borrow_mut().ok()?;
+        if s.as_ref().is_some_and(|i| i.live && i.hwnd == hwnd) {
+            s.take()
+        } else {
+            None
+        }
+    });
+    let Some(i) = taken else { return };
+    let end = ENDS.with(|n| {
+        n.set(n.get().wrapping_add(1));
+        n.get()
+    });
+    drop(take_dying(None, None));
+    DYING.with(|d| *d.borrow_mut() = Some((end, i)));
+    // SAFETY: posting to our own window.
+    if unsafe { PostMessageW(Some(hwnd), WM_INFO_CLOSE, WPARAM(end), LPARAM(0)) }.is_err() {
+        log("window info: its closing could not be posted; it goes now");
+        drop(take_dying(Some(hwnd), Some(end)));
+    }
+}
+
+/// A value for the state file: one field of one line, whatever it holds.
+#[cfg(feature = "desktop-tests")]
+fn escaped(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
 }
 
 /// The window's keys, before the message is translated: Esc closes it with the foreground given back; the rest go
@@ -322,7 +395,7 @@ pub fn test_lines() -> String {
         let Some(i) = s.as_ref().filter(|i| i.live) else { return String::new() };
         let mut out = String::from("info\tup\n");
         for (label, value) in &i.lines {
-            out.push_str(&format!("info_line\t{label}\t{value}\n"));
+            out.push_str(&format!("info_line\t{label}\t{}\n", escaped(value)));
         }
         out
     })
@@ -337,21 +410,22 @@ unsafe extern "system" fn info_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn on_message(hwnd: HWND, msg: u32, wp: WPARAM) -> Option<LRESULT> {
-    let live = with_info(hwnd, |i| i.live).unwrap_or(false);
+    // Whether the slot holds this window, and whether it is live; a window that left the slot records nothing.
+    let held = with_info(hwnd, |i| i.live);
+    let live = held == Some(true);
     match msg {
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             if live {
-                // SAFETY: posting to our own window.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_INFO_CLOSE, WPARAM(0), LPARAM(0));
-                }
-            } else {
+                deactivated(hwnd);
+                return Some(LRESULT(0));
+            }
+            if held == Some(false) {
                 Lost::record(&LOST, Lost::Inactive);
             }
             None
         }
         WM_INFO_CLOSE => {
-            close(hwnd, false);
+            drop(take_dying(Some(hwnd), Some(wp.0)));
             Some(LRESULT(0))
         }
         WM_CLOSE => {
@@ -360,12 +434,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_NCDESTROY => {
-            if live {
-                // Destroyed from outside: what holds it goes without destroying it again.
-                if let Some(mut i) = take() {
-                    i.hwnd = HWND::default();
-                }
-            } else {
+            // Destroyed from outside: what holds it goes without destroying it again.
+            let gone = if live { take() } else { take_dying(Some(hwnd), None) };
+            if let Some(mut i) = gone {
+                i.hwnd = HWND::default();
+            } else if held == Some(false) {
                 Lost::record(&LOST, Lost::Destroyed);
             }
             None

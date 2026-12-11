@@ -527,10 +527,10 @@ fn send_raw(inputs: &[INPUT]) {
     }
 }
 
-/// Keys, after a quiet desk (unless the test is in the middle of its own chord) and checking the foreground
-/// window.
+/// Keys, after a quiet desk (unless the test is in the middle of its own chord or holds its own button) and checking
+/// the foreground window.
 pub fn send_keys(inputs: &[INPUT]) {
-    if KIT_HELD.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+    if KIT_HELD.lock().unwrap_or_else(|p| p.into_inner()).is_empty() && !KIT_BUTTON.load(Ordering::SeqCst) {
         quiet_desk();
     }
     check_keys();
@@ -1169,7 +1169,7 @@ pub struct Row {
 
 /// What the launcher reports about its view. Whether the window is shown is read from the real window, never
 /// from here.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct State {
     pub text: String,
     pub rect: (i32, i32, i32, i32),
@@ -1243,6 +1243,63 @@ pub struct State {
     pub picker: Option<String>,
 }
 
+/// 03's colour notice begins with this; the value after it is a picked colour.
+const PICKED: &str = "已复制颜色值";
+
+/// Withholds what came from a person's screen: window info's values (a title, a program's path) and a picked colour
+/// show as withheld, the labels and the rest as they are. Tests compare the fields themselves.
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let notice = self.notice.as_deref().map(|n| if n.starts_with(PICKED) { format!("{PICKED} (value withheld)") } else { n.to_string() });
+        let info: Vec<String> = self.info.iter().map(|(label, _)| format!("{label}: (withheld)")).collect();
+        f.debug_struct("State")
+            .field("text", &self.text)
+            .field("rect", &self.rect)
+            .field("selected", &self.selected)
+            .field("rows", &self.rows)
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("menu", &self.menu)
+            .field("notice", &notice)
+            .field("all_scanned", &self.all_scanned)
+            .field("entries", &self.entries)
+            .field("mode", &self.mode)
+            .field("origin", &self.origin)
+            .field("htext", &self.htext)
+            .field("hsearching", &self.hsearching)
+            .field("hfilter", &self.hfilter)
+            .field("hselected", &self.hselected)
+            .field("htop", &self.htop)
+            .field("hstatus", &self.hstatus)
+            .field("hplace", &self.hplace)
+            .field("hrows", &self.hrows)
+            .field("hpreview", &self.hpreview)
+            .field("hreadouts", &self.hreadouts)
+            .field("hscroll", &self.hscroll)
+            .field("dialog", &self.dialog)
+            .field("actions", &self.actions)
+            .field("pick", &self.pick)
+            .field("opened", &self.opened)
+            .field("explorer", &self.explorer)
+            .field("build", &self.build)
+            .field("confirm", &self.confirm)
+            .field("step_shown", &self.step_shown)
+            .field("ran", &self.ran)
+            .field("lines", &self.lines)
+            .field("attached", &self.attached)
+            .field("front", &self.front)
+            .field("front_shown", &self.front_shown)
+            .field("direct_opens_failed", &self.direct_opens_failed)
+            .field("direct_owner_ok", &self.direct_owner_ok)
+            .field("started", &self.started)
+            .field("snipped", &self.snipped)
+            .field("info_up", &self.info_up)
+            .field("info", &info)
+            .field("picker", &self.picker)
+            .finish()
+    }
+}
+
 /// A terminal start the test build recorded. Its `Debug` prints only whether it was the custom command and how many
 /// arguments it had; tests compare its fields.
 #[derive(Clone, Default, PartialEq)]
@@ -1303,6 +1360,26 @@ impl State {
     pub fn section(&self, s: &str) -> Vec<&str> {
         self.rows.iter().filter(|r| r.section == s).map(|r| r.name.as_str()).collect()
     }
+}
+
+/// A value the test build escaped to keep it one field of one line: `\\`, `\t`, `\n` and `\r`.
+fn unescaped(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn parse(text: &str) -> Option<State> {
@@ -1392,7 +1469,7 @@ fn parse(text: &str) -> Option<State> {
             }),
             "snipped" => s.snipped += 1,
             "info" => s.info_up = f.get(1) == Some(&"up"),
-            "info_line" => s.info.push((f.get(1).unwrap_or(&"").to_string(), f[2..].join("	"))),
+            "info_line" => s.info.push((f.get(1).unwrap_or(&"").to_string(), unescaped(f.get(2).unwrap_or(&"")))),
             "picker" => s.picker = f.get(1).map(|x| x.to_string()),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
@@ -1816,8 +1893,13 @@ pub fn hold(vk: VIRTUAL_KEY, long: Duration) {
     std::thread::sleep(Duration::from_millis(30));
 }
 
-/// A left press at a screen point, without its release (03's picker tests split a click).
-pub fn left_down_at(x: i32, y: i32) {
+/// The left button the kit pressed and has not released yet, as [`KIT_HELD`] holds its keys.
+static KIT_BUTTON: AtomicBool = AtomicBool::new(false);
+
+/// A left press at a screen point, without its release (03's picker tests split a click). The returned guard owns
+/// the button: [`LeftHeld::release`] lets it go, and so does dropping it, on a failed assertion or a timeout too.
+#[must_use = "the button stays down until the guard is released or dropped"]
+pub fn left_down_at(x: i32, y: i32) -> LeftHeld {
     quiet_desk();
     note(&format!("kit: left press at ({x}, {y}) over {}", describe_window(window_at(x, y))));
     check_point(x, y);
@@ -1827,16 +1909,40 @@ pub fn left_down_at(x: i32, y: i32) {
     }
     std::thread::sleep(Duration::from_millis(30));
     check_point(x, y);
+    let held = LeftHeld { down: true };
+    KIT_BUTTON.store(true, Ordering::SeqCst);
     send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTDOWN)]);
     std::thread::sleep(Duration::from_millis(50));
+    held
 }
 
-/// The left release that ends [`left_down_at`], at the same point.
-pub fn left_up_at(x: i32, y: i32) {
-    note(&format!("kit: left release at ({x}, {y}) over {}", describe_window(window_at(x, y))));
-    check_point(x, y);
-    send_raw(&[mouse_at(x, y, MOUSEEVENTF_LEFTUP)]);
-    std::thread::sleep(Duration::from_millis(50));
+/// A left button the kit holds down; see [`left_down_at`].
+pub struct LeftHeld {
+    down: bool,
+}
+
+impl LeftHeld {
+    /// Releases the button where the pointer is.
+    pub fn release(mut self) {
+        self.up();
+    }
+
+    /// The release: a button event with no move, so the pointer stays where it is, and no check of the window under
+    /// it, since a button the kit pressed is always let go.
+    fn up(&mut self) {
+        if std::mem::take(&mut self.down) {
+            note("kit: left release where the pointer is");
+            send_raw(&[mouse(MOUSEEVENTF_LEFTUP)]);
+            KIT_BUTTON.store(false, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for LeftHeld {
+    fn drop(&mut self) {
+        self.up();
+    }
 }
 
 /// 03: a topmost square of one colour that never takes activation (`ft-probe swatch`), ended when dropped. It counts
