@@ -4864,8 +4864,9 @@ mod small_tools {
         }
         // A double-click on the row whose second press can never reach a window behind the launcher: the first
         // press runs the pick; the second goes out only once the overlay covers the row. `click_at` checks the point
-        // right before each press. `first` is taken before the first click's own checks, and the span is read after
-        // the second click returned, so the span is never shorter than the real one between the two presses.
+        // right before each press. The proof that the second press was tested is the product's own receipt below;
+        // `first` only gives the failure messages an upper bound of the time between the presses.
+        let log_from = l.log_text().lines().count();
         let first = Instant::now();
         click_at(row.x, row.y, false);
         let pid = l.pid();
@@ -4896,14 +4897,51 @@ mod small_tools {
             desk_report()
         );
         click_at(row.x, row.y, false);
-        let span = first.elapsed();
-        let double = double_click_time();
+        let span = first.elapsed().as_millis();
+        // The receipt (test builds only): after the first click, which the launcher took, the overlay logged a left
+        // press with its message time, its guard and whether it armed, and then its release. The first press line
+        // after the first click is the second press's. Times and booleans only.
+        fn press_of(rest: &str) -> Option<(u32, u32, bool)> {
+            let mut parts = rest.split(", ");
+            let time = parts.next()?.trim().parse().ok()?;
+            let guard = parts.next()?.strip_prefix("guard until ")?.trim().parse().ok()?;
+            let armed = parts.next()?.strip_prefix("armed ")?.trim() == "true";
+            Some((time, guard, armed))
+        }
+        let receipt = || {
+            let mut press = None;
+            let mut release = None;
+            for line in l.log_text().lines().skip(log_from) {
+                if press.is_none() {
+                    press = line.split("picker: left press at ").nth(1).and_then(press_of);
+                } else if let Some(rest) = line.split("picker: left release at ").nth(1) {
+                    release = rest.rsplit("armed ").next().map(|a| a.trim() == "true");
+                    break;
+                }
+            }
+            (press, release)
+        };
+        let mut seen = (None, None);
+        wait_until(WAIT, || {
+            seen = receipt();
+            seen.0.is_some() && seen.1.is_some()
+        });
+        let Some((time, guard, armed)) = seen.0 else {
+            panic!(
+                "the second press did not reach the overlay: no press line in the launcher log within {WAIT:?} (up to \
+                 {span} ms after the first press by the test's clock)"
+            )
+        };
         assert!(
-            span <= double,
-            "the second press went out up to {} ms after the first, past the double-click time of {} ms: the rule was not \
-             tested",
-            span.as_millis(),
-            double.as_millis()
+            !armed && (time.wrapping_sub(guard) as i32) <= 0,
+            "the second press came after the guard (message time {time}, guard until {guard}, armed {armed}), so the \
+             rule was not tested (up to {span} ms after the first press by the test's clock)"
+        );
+        assert!(
+            seen.1 == Some(false),
+            "the second press's release did not reach the overlay as an unarmed release (release armed {:?}); the \
+             button may be down",
+            seen.1
         );
         std::thread::sleep(double_click_time() + Duration::from_millis(150));
         assert_eq!(windows_of_process(picker::CLASS, l.pid()).len(), 1, "the second click did not end it");

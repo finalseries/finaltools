@@ -733,6 +733,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
+            // Logged before the rule runs: `armed` here is whether this release picks.
+            #[cfg(feature = "desktop-tests")]
+            {
+                // SAFETY: the time of the message being handled.
+                let time = unsafe { GetMessageTime() } as u32;
+                if let Some(armed) = with_picker(hwnd, |p| p.armed) {
+                    log(&format!("picker: left release at {time}, armed {armed}"));
+                }
+            }
             if input(hwnd, In::LeftUp) == Step::Pick {
                 match colour_at(hwnd, lp) {
                     Some(c) => finish(Why::Picked(c), false),
