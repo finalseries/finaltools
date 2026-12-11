@@ -4661,7 +4661,9 @@ mod small_tools {
     }
 
     /// Branch H on this build: the picture has neither the launcher nor a notice in it. Swatch B lies under the
-    /// launcher and C under a notice when the pick starts; the picks there give B's and C's colours.
+    /// launcher and C under a notice when the pick starts; the picks there give B's and C's colours. The swatches are
+    /// not topmost, so the launcher and the notice, which are, lie above them whichever came first; before anything is
+    /// meant to cover them, the test shows each swatch clear of the editor probe and uncovered at its centre.
     #[test]
     fn picker_sees_through_the_launcher_and_a_notice() {
         let _one = serial();
@@ -4671,7 +4673,7 @@ mod small_tools {
         let setup = setup("st02");
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
-        let _desk = Desk::new();
+        let desk = Desk::new();
         let notice = || windows_of_process("FinalTools.Notice", l.pid()).into_iter().find(|h| is_shown(*h));
         let fail_once = || {
             l.summon();
@@ -4685,12 +4687,27 @@ mod small_tools {
         let launcher = rect_of(l.hwnd);
         press(VK_ESCAPE);
         l.wait_hidden("hidden");
+        // A first notice gives the notice's place; a click on it closes it, so nothing covers that place any more.
         let n = rect_of(fail_once());
+        click_at((n.left + n.right) / 2, (n.top + n.bottom) / 2, false);
+        assert!(wait_until(WAIT, || !l.notice_shown()), "the first notice closes on a click");
         // Inside the launcher's input row, and the middle of the notice.
         withhold_value("#22AA44");
         withhold_value("#AA2244");
-        let b = Swatch::new("b", (launcher.left + launcher.right) / 2 - 12, launcher.top + 8, "22AA44", 24);
-        let c = Swatch::new("c", (n.left + n.right) / 2 - 12, (n.top + n.bottom) / 2 - 12, "AA2244", 24);
+        let (bx, by) = ((launcher.left + launcher.right) / 2 - 12, launcher.top + 8);
+        let (cx, cy) = ((n.left + n.right) / 2 - 12, (n.top + n.bottom) / 2 - 12);
+        // The editor probe is topmost and would lie above a swatch: both places must be clear of it on this screen.
+        let editor = rect_of(desk.editor);
+        let clear = |x: i32, y: i32| {
+            x + 24 <= editor.left || x >= editor.right || y + 24 <= editor.top || y >= editor.bottom
+        };
+        assert!(
+            clear(bx, by) && clear(cx, cy),
+            "the screen is too small: a 24 px swatch at B ({bx}, {by}) or C ({cx}, {cy}) overlaps the editor probe \
+             at {editor:?}"
+        );
+        let b = Swatch::plain("b", bx, by, "22AA44", 24);
+        let c = Swatch::plain("c", cx, cy, "AA2244", 24);
         let at = |sw: &Swatch| {
             let (x, y) = sw.centre();
             let h = window_at(x, y);
@@ -4699,9 +4716,13 @@ mod small_tools {
         };
         // What is at a swatch's centre, for a failure: handle, process, image and class; never a caption.
         let seen = |sw: &Swatch| format!("at its centre {}; the swatch {:?}", describe_window(at(sw)), sw.hwnd);
+        // Before the launcher and the notice are meant to cover them, nothing does: each swatch is the window at
+        // its centre.
+        for (name, sw) in [("B", &b), ("C", &c)] {
+            assert!(wait_until(WAIT, || at(sw) == sw.hwnd), "swatch {name} uncovered: {}", seen(sw));
+        }
         let n = fail_once();
-        // The first notice can still show with the same text: it lies under C, and only the new notice's placing
-        // brings the notice above C, so this waits for that and fails if it never comes.
+        // The notice is topmost and C is not: once the notice shows, it covers C.
         assert!(wait_until(WAIT, || at(&c) == n), "the notice covers C: {}; the notice {n:?}", seen(&c));
         l.summon();
         find_first(&l, "quse", "color-picker");

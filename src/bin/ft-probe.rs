@@ -23,9 +23,10 @@
 //! then opens the clipboard and holds it open `hold` ms, timing both by spinning, not sleeping, so a few
 //! milliseconds are exact. With `FT_PROBE_LOG` set it logs each update, open, refusal and close there.
 //!
-//! `ft-probe swatch <title> <x> <y> <rrggbb> <size>`: a topmost square of one colour that never takes activation (03's
-//! colour picker). It counts the left and right button presses and releases it gets: `WM_APP + 4` to it answers the
-//! presses, `WM_APP + 5` the releases.
+//! `ft-probe swatch <title> <x> <y> <rrggbb> <size> [plain]`: a topmost square of one colour that never takes
+//! activation (03's colour picker); with `plain`, not topmost, so every topmost window lies above it. It counts the
+//! left and right button presses and releases it gets: `WM_APP + 4` to it answers the presses, `WM_APP + 5` the
+//! releases.
 //!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
 //! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds. A copy named
@@ -56,7 +57,8 @@ fn main() {
         let title = args.get(1).cloned().unwrap_or_else(|| "ft-probe swatch".into());
         let n = |i: usize, d: i32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
         let rgb = args.get(4).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0x1E90FF);
-        swatch(&title, n(2, 600), n(3, 120), rgb, n(5, 160));
+        let topmost = args.get(6).map(String::as_str) != Some("plain");
+        swatch(&title, n(2, 600), n(3, 120), rgb, n(5, 160), topmost);
     } else if matches!(mode, "editor" | "raw" | "richedit") {
         let title = args.get(1).cloned().unwrap_or_else(|| format!("ft-probe {mode}"));
         let x = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120);
@@ -202,8 +204,8 @@ thread_local! {
     static SWATCH: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// The swatch: one colour, `size` pixels square at (x, y), topmost, never activated.
-fn swatch(title: &str, x: i32, y: i32, rgb: u32, size: i32) {
+/// The swatch: one colour, `size` pixels square at (x, y), topmost unless `topmost` is false, never activated.
+fn swatch(title: &str, x: i32, y: i32, rgb: u32, size: i32, topmost: bool) {
     use ft_launcher_win::windows::Win32::Foundation::COLORREF;
     use ft_launcher_win::windows::Win32::Graphics::Gdi::CreateSolidBrush;
     let colorref = COLORREF(((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16));
@@ -220,7 +222,7 @@ fn swatch(title: &str, x: i32, y: i32, rgb: u32, size: i32) {
         };
         RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            (if topmost { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) }) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             w!("FtSwatch"),
             &HSTRING::from(title),
             WS_POPUP | WS_VISIBLE,

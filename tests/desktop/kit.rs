@@ -2102,8 +2102,8 @@ impl Drop for LeftHeld {
     }
 }
 
-/// 03: a topmost square of one colour that never takes activation (`ft-probe swatch`), ended when dropped. It counts
-/// the button presses and releases it gets.
+/// 03: a square of one colour that never takes activation (`ft-probe swatch`), topmost unless made with
+/// [`Swatch::plain`], ended when dropped. It counts the button presses and releases it gets.
 pub struct Swatch {
     _child: ChildGuard,
     pub hwnd: HWND,
@@ -2111,17 +2111,24 @@ pub struct Swatch {
 }
 
 impl Swatch {
-    /// A `size` square of `rgb` (such as `1E90FF`) with its top-left at (x, y), in physical pixels.
+    /// A topmost `size` square of `rgb` (such as `1E90FF`) with its top-left at (x, y), in physical pixels.
     pub fn new(name: &str, x: i32, y: i32, rgb: &str, size: i32) -> Swatch {
+        Swatch::spawn(name, x, y, rgb, size, true)
+    }
+
+    /// The same square, not topmost: every topmost window lies above it, whichever came first.
+    pub fn plain(name: &str, x: i32, y: i32, rgb: &str, size: i32) -> Swatch {
+        Swatch::spawn(name, x, y, rgb, size, false)
+    }
+
+    fn spawn(name: &str, x: i32, y: i32, rgb: &str, size: i32, topmost: bool) -> Swatch {
         let title = format!("ft-probe swatch {name} {}", std::process::id());
-        let child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args([
-            "swatch",
-            &title,
-            &x.to_string(),
-            &y.to_string(),
-            rgb,
-            &size.to_string(),
-        ]));
+        let (x, y, size) = (x.to_string(), y.to_string(), size.to_string());
+        let mut args = vec!["swatch", title.as_str(), x.as_str(), y.as_str(), rgb, size.as_str()];
+        if !topmost {
+            args.push("plain");
+        }
+        let child = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_ft-probe")).args(args));
         let mut hwnd = HWND::default();
         assert!(
             wait_until(WAIT, || {
