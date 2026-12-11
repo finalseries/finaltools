@@ -4697,12 +4697,16 @@ mod small_tools {
             // SAFETY: plain query.
             unsafe { GetAncestor(h, GA_ROOT) }
         };
+        // What is at a swatch's centre, for a failure: handle, process, image and class; never a caption.
+        let seen = |sw: &Swatch| format!("at its centre {}; the swatch {:?}", describe_window(at(sw)), sw.hwnd);
         let n = fail_once();
-        assert_eq!(at(&c), n, "the notice covers C");
+        // The first notice can still show with the same text: it lies under C, and only the new notice's placing
+        // brings the notice above C, so this waits for that and fails if it never comes.
+        assert!(wait_until(WAIT, || at(&c) == n), "the notice covers C: {}; the notice {n:?}", seen(&c));
         l.summon();
         find_first(&l, "quse", "color-picker");
-        assert_eq!(at(&b), l.hwnd, "the launcher covers B");
-        assert_eq!(at(&c), n, "the notice still covers C");
+        assert!(at(&b) == l.hwnd, "the launcher covers B: {}; the launcher {:?}", seen(&b), l.hwnd);
+        assert!(at(&c) == n, "the notice still covers C: {}; the notice {n:?}", seen(&c));
         press(VK_RETURN);
         picker_up(&l, "the first pick up");
         let (x, y) = c.centre();
@@ -4711,7 +4715,7 @@ mod small_tools {
         picker_gone(&l, "the first pick ends");
         l.summon();
         find_first(&l, "quse", "color-picker");
-        assert_eq!(at(&b), l.hwnd, "the launcher covers B again");
+        assert!(at(&b) == l.hwnd, "the launcher covers B again: {}; the launcher {:?}", seen(&b), l.hwnd);
         press(VK_RETURN);
         picker_up(&l, "the second pick up");
         let (x, y) = b.centre();
@@ -5049,7 +5053,21 @@ mod small_tools {
         // The build marker is checked above, before the editor probe's click or any other input.
         let _desk = Desk::new();
         assert_eq!(send_to(l.hwnd, WM_TEST_FRONT, 0), 1);
-        assert!(wait_until(WAIT, || class_of(foreground()) == "FinalTools.TestFront"));
+        let mut front = None;
+        wait_until(WAIT, || {
+            front = windows_of_process("FinalTools.TestFront", l.pid()).into_iter().find(|h| is_shown(*h));
+            front.is_some()
+        });
+        let front = front.expect("the test window shown");
+        // The launcher's process does not hold the foreground here, so Windows refuses its own SetForegroundWindow;
+        // a checked click gives the window the foreground, as the kit gives it to the editor.
+        click_client(front, 60, 30, false);
+        assert!(
+            wait_until(WAIT, || class_of(foreground()) == "FinalTools.TestFront"),
+            "our own window in front: the foreground {}; the test window {front:?}; {}",
+            describe_window(foreground()),
+            desk_report()
+        );
         let s = l.summon();
         assert_eq!(s.origin, None, "no window in front at summon");
         find_first(&l, "窗口信息", "window-info");
