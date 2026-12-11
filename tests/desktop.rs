@@ -4609,29 +4609,21 @@ mod small_tools {
         );
     }
 
-    /// The length of 02's history log in the test's data folder: 02 appends a record there for each copy it records.
-    fn log_len(setup: &Setup) -> u64 {
-        std::fs::metadata(setup.data.join("clipboard").join("history.log")).map_or(0, |m| m.len())
+    /// 02's record of exactly `text` in this test's own store: its log (`<data>\clipboard\history.log`) holds the
+    /// text as an addition keeps a short text inline, its length in code units (`u32`, little-endian) right before
+    /// the units (UTF-16LE), so a longer text that begins with it does not count. An absent or unreadable log is "not
+    /// yet", never a baseline. The test reaches no crate of 02's, so it reads those bytes itself.
+    fn in_store(setup: &Setup, text: &str) -> bool {
+        let Ok(bytes) = std::fs::read(setup.data.join("clipboard").join("history.log")) else { return false };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut want = (units.len() as u32).to_le_bytes().to_vec();
+        want.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        bytes.windows(want.len()).any(|w| w == want.as_slice())
     }
 
-    /// The log's length once it has not changed for half a second: no record of an earlier copy is on its way.
-    fn settled_log(setup: &Setup) -> u64 {
-        let start = Instant::now();
-        let (mut last, mut since) = (log_len(setup), Instant::now());
-        while since.elapsed() < Duration::from_millis(500) {
-            assert!(start.elapsed() < WAIT, "02's history log kept changing");
-            std::thread::sleep(Duration::from_millis(50));
-            let now = log_len(setup);
-            if now != last {
-                (last, since) = (now, Instant::now());
-            }
-        }
-        last
-    }
-
-    /// Waits until 02 recorded a copy made after the log was `before` long.
-    fn recorded(setup: &Setup, before: u64, what: &str) {
-        assert!(wait_until(WAIT, || log_len(setup) > before), "{what}: 02 recorded the copy");
+    /// Waits, bounded, until 02 recorded `text` in this test's store.
+    fn recorded(setup: &Setup, text: &str, what: &str) {
+        assert!(wait_until(WAIT, || in_store(setup, text)), "{what}: 02 recorded the copy in this test's store");
     }
 
     fn recent(l: &Launcher, id: &str) -> bool {
@@ -4990,11 +4982,10 @@ mod small_tools {
         sentinel();
         l.summon();
         run_info(&l);
-        let before = settled_log(&setup);
         chord(VK_CONTROL, VIRTUAL_KEY(u16::from(b'C')));
         assert!(wait_until(WAIT, || clipboard_text().as_deref() == Some(title.as_str())), "the title copied");
         // 02 reads the program in front when it records: window info stays until the record is there.
-        recorded(&setup, before, "while window info is in front");
+        recorded(&setup, &title, "while window info is in front");
         assert!(info_window(&l).is_some(), "the window stays after a copy");
         press(VK_ESCAPE);
         info_gone(&l, "Esc closes it");
@@ -5124,9 +5115,8 @@ mod small_tools {
         let l = setup.start_test_build();
         // The build marker is checked above, before the editor probe's click or any other input.
         let desk = Desk::new();
-        let before = settled_log(&setup);
         copy_text("item k24");
-        recorded(&setup, before, "the history's item");
+        recorded(&setup, "item k24", "the history's item");
         put_uncollected_text(SENTINEL);
         // Past the bring-in time: nothing is attached at the summon.
         std::thread::sleep(Duration::from_millis(3_500));

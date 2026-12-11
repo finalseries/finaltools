@@ -196,14 +196,17 @@ pub fn image_of(pid: u32) -> Option<PathBuf> {
 /// the values it named. `None` for every other test, whose output is as it always was.
 static WITHHELD: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
-/// While this lives, failure output withholds what came from a person's screen: the history's row texts and preview,
-/// the attached chip's label, and every value named with [`withhold_value`] (a window title, a program path, a
-/// picked value), wherever it appears. Tests still compare the raw fields.
+/// While this lives, failure output withholds at its source what can come from a person's screen: no window caption
+/// at all ([`describe_window`]); in the state's `Debug` no action target, notice, history row text or preview,
+/// attached label, front folder or opened address; in a timeout's launcher log no line holding a notice or a path.
+/// Class names, handles, process ids, action ids and counts stay. A value named with [`withhold_value`] is also
+/// replaced wherever it appears, a second layer that nothing depends on. Tests still compare the raw fields.
 pub struct Withholding(());
 
-/// Starts withholding; see [`Withholding`].
+/// Starts withholding; see [`Withholding`]. The timeline starts empty, so it holds nothing noted before.
 pub fn withhold() -> Withholding {
     *WITHHELD.lock().unwrap_or_else(|p| p.into_inner()) = Some(Vec::new());
+    TIMELINE.lock().unwrap_or_else(|p| p.into_inner()).clear();
     Withholding(())
 }
 
@@ -242,6 +245,18 @@ pub fn redacted(text: &str) -> String {
     out
 }
 
+/// The launcher's log for a timeout message. While withholding, a line holding a notice (which can quote a path or
+/// text) or a path is withheld; otherwise the log as it is.
+fn launcher_log(path: &Path) -> String {
+    let log = std::fs::read_to_string(path).unwrap_or_default();
+    if !withholding() {
+        return log;
+    }
+    let path_like = |l: &str| l.contains(":\\") || l.contains("\\\\");
+    let lines: Vec<&str> = log.lines().map(|l| if l.contains("notice:") || path_like(l) { "(line withheld)" } else { l }).collect();
+    redacted(&lines.join("\n"))
+}
+
 /// Whether `h` is 03's window info or one of its boxes: their text is a value of the window it describes.
 fn in_window_info(h: HWND) -> bool {
     // SAFETY: plain query.
@@ -257,9 +272,11 @@ pub fn describe_window(h: HWND) -> String {
     let pid = pid_of(h);
     let image = image_of(pid).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
     // Only a window this test drives is named by its title; another window's title stays private, and so does the
-    // text of window info and its boxes, which holds another window's values.
+    // text of window info and its boxes, which holds another window's values. While withholding, no caption at all.
     let title = if !driven(h) {
         "(not shown: not a test window)".into()
+    } else if withholding() {
+        "(withheld)".into()
     } else if in_window_info(h) {
         "(withheld: window info's text)".into()
     } else {
@@ -1336,7 +1353,20 @@ impl std::fmt::Debug for StateFields<'_> {
             .collect();
         let hpreview = this.hpreview.as_ref().map(|p| if private { "(withheld)".to_string() } else { p.clone() });
         let attached = this.attached.as_ref().map(|a| if private { AttachedLine { label: "(withheld)".into(), ..a.clone() } } else { a.clone() });
-        let notice = this.notice.as_deref().map(|n| if n.starts_with(PICKED) { format!("{PICKED} (value withheld)") } else { n.to_string() });
+        let notice = this.notice.as_deref().map(|n| {
+            if private {
+                "(withheld)".to_string()
+            } else if n.starts_with(PICKED) {
+                format!("{PICKED} (value withheld)")
+            } else {
+                n.to_string()
+            }
+        });
+        let actions: Vec<ActionLine> =
+            this.actions.iter().map(|a| if private { ActionLine { target: "(withheld)".into(), ..a.clone() } } else { a.clone() }).collect();
+        let front = this.front.as_ref().map(|(program, folder)| (program.clone(), if private { "(withheld)".to_string() } else { folder.clone() }));
+        let addresses = |v: &Vec<String>| -> Vec<String> { if private { vec!["(withheld)".to_string(); v.len()] } else { v.clone() } };
+        let (opened, explorer) = (addresses(&this.opened), addresses(&this.explorer));
         let info: Vec<String> = this.info.iter().map(|(label, _)| format!("{label}: (withheld)")).collect();
         f.debug_struct("State")
             .field("text", &this.text)
@@ -1363,17 +1393,17 @@ impl std::fmt::Debug for StateFields<'_> {
             .field("hreadouts", &this.hreadouts)
             .field("hscroll", &this.hscroll)
             .field("dialog", &this.dialog)
-            .field("actions", &this.actions)
+            .field("actions", &actions)
             .field("pick", &this.pick)
-            .field("opened", &this.opened)
-            .field("explorer", &this.explorer)
+            .field("opened", &opened)
+            .field("explorer", &explorer)
             .field("build", &this.build)
             .field("confirm", &this.confirm)
             .field("step_shown", &this.step_shown)
             .field("ran", &this.ran)
             .field("lines", &this.lines)
             .field("attached", &attached)
-            .field("front", &this.front)
+            .field("front", &front)
             .field("front_shown", &this.front_shown)
             .field("direct_opens_failed", &this.direct_opens_failed)
             .field("direct_owner_ok", &this.direct_owner_ok)
@@ -1622,7 +1652,7 @@ impl Launcher {
             last = self.try_state();
             last.as_ref().is_some_and(&pred)
         });
-        let log = redacted(&std::fs::read_to_string(&self.log).unwrap_or_default());
+        let log = launcher_log(&self.log);
         let shown_state = match &last {
             Some(s) if person_typed() => {
                 let mut s = s.clone();
