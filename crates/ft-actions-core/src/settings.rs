@@ -60,9 +60,9 @@ impl ActionSettings {
     }
 }
 
-/// 终端 with 自定义终端命令 (spec 2.8, REQ-333). The custom command is kept while another terminal is chosen,
-/// and is a command [`CustomCommand::parse`] accepts whenever [`Terminal::Custom`] is chosen, so the settings
-/// file can always be read back.
+/// 终端 with 自定义终端命令 (spec 2.8, REQ-333). The custom command is kept while another terminal is chosen.
+/// [`TerminalSetting::new`] refuses a command [`CustomCommand::parse`] refuses while [`Terminal::Custom`] is chosen;
+/// [`decode`] keeps the text as written, whatever it is, and the command is checked each time it runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalSetting {
     choice: Terminal,
@@ -166,17 +166,16 @@ pub enum LoadError {
     BringIn(u32),
     /// The engine at `index` of the list was refused (REQ-321).
     Engine { index: usize, error: EngineError },
-    /// The custom command, with the custom terminal chosen, was refused (REQ-333).
-    CustomCommand(CommandError),
 }
 
-/// The file's text for these settings. [`decode`] reads it back: an engine and the terminal setting are
-/// checked when they are built.
+/// The file's text for these settings. [`decode`] reads it back: an engine is checked when it is built.
 pub fn encode(s: &ActionSettings) -> String {
     serde_json::to_string_pretty(&Stored { v: FORMAT_VERSION, data: Raw::from(s) }).expect("plain data serializes")
 }
 
-/// The settings in a file's text: a format this build knows, with every value valid.
+/// The settings in a file's text: a format this build knows, with every value valid. The custom command is kept
+/// as written, even one [`CustomCommand::parse`] refuses: it is checked when it runs, so it never costs the other
+/// settings.
 pub fn decode(text: &str) -> Result<ActionSettings, LoadError> {
     #[derive(Deserialize)]
     struct Head {
@@ -194,7 +193,7 @@ pub fn decode(text: &str) -> Result<ActionSettings, LoadError> {
         .enumerate()
         .map(|(index, e)| Engine::new(&e.name, &e.template, e.enabled).map_err(|error| LoadError::Engine { index, error }))
         .collect::<Result<Vec<_>, _>>()?;
-    let terminal = TerminalSetting::new(raw.terminal, &raw.custom_command).map_err(LoadError::CustomCommand)?;
+    let terminal = TerminalSetting { choice: raw.terminal, custom_command: raw.custom_command };
     Ok(ActionSettings {
         bring_in,
         engines,

@@ -152,9 +152,18 @@ fn unread(u: Unread) -> Failure {
     }
 }
 
-/// Open in terminal (REQ-332, REQ-333). A network folder is refused before anything touches it (SAFE-304); an
-/// attached item's kind is read now; a folder longer than [`MAX_START_FOLDER`] cannot be a start folder.
+/// Open in terminal (REQ-332, REQ-333). With the custom terminal chosen, the line is checked first: the settings file
+/// keeps it as written, and a line [`CustomCommand::parse`] refuses stops here with its own failure, before the target
+/// is resolved or anything reaches `system` (SAFE-302). A network folder is refused before anything touches it
+/// (SAFE-304); an attached item's kind is read now; a folder longer than [`MAX_START_FOLDER`] cannot be a start folder.
 fn terminal(t: &OpenInTerminal, system: &dyn System) -> Outcome {
+    let command = match t.terminal().choice() {
+        Terminal::Custom => match CustomCommand::parse(t.terminal().custom_command()) {
+            Ok(command) => Some(command),
+            Err(_) => return Outcome::Failed(Failure::CommandRefused),
+        },
+        _ => None,
+    };
     let at = match t.at() {
         Err(u) => return Outcome::Failed(unread(u)),
         Ok(at) => at,
@@ -179,9 +188,9 @@ fn terminal(t: &OpenInTerminal, system: &dyn System) -> Outcome {
     if dir.encode_utf16().count() > MAX_START_FOLDER {
         return Outcome::Failed(Failure::TooLong);
     }
-    match t.terminal().choice() {
-        Terminal::Custom => custom(t.terminal().custom_command(), &dir, system),
-        preset => presets(preset, &dir, system),
+    match command {
+        Some(command) => custom(&command, &dir, system),
+        None => presets(t.terminal().choice(), &dir, system),
     }
 }
 
@@ -207,12 +216,11 @@ fn presets(preset: Terminal, dir: &str, system: &dyn System) -> Outcome {
     outcome
 }
 
-/// The custom command, checked when it runs: `%NAME%` expanded in the program word, its spelling, the file it
-/// names identified without starting it, an `.exe`, then the line planned for that file (SAFE-302).
-fn custom(line: &str, dir: &str, system: &dyn System) -> Outcome {
+/// The custom command [`terminal`] parsed, checked when it runs: `%NAME%` expanded in the program word, its
+/// spelling, the file it names identified without starting it, an `.exe`, then the line planned for that file
+/// (SAFE-302).
+fn custom(command: &CustomCommand, dir: &str, system: &dyn System) -> Outcome {
     let refused = |r: Refusal| Outcome::Failed(if r == Refusal::Semicolon { Failure::Semicolon } else { Failure::CommandRefused });
-    // The settings keep only a command `parse` accepts while the custom terminal is chosen.
-    let Ok(command) = CustomCommand::parse(line) else { return Outcome::Failed(Failure::CommandRefused) };
     let word = match expand_variables(command.program(), system) {
         Some(word) => word,
         None => return refused(Refusal::Undefined),
@@ -389,6 +397,14 @@ impl System for Recorder {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The custom command `line` as [`terminal`] runs it: parsed first, a refused line refused with no call.
+    fn custom(line: &str, dir: &str, system: &dyn System) -> Outcome {
+        match CustomCommand::parse(line) {
+            Ok(command) => super::custom(&command, dir, system),
+            Err(_) => Outcome::Failed(Failure::CommandRefused),
+        }
+    }
 
     /// One line on stderr past the test harness's capture, so a passing run shows which case did not run.
     fn say_skipped(what: std::fmt::Arguments) {
