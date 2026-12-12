@@ -5586,7 +5586,8 @@ mod preferences {
     /// hotkeys give the held launcher notice and the "equal" notice placed meanwhile; three files reset at start add
     /// the report with its userdata clause. The notice window must lie inside its monitor's work area and hold its
     /// wrapped text, measured from this process with the program's font at the window's DPI. The window's rectangle
-    /// alone is saved for the owner to look at.
+    /// alone is saved for the owner to look at, and only when no other window lies over the notice: the test fails,
+    /// naming the covering window's class and process, when one does at the capture.
     #[test]
     fn the_longest_joined_notice_fits_its_monitor() {
         let _one = serial();
@@ -5631,8 +5632,11 @@ mod preferences {
         };
         let mut pixels = Vec::new();
         // Painted: the client area holds the background and the text, more than one colour.
+        // The capture shows the notice only if no other window lies over it, just before and just after.
         let painted = wait_until(WAIT, || {
+            assert_uncovered(window, fit.window, "before the capture");
             pixels = window_pixels(fit.window.left, fit.window.top, w, h);
+            assert_uncovered(window, fit.window, "after the capture");
             painted(&pixels, w, inner)
         });
         assert!(painted, "the notice window's text was painted");
@@ -5727,6 +5731,33 @@ mod preferences {
         }
     }
 
+    /// Points of a window's rectangle, in screen coordinates: three across, on its top edge, a quarter down, its
+    /// middle and its bottom row.
+    fn probe_points(r: RECT) -> Vec<POINT> {
+        let xs = [r.left, (r.left + r.right) / 2, r.right - 1];
+        let ys = [r.top, r.top + (r.bottom - r.top) / 4, (r.top + r.bottom) / 2, r.bottom - 1];
+        ys.iter().flat_map(|&y| xs.iter().map(move |&x| POINT { x, y })).collect()
+    }
+
+    /// Fails, naming the window by its class and process, when a window other than `window` is the top window at
+    /// any of `probe_points(rect)`: a capture of the rectangle would show that window, not the notice.
+    fn assert_uncovered(window: HWND, rect: RECT, when: &str) {
+        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+        for p in probe_points(rect) {
+            let at = window_at(p.x, p.y);
+            // SAFETY: plain query.
+            let root = if at.is_invalid() { at } else { unsafe { GetAncestor(at, GA_ROOT) } };
+            assert!(
+                root == window,
+                "{when}: at ({}, {}) the top window is {}, not the notice window {:?}; the capture would not show the notice",
+                p.x,
+                p.y,
+                describe_window(root),
+                window.0
+            );
+        }
+    }
+
     /// The screen's pixels in this rectangle, 32 bits each, top row first.
     fn window_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
         use ft_launcher_win::windows::Win32::Graphics::Gdi::{
@@ -5793,6 +5824,17 @@ mod preferences {
         let i = ((10 * w + 10) * 4) as usize;
         pixels[i..i + 3].copy_from_slice(&[0, 0, 0]);
         assert!(painted(&pixels, w, inner), "one text pixel");
+    }
+
+    /// With no window: the points the covering check looks at lie inside the rectangle, and its top edge is among them.
+    #[test]
+    fn the_covering_check_looks_at_the_top_edge() {
+        let r = RECT { left: 100, top: 50, right: 820, bottom: 632 };
+        let points = probe_points(r);
+        assert_eq!(points.len(), 12);
+        assert!(points.iter().all(|p| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom), "inside: {points:?}");
+        assert_eq!(points.iter().filter(|p| p.y == r.top).count(), 3, "three on the top edge: {points:?}");
+        assert!(points.iter().any(|p| p.y == r.bottom - 1), "the bottom row: {points:?}");
     }
 
     /// A 32-bit top-down BMP file of these pixels.
