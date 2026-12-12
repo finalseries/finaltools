@@ -362,16 +362,37 @@ pub fn encode(p: &Prefs) -> String {
 
 /// The settings in a file's text: a format this build knows, every value within its rules. Two spellings of one
 /// program name are one entry, not an error.
+/// Whether every place of the file that holds named fields is a JSON object: the file, `data`, and each command
+/// hotkey with its hotkey. serde reads a struct from a JSON array too, field by field in declaration order, which
+/// would give `{"v":1,"data":[false,"dark"]}` meaning; the format names its fields, so such a file is unreadable.
+fn objects_where_expected(doc: &serde_json::Value) -> bool {
+    let Some(data) = doc.get("data") else { return true };
+    let Some(data) = data.as_object() else { return false };
+    match data.get("command_hotkeys") {
+        Some(serde_json::Value::Array(entries)) => {
+            entries.iter().all(|e| e.as_object().is_some_and(|o| o.get("hotkey").is_none_or(serde_json::Value::is_object)))
+        }
+        _ => true,
+    }
+}
+
 pub fn decode(text: &str) -> Result<Prefs, Refused> {
     #[derive(Deserialize)]
     struct Head {
         v: u32,
     }
-    let head: Head = serde_json::from_str(text).map_err(|_| Refused::Unreadable)?;
+    let doc: serde_json::Value = serde_json::from_str(text).map_err(|_| Refused::Unreadable)?;
+    if !doc.is_object() {
+        return Err(Refused::Unreadable);
+    }
+    let head = Head::deserialize(&doc).map_err(|_| Refused::Unreadable)?;
     if head.v != FORMAT_VERSION {
         return Err(Refused::Version(head.v));
     }
-    let raw = serde_json::from_str::<Stored<Raw>>(text).map_err(|_| Refused::Unreadable)?.data;
+    if !objects_where_expected(&doc) {
+        return Err(Refused::Unreadable);
+    }
+    let raw = Stored::<Raw>::deserialize(&doc).map_err(|_| Refused::Unreadable)?.data;
     let accent = match &raw.accent {
         RawAccent::Preset(name) => Accent::Preset(Preset::from_name(name).ok_or(Refused::Invalid(Field::Accent))?),
         RawAccent::Custom(hex) => Accent::Custom(parse_hex(hex).map_err(|_| Refused::Invalid(Field::Accent))?),
@@ -500,5 +521,22 @@ pub(crate) mod tests {
         assert_eq!(p.no_summon.iter().count(), 2);
         assert!(p.disabled_entries.contains(&EntryKey::new("lnk|x")));
         assert_eq!(decode(&encode(&p)), Ok(p));
+    }
+
+    /// Codex 4: `data`, and each place of the file that holds named fields, must be a JSON object. An array would be
+    /// read field by field in declaration order (tray off, dark theme); every other type is refused as well.
+    #[test]
+    fn a_file_whose_fields_are_not_named_is_unreadable() {
+        for data in [r#"[false,"dark"]"#, "[]", "null", "true", "0", r#""dark""#] {
+            assert_eq!(decode(&with_data(data)), Err(Refused::Unreadable), "data: {data}");
+        }
+        assert_eq!(decode(r#"[1,{"tray":false}]"#), Err(Refused::Unreadable), "the file itself as an array");
+        assert_eq!(decode(r#"{"v":2,"data":[false]}"#), Err(Refused::Version(2)), "a newer file is named as newer");
+        let hotkey = r#"{"ctrl":true,"alt":true,"shift":false,"win":false,"virtual_key":76}"#;
+        let entry = |e: &str| with_data(&format!(r#"{{"command_hotkeys":[{e}]}}"#));
+        assert!(decode(&entry(&format!(r#"{{"hotkey":{hotkey},"target":"item|1"}}"#))).is_ok(), "the named form loads");
+        assert_eq!(decode(&entry(&format!(r#"[{hotkey},"item|1"]"#))), Err(Refused::Unreadable), "an entry as an array");
+        assert_eq!(decode(&entry(r#"{"hotkey":[true,true,false,false,76],"target":"item|1"}"#)), Err(Refused::Unreadable), "a hotkey as an array");
+        assert_eq!(decode(&with_data("{}")), Ok(Prefs::default()));
     }
 }

@@ -90,6 +90,9 @@ struct Pending {
     writes: u64,
     /// Files the writer renamed and kept while running, not yet taken for the kept notice.
     kept: Vec<Kept>,
+    /// Files the writer renamed and kept so far. Only grows, so a batch that renames a file announces it even when
+    /// the window thread takes `kept` meanwhile.
+    renamed: u64,
     /// The window and message a newly kept file is announced with.
     announce: Option<(isize, u32)>,
 }
@@ -98,6 +101,12 @@ impl Pending {
     /// Every save made so far is written, none is being written, and none was lost.
     fn written(&self) -> bool {
         self.files.is_empty() && !self.busy && !self.lost
+    }
+
+    /// A file renamed and kept, for the kept notice.
+    fn keep(&mut self, k: Kept) {
+        self.kept.push(k);
+        self.renamed += 1;
     }
 
     /// `name` was written: the next flush forces it to disk.
@@ -587,8 +596,8 @@ fn prefs_of(v: Value) -> Prefs {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests only: run once on this thread while the files lock is held, by the next batch after it took its
-    /// snapshots, or by the next cutoff.
+    /// Tests only: run once on this thread while the files lock is held, by the next batch or last try after it took
+    /// its snapshots, or by the next cutoff.
     static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -599,8 +608,18 @@ fn between() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: every announcement this thread's batches decided, whether or not a window was there to get it.
+    static POSTED: std::cell::RefCell<Vec<(isize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Posts the kept-file announcement, when a window asked for it.
 fn post(to: Option<(isize, u32)>) {
+    #[cfg(test)]
+    if let Some(to) = to {
+        POSTED.with(|p| p.borrow_mut().push(to));
+    }
     if let Some((hwnd, msg)) = to.filter(|(h, _)| *h != 0) {
         // SAFETY: posting to a window of this process.
         unsafe {
@@ -749,7 +768,7 @@ fn keep_then_write(dir: &Path, f: &mut Files, shared: &Shared, g: Group, s: &Che
     let wrote = write_group(dir, f, g, s);
     let name = aside.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if let Ok(mut p) = shared.pending.lock() {
-        p.kept.push(Kept { holder: Holder::Group(g), name, unread, saved: wrote == Step::Written });
+        p.keep(Kept { holder: Holder::Group(g), name, unread, saved: wrote == Step::Written });
     }
     match wrote {
         Step::Written => Step::KeptThenWritten,
@@ -794,7 +813,7 @@ fn run_one(dir: &Path, f: &mut Files, shared: &Shared, name: &'static str, snaps
             let (kept, wrote) = write_one(dir, name, &snapshot.encode(), protected);
             if let Some(name) = kept {
                 if let Ok(mut p) = shared.pending.lock() {
-                    p.kept.push(Kept { holder: Holder::UserData, name, unread: true, saved: wrote.is_ok() });
+                    p.keep(Kept { holder: Holder::UserData, name, unread: true, saved: wrote.is_ok() });
                 }
             }
             match wrote {
@@ -825,7 +844,7 @@ fn batch(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Round {
     let Ok(mut p) = shared.pending.lock() else { return Round { steps: Vec::new(), failed: false, stop: true } };
     p.busy = true;
     p.hurry = false;
-    let (taken, protect, stop, kept_before) = (std::mem::take(&mut p.files), p.protect.clone(), p.stop, p.kept.len());
+    let (taken, protect, stop, renamed_before) = (std::mem::take(&mut p.files), p.protect.clone(), p.stop, p.renamed);
     drop(p);
     #[cfg(test)]
     between();
@@ -857,7 +876,7 @@ fn batch(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Round {
             p.busy = false;
             shared.written.notify_all();
         }
-        if p.kept.len() > kept_before {
+        if p.renamed > renamed_before {
             announce = p.announce;
         }
     }
@@ -870,8 +889,10 @@ fn batch(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Round {
 /// sees the writer idle. A save that fails now is lost.
 fn last_try(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Vec<(&'static str, Step)> {
     let mut f = lock(files);
-    let (last, protect, kept_before) =
-        shared.pending.lock().map(|mut p| (std::mem::take(&mut p.files), p.protect.clone(), p.kept.len())).unwrap_or_default();
+    let (last, protect, renamed_before) =
+        shared.pending.lock().map(|mut p| (std::mem::take(&mut p.files), p.protect.clone(), p.renamed)).unwrap_or_default();
+    #[cfg(test)]
+    between();
     let mut lost = false;
     let mut wrote = Vec::new();
     let mut steps = Vec::new();
@@ -895,7 +916,7 @@ fn last_try(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Vec<(&'static 
         p.lost |= lost;
         p.busy = false;
         shared.written.notify_all();
-        if p.kept.len() > kept_before {
+        if p.renamed > renamed_before {
             announce = p.announce;
         }
     }
@@ -1030,6 +1051,7 @@ mod tests {
         use ft_launcher_core::catalog::EntryKey;
         use ft_prefs_core::prefs::{CommandHotkey, CommandHotkeys, CommandTarget};
 
+        const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_DELETE: u32 = 4;
 
         /// One store's state without its writer thread: the tests run each batch themselves.
@@ -1557,8 +1579,8 @@ mod tests {
         }
 
         /// Direction 1 as a property: hand edits and their checks on one thread, saves and batches on another. A save
-        /// asked before a check that accepted a hand edit, where that check ended before the batch began, is never
-        /// written by that batch. The bound uses one counter both threads tick, so it holds on every schedule; the
+        /// queued before a check that accepted a hand edit began, where that check ended before the batch began, is
+        /// never written by that batch. The bound uses one counter both threads tick, so it holds on every schedule; the
         /// sleeps only vary the schedule.
         #[test]
         fn d1_no_save_asked_before_an_accept_is_written_after_it_on_any_schedule() {
@@ -1593,8 +1615,10 @@ mod tests {
             };
             let (mut writes, mut dropped) = (0, 0);
             for i in 0..300u16 {
-                let asked = clock.fetch_add(1, Ordering::SeqCst);
+                // Ticked once the save is in the queue: an accept whose check began before this tick may have come
+                // before the save was queued, and then the save is newer than the file and rightly written.
                 h.save(&pinned(1 + i % 19)).unwrap();
+                let asked = clock.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_micros(500 + u64::from(i % 7) * 300));
                 let began = clock.fetch_add(1, Ordering::SeqCst);
                 let steps = h.round();
@@ -2215,6 +2239,66 @@ mod tests {
                 let start = h.cutoff();
                 assert_eq!(start.report, vec![(Holder::Group(g), Report::Defaults(kept[0].clone()))]);
             }
+        }
+
+        /// Codex 1 and fable 2: every batch that renames a file announces it, even when the window thread takes the
+        /// kept files during the batch, so the list is no longer than before it.
+        #[test]
+        fn every_batch_that_renames_a_file_announces_it() {
+            let g = Group::Launcher;
+            let h = Hand::started("announce", &pinned(10));
+            // A window handle of 0 lets the test see the announcement decided without posting to a window.
+            h.shared.pending.lock().unwrap().announce = Some((0, 19));
+            POSTED.with(|p| p.borrow_mut().clear());
+            for i in 1..=2u16 {
+                std::fs::write(h.path(g), "bad").unwrap();
+                h.check(g).unwrap_err();
+                h.save(&pinned(i)).unwrap();
+                let shared = h.shared.clone();
+                let steps = h.round_with(move || {
+                    if i == 2 {
+                        let taken = std::mem::take(&mut shared.pending.lock().unwrap().kept);
+                        assert_eq!(taken.len(), 1, "the window thread takes the first kept file during the batch");
+                    }
+                });
+                assert_eq!(steps, vec![Step::KeptThenWritten]);
+            }
+            assert_eq!(POSTED.with(|p| p.borrow().clone()), vec![(0, 19), (0, 19)], "each rename is announced");
+            assert_eq!(h.take_kept().len(), 1, "the second kept file waits for its notice");
+        }
+
+        /// The same for the last try at stop.
+        #[test]
+        fn a_last_try_that_renames_a_file_announces_it() {
+            let g = Group::Launcher;
+            let h = Hand::started("announce-last", &pinned(10));
+            h.shared.pending.lock().unwrap().announce = Some((0, 19));
+            std::fs::write(h.path(g), "bad").unwrap();
+            h.check(g).unwrap_err();
+            h.save(&pinned(11)).unwrap();
+            assert_eq!(h.round(), vec![Step::KeptThenWritten], "a kept file whose notice is not taken yet");
+            POSTED.with(|p| p.borrow_mut().clear());
+            // Unusable again, and held open for reading only, so it cannot be renamed: the stop batch fails.
+            std::fs::write(h.path(g), "bad").unwrap();
+            h.check(g).unwrap_err();
+            let held = locked(&h.path(g), FILE_SHARE_READ);
+            h.save(&pinned(12)).unwrap();
+            h.shared.pending.lock().unwrap().stop = true;
+            let round = batch(&h.dir, &h.shared, &h.files);
+            assert!(round.failed && round.stop, "the last try comes next");
+            assert!(POSTED.with(|p| p.borrow().is_empty()), "nothing renamed, nothing announced");
+            drop(held);
+            let shared = h.shared.clone();
+            BETWEEN.with(|b| {
+                *b.borrow_mut() = Some(Box::new(move || {
+                    let taken = std::mem::take(&mut shared.pending.lock().unwrap().kept);
+                    assert_eq!(taken.len(), 1, "the window thread takes the first kept file during the last try");
+                }))
+            });
+            let steps: Vec<Step> = last_try(&h.dir, &h.shared, &h.files).into_iter().map(|(_, s)| s).collect();
+            assert_eq!(steps, vec![Step::KeptThenWritten]);
+            assert_eq!(POSTED.with(|p| p.borrow().clone()), vec![(0, 19)], "the rename is announced");
+            assert_eq!(h.on_disk(g), pinned(12));
         }
 
         /// A batch that keeps a file posts the announcement once, and only to a window that asked for it; this test

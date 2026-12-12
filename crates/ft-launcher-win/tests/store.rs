@@ -22,6 +22,7 @@ use ft_launcher_win::util::{flush_log, open_log};
 use ft_prefs_core::groups::{Field, Group, Holder, Refused, Value};
 use ft_prefs_core::prefs::{CommandHotkey, CommandHotkeys, CommandTarget, Prefs};
 
+const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_DELETE: u32 = 4;
 
 /// A fresh, empty folder for one test, removed when dropped.
@@ -58,6 +59,18 @@ fn log_file() -> PathBuf {
         dir.0.clone()
     });
     dir.join("launcher.log")
+}
+
+/// Whether `f` holds within a few seconds.
+fn wait_until(mut f: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < end {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f()
 }
 
 fn logged() -> String {
@@ -391,6 +404,51 @@ fn userdata_unreadable_at_start_is_named_and_announced() {
     let kept = aside(&dir);
     assert_eq!(s.store.take_kept(), vec![Kept { holder: Holder::UserData, name: kept[0].clone(), unread: true, saved: true }]);
     assert_eq!(std::fs::read_to_string(dir.join(&kept[0])).unwrap(), original);
+}
+
+/// Codex 4 at store level: a preferences.json whose `data` is an array is unreadable, so it is kept, named, and the
+/// group runs its defaults.
+#[test]
+fn a_preferences_json_without_named_fields_is_reset_and_named() {
+    let dir = folder("prefs-array");
+    std::fs::write(path(&dir, Group::Preferences), r#"{"v":1,"data":[false,"dark"]}"#).unwrap();
+    let (_s, start) = start_dir(&dir);
+    let kept = aside(&dir);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(start.report, vec![(Holder::Group(Group::Preferences), Report::Defaults(kept[0].clone()))]);
+    assert_eq!(running(&start, Group::Preferences), Value::default_for(Group::Preferences));
+}
+
+/// Codex 2, stated as a limit. A file the writer could not rename while the program ran, renamed by the batch at
+/// stop, is named in the log with the name it is kept under, and nowhere else: no window is left to show the kept
+/// notice, and the next start reports nothing. Nothing in PR 1 carries it to the next start.
+#[test]
+fn limit_a_file_renamed_on_the_way_out_is_named_in_the_log_only() {
+    let _ = log_file();
+    let dir = folder("way-out");
+    let file = path(&dir, Group::Launcher);
+    put(&dir, Group::Launcher, 10);
+    let store = Store::open(&dir).unwrap();
+    store.load_settings();
+    std::fs::write(&file, "bad").unwrap();
+    // Held open for reading only: the store can read it, but not rename it.
+    let held = locked(&file, FILE_SHARE_READ);
+    assert!(store.checker().check(Group::Launcher).is_err());
+    store.save_settings(&Settings { pinned_limit: 7, ..Settings::default() });
+    let waits = format!("{} could not be set aside; the save waits", file.display());
+    assert!(wait_until(|| logged().contains(&waits)), "the writer met the held file");
+    assert!(store.take_kept().is_empty(), "the window thread's last drain finds nothing kept");
+    drop(held);
+    // The window is gone; dropping the store stops the writer, whose batch at stop renames the file and writes.
+    drop(store);
+    let kept = aside(&dir);
+    assert_eq!(kept.len(), 1, "renamed on the way out");
+    assert_eq!(std::fs::read_to_string(dir.join(&kept[0])).unwrap(), "bad");
+    let named = format!("kept as {} before the save", dir.join(&kept[0]).display());
+    assert!(wait_until(|| logged().contains(&named)), "the log names the kept file");
+    let (_s, start) = start_dir(&dir);
+    assert!(start.report.is_empty(), "the limit: the next start does not name it: {:?}", start.report);
+    assert_eq!(running(&start, Group::Launcher), val(Group::Launcher, 7), "the save itself was written");
 }
 
 /// The owner's gap 3: one store holds the four groups and `userdata.json` at once. Saves for all five from five

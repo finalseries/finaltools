@@ -5361,7 +5361,7 @@ mod preferences {
     use ft_launcher_core::persist::{encode_settings, SETTINGS_FILE};
     use ft_launcher_core::placement::Dpi;
     use ft_launcher_core::settings::Settings;
-    use ft_launcher_win::windows::Win32::Foundation::{HWND, RECT};
+    use ft_launcher_win::windows::Win32::Foundation::{HWND, POINT, RECT};
     use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
     use ft_prefs_core::groups::{decode, Group, Value};
     use std::path::Path;
@@ -5513,11 +5513,19 @@ mod preferences {
 
         let mut setup = Setup::new("bad-history");
         setup.history_hotkey = BAD;
+        // A setting away from its default that must survive beside the bad hotkey: 默认取用动作 is 仅复制.
+        setup.copy_only = true;
         let l = setup.start();
         let s = l.wait("the bad-form notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("不是可用的组合")));
         let notice = s.notice.clone().unwrap();
         assert!(notice.contains(&format!("保存的剪贴板历史快捷键 {BAD_TEXT} 不是可用的组合")), "{notice}");
         assert_eq!(runs(&s, Group::Clipboard), file_value(&setup, Group::Clipboard), "the stored history hotkey");
+        // Codex 7: a group reset around the kept hotkey would run this, without 仅复制.
+        let hotkey_only = format!(
+            r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": true, "alt": true, "shift": true, "win": false, "virtual_key": {} }} }} }}"#,
+            BAD.virtual_key
+        );
+        assert_ne!(runs(&s, Group::Clipboard), decode(Group::Clipboard, &hotkey_only).unwrap(), "仅复制 survives: the group is kept");
         assert!(l.log_text().contains(&format!("history hotkey {BAD_TEXT} cannot be registered")));
         l.quit();
     }
@@ -5533,6 +5541,26 @@ mod preferences {
         let l = setup.start();
         let both = |n: &str| n.contains(&format!("保存的呼出快捷键 {BAD_TEXT} 不是可用的组合")) && n.contains("Ctrl+Alt+Shift+F11 已被其他程序占用");
         l.wait("both notices", |s| s.notice.as_deref().is_some_and(both));
+        l.quit();
+    }
+
+    /// Codex 3: both hotkeys taken by another program and one group reset at start: the launcher's notice, the
+    /// history's, and the report are all in the joined notice, in that order.
+    #[test]
+    fn two_taken_hotkeys_and_a_reset_are_all_named() {
+        let _one = serial();
+        let launcher = hold_chord(CTRL_ALT_SHIFT, 0x78);
+        let history = hold_chord(CTRL_ALT_SHIFT, 0x7A);
+        assert!(launcher.granted && history.granted, "the test could take Ctrl+Alt+Shift+F9 and F11 first");
+        let setup = Setup::new("two-taken");
+        setup.write_settings();
+        write(&setup, "preferences.json", "garbage");
+        let l = setup.start_as_written();
+        let parts = ["Ctrl+Alt+Shift+F9 已被其他程序占用，暂时无法用它呼出输入窗", "Ctrl+Alt+Shift+F11 已被其他程序占用，暂时无法用它呼出剪贴板历史", "「个性化」设置无法读取"];
+        let s = l.wait("the joined notice", |s| s.notice.as_deref().is_some_and(|n| parts.iter().all(|p| n.contains(p))));
+        let notice = s.notice.unwrap();
+        let at: Vec<usize> = parts.iter().map(|p| notice.find(p).unwrap()).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "in order: {notice}");
         l.quit();
     }
 
@@ -5590,15 +5618,24 @@ mod preferences {
         assert_eq!(fit.window.bottom - fit.window.top, fit.place_height + 2 * fit.margin, "this process measures as the program does: {fit:?}");
         assert_eq!(fit.paint_lines, fit.place_lines, "the frame changes no line break: {fit:?}");
         assert!(fit.margin + fit.paint_height <= fit.client_height, "the client area holds the wrapped text: {fit:?}");
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ft-captures").join("longest-joined-notice.bmp");
+        // Each run keeps its own capture.
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ft-captures").join(format!("longest-joined-notice-{secs}-{}.bmp", std::process::id()));
         let (w, h) = (fit.window.right - fit.window.left, fit.window.bottom - fit.window.top);
+        // The client area, in the capture's coordinates, 2 px in from the frame.
+        let inner = RECT {
+            left: fit.client.left - fit.window.left + 2,
+            top: fit.client.top - fit.window.top + 2,
+            right: fit.client.right - fit.window.left - 2,
+            bottom: fit.client.bottom - fit.window.top - 2,
+        };
         let mut pixels = Vec::new();
-        // Painted: the background and the text give more than one colour.
+        // Painted: the client area holds the background and the text, more than one colour.
         let painted = wait_until(WAIT, || {
             pixels = window_pixels(fit.window.left, fit.window.top, w, h);
-            pixels.chunks(4).any(|p| p[..3] != pixels[..3])
+            painted(&pixels, w, inner)
         });
-        assert!(painted, "the notice window was painted");
+        assert!(painted, "the notice window's text was painted");
         save_bmp(&path, w, h, &pixels);
         println!("the notice window's rectangle, {w} x {h} at DPI {}, is saved as {}", fit.dpi, path.display());
         l.quit();
@@ -5611,6 +5648,8 @@ mod preferences {
         window: RECT,
         work: RECT,
         client_height: i32,
+        /// The client area, in screen coordinates.
+        client: RECT,
         /// The top margin the program paints with.
         margin: i32,
         /// The text's height and lines wrapped at the width the program paints with (the client area's).
@@ -5623,7 +5662,7 @@ mod preferences {
 
     fn measure(window: HWND, text: &str) -> Fit {
         use ft_launcher_win::windows::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetMonitorInfoW, GetTextMetricsW, MonitorFromWindow, SelectObject,
+            ClientToScreen, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetMonitorInfoW, GetTextMetricsW, MonitorFromWindow, SelectObject,
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, MONITORINFO,
             MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TEXTMETRICW,
         };
@@ -5638,6 +5677,8 @@ mod preferences {
             assert!(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool(), "the notice's monitor");
             let mut client = RECT::default();
             GetClientRect(window, &mut client).expect("the notice's client area");
+            let mut origin = POINT::default();
+            assert!(ClientToScreen(window, &mut origin).as_bool(), "the notice's client origin");
             // The program's notice font (app.rs `set_edit_font`).
             let font = CreateFontW(
                 -px(20),
@@ -5676,6 +5717,7 @@ mod preferences {
                 window: rect,
                 work: mi.rcWork,
                 client_height: client.bottom,
+                client: RECT { left: origin.x, top: origin.y, right: origin.x + client.right, bottom: origin.y + client.bottom },
                 margin: px(12),
                 paint_height,
                 paint_lines: paint_height / line,
@@ -5722,6 +5764,35 @@ mod preferences {
         };
         assert_eq!(lines, h, "the capture of the notice window read {lines} of {h} lines");
         buf
+    }
+
+    /// Whether the area `inner` of a capture `width` pixels wide, 32 bits a pixel, holds more than one colour.
+    fn painted(pixels: &[u8], width: i32, inner: RECT) -> bool {
+        let at = |x: i32, y: i32| {
+            let i = ((y * width + x) * 4) as usize;
+            &pixels[i..i + 3]
+        };
+        let first = at(inner.left, inner.top);
+        (inner.top..inner.bottom).any(|y| (inner.left..inner.right).any(|x| at(x, y) != first))
+    }
+
+    /// Codex 5, with no window: a blank notice inside a frame of another colour is not painted; one text pixel is.
+    #[test]
+    fn the_painted_check_needs_more_than_the_frame() {
+        let (w, h) = (40, 20);
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let frame = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                pixels.extend_from_slice(if frame { &[0, 0, 0, 0] } else { &[255, 255, 255, 0] });
+            }
+        }
+        let inner = RECT { left: 3, top: 3, right: w - 3, bottom: h - 3 };
+        assert!(!painted(&pixels, w, inner), "a blank client area inside a frame");
+        assert!(painted(&pixels, w, RECT { left: 0, top: 0, right: w, bottom: h }), "the old check, over the frame, passed it");
+        let i = ((10 * w + 10) * 4) as usize;
+        pixels[i..i + 3].copy_from_slice(&[0, 0, 0]);
+        assert!(painted(&pixels, w, inner), "one text pixel");
     }
 
     /// A 32-bit top-down BMP file of these pixels.

@@ -204,8 +204,6 @@ struct App {
     _prefs_watch: Option<SettingsFileWatch>,
     /// While notices are held (at start, and while the mailboxes are drained), the hold.
     held: Option<Held>,
-    /// Notices placed so far.
-    placed: u64,
     /// What actions run against: the real system, or in test builds the recorder.
     system: Arc<dyn System>,
     acted: ActionMailbox,
@@ -470,8 +468,7 @@ pub fn run(opts: Options) -> i32 {
         prefs_link: links.prefs.clone(),
         _prefs_watch: prefs_watch,
         // The startup hold: released once start is over, just before the message loop.
-        held: Some(Held::new(0)),
-        placed: 0,
+        held: Some(Held::new()),
         system,
         acted: ActionMailbox::default(),
         tap,
@@ -3794,8 +3791,8 @@ fn show_notice(text: &str) {
 fn place_notice(text: &str) {
     let h = handles();
     let (mons, font) = match with(|a| {
+        if let Some(held) = &mut a.held { held.place(text, &a.notice) }
         a.notice = text.to_string();
-        a.placed += 1;
         (a.monitors.clone(), a.font)
     }) {
         Some(v) => v,
@@ -3833,7 +3830,7 @@ fn hold_notices() -> bool {
         if a.held.is_some() {
             return false;
         }
-        a.held = Some(Held::new(a.placed));
+        a.held = Some(Held::new());
         true
     })
     .unwrap_or(false)
@@ -3855,10 +3852,10 @@ fn hold_or_show(text: &str) {
     }
 }
 
-/// Ends the hold: the notice placed during it, the held ones and `report`, joined on one line, are placed once.
-/// Nothing held and no report: nothing new is placed.
+/// Ends the hold: the notices placed during it and still to be read, the held ones and `report`, joined on one line,
+/// are placed once. Only the notice already on screen: nothing new is placed.
 fn release_notices(report: Option<&str>) {
-    if let Some(text) = with(|a| a.held.take().and_then(|h| h.release(a.placed, &a.notice, report))).flatten() {
+    if let Some(text) = with(|a| a.held.take().and_then(|h| h.release(&a.notice, report))).flatten() {
         place_notice(&text);
     }
 }

@@ -100,45 +100,57 @@ pub fn kept_notice(h: Holder, kept: &str, unread: bool, saved: bool) -> String {
     }
 }
 
-/// What to place when a hold ends: the notice placed during the hold (`showing`, empty when none was), then the held
-/// notices in order, then the startup report, joined with one space on one line. `None` when nothing was held and
-/// nothing is reported: nothing new is placed.
-pub fn join_notices(showing: &str, held: &[String], report: Option<&str>) -> Option<String> {
-    if held.is_empty() && report.is_none() {
-        return None;
-    }
+/// What to place when a hold ends: the notices placed during the hold that are still to be read, in order, then the
+/// held notices in order, then the startup report, each identical text once, joined with one space on one line.
+/// `None` when that is nothing, or only `showing`, the notice already on screen: nothing new is placed.
+pub fn join_notices(showing: &str, placed: &[String], held: &[String], report: Option<&str>) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    if !showing.is_empty() {
-        parts.push(showing);
+    for text in placed.iter().map(String::as_str).chain(held.iter().map(String::as_str)).chain(report) {
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
     }
-    parts.extend(held.iter().map(String::as_str));
-    parts.extend(report);
-    Some(parts.join(" "))
+    match parts.as_slice() {
+        [] => None,
+        [only] if *only == showing => None,
+        _ => Some(parts.join(" ")),
+    }
 }
 
-/// A hold of notices.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A hold of notices: what was placed during it, and what was held.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
-    since: u64,
+    placed: Vec<String>,
     texts: Vec<String>,
 }
 
 impl Held {
-    /// A hold begun when `placed` notices had been placed so far.
-    pub fn new(placed: u64) -> Held {
-        Held { since: placed, texts: Vec::new() }
+    pub fn new() -> Held {
+        Held::default()
     }
 
+    /// A notice placed during the hold; `showing` is the notice that was on screen just before it, empty once it was
+    /// hidden. The last notice placed during the hold, hidden since, stays hidden: it was on screen and is gone.
+    pub fn place(&mut self, text: &str, showing: &str) {
+        if showing.is_empty() {
+            self.placed.pop();
+        }
+        self.placed.push(text.to_string());
+    }
+
+    /// A notice held rather than placed.
     pub fn push(&mut self, text: String) {
         self.texts.push(text);
     }
 
-    /// What to place when the hold ends, `placed` notices having been placed by then and `showing` the notice
-    /// showing: `showing` only if a notice was placed during the hold (`placed > since`), so a notice from before the
-    /// hold is not repeated; then the held texts; then `report`. `None`: place nothing.
-    pub fn release(self, placed: u64, showing: &str, report: Option<&str>) -> Option<String> {
-        let showing = if placed > self.since { showing } else { "" };
-        join_notices(showing, &self.texts, report)
+    /// What to place when the hold ends, `showing` being the notice on screen (empty once hidden): every notice
+    /// placed during the hold and not hidden since, in order, so a notice from before the hold is not repeated and
+    /// none placed during it is lost; then the held texts; then `report`. `None`: place nothing.
+    pub fn release(mut self, showing: &str, report: Option<&str>) -> Option<String> {
+        if showing.is_empty() {
+            self.placed.pop();
+        }
+        join_notices(showing, &self.placed, &self.texts, report)
     }
 }
 
@@ -229,37 +241,69 @@ mod tests {
     }
 
     const TAKEN: &str = "FinalTools：快捷键 Alt+Shift+V 已被其他程序占用，暂时无法用它呼出剪贴板历史。请在设置中更换剪贴板历史的快捷键。";
+    const LAUNCHER_TAKEN: &str = "FinalTools：快捷键 Ctrl+Alt+Shift+F9 已被其他程序占用，暂时无法用它呼出输入窗。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。";
     const BAD_FORM: &str = "FinalTools：保存的呼出快捷键 K 不是可用的组合，没有启用。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。";
 
     #[test]
     fn held_notices() {
-        assert_eq!(join_notices("", &[], None), None);
-        assert_eq!(join_notices("showing", &[], None), None, "nothing held, nothing reported: nothing new");
-        assert_eq!(join_notices("", &[], Some("r")), Some("r".into()));
-        assert_eq!(join_notices("s", &["a".into(), "b".into()], Some("r")), Some("s a b r".into()));
+        let v = |t: &[&str]| t.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(join_notices("", &[], &[], None), None);
+        assert_eq!(join_notices("showing", &v(&["showing"]), &[], None), None, "only the notice on screen: nothing new");
+        assert_eq!(join_notices("", &[], &[], Some("r")), Some("r".into()));
+        assert_eq!(join_notices("s", &v(&["s"]), &v(&["a", "b"]), Some("r")), Some("s a b r".into()));
+        assert_eq!(join_notices("b", &v(&["a", "b", "a"]), &v(&["b"]), None), Some("a b".into()), "each identical text once");
         // The startup join (v2 finding 11): the taken notice placed during the hold, the held bad-form notice, the
         // report; nothing cut, one line.
         let report = report_notice(&[(C, d("clipboard.json.unreadable-1797016455"))]).unwrap();
-        let mut start = Held::new(0);
+        let mut start = Held::new();
+        start.place(TAKEN, "");
         start.push(BAD_FORM.into());
-        let shown = start.release(1, TAKEN, Some(&report)).unwrap();
+        let shown = start.release(TAKEN, Some(&report)).unwrap();
         assert_eq!(shown, format!("{TAKEN} {BAD_FORM} {report}"));
         assert!(one_line(&shown));
+        // Codex 3: two notices placed during one hold, both hotkeys taken, and a reset: all three are named, in order.
+        let mut start = Held::new();
+        start.place(LAUNCHER_TAKEN, "");
+        start.place(TAKEN, LAUNCHER_TAKEN);
+        assert_eq!(start.release(TAKEN, Some(&report)), Some(format!("{LAUNCHER_TAKEN} {TAKEN} {report}")));
+        // The same text placed twice is named once.
+        let mut start = Held::new();
+        start.place(TAKEN, "");
+        start.place(TAKEN, TAKEN);
+        assert_eq!(start.release(TAKEN, None), None, "it is the one on screen");
         // S-09 and CW-09: a taken notice and nothing held places nothing new.
-        assert_eq!(Held::new(0).release(1, TAKEN, None), None);
+        let mut start = Held::new();
+        start.place(TAKEN, "");
+        assert_eq!(start.release(TAKEN, None), None);
         // A drain (v3 finding 5): a notice from before it is not repeated; the taken retry placed in it and the held
         // bad-form notice are both shown.
-        let mut drain = Held::new(4);
+        let mut drain = Held::new();
         drain.push(BAD_FORM.into());
-        assert_eq!(drain.clone().release(4, "FinalTools：较早的通知。", None), Some(BAD_FORM.into()));
-        assert_eq!(drain.release(5, TAKEN, None), Some(format!("{TAKEN} {BAD_FORM}")));
-        // A drain that held nothing places nothing.
-        assert_eq!(Held::new(4).release(5, TAKEN, None), None);
+        assert_eq!(drain.clone().release("FinalTools：较早的通知。", None), Some(BAD_FORM.into()));
+        drain.place(TAKEN, "FinalTools：较早的通知。");
+        assert_eq!(drain.release(TAKEN, None), Some(format!("{TAKEN} {BAD_FORM}")));
+        // A drain that held nothing and placed one notice places nothing more.
+        let mut drain = Held::new();
+        drain.place(TAKEN, "FinalTools：较早的通知。");
+        assert_eq!(drain.release(TAKEN, None), None);
+        // A notice hidden during the hold stays hidden: at the release, or before a later placement.
+        let mut hidden = Held::new();
+        hidden.place(TAKEN, "");
+        assert_eq!(hidden.clone().release("", None), None);
+        hidden.push(BAD_FORM.into());
+        assert_eq!(hidden.clone().release("", None), Some(BAD_FORM.into()));
+        hidden.place(LAUNCHER_TAKEN, "");
+        assert_eq!(hidden.release(LAUNCHER_TAKEN, None), Some(format!("{LAUNCHER_TAKEN} {BAD_FORM}")));
+        // One placed and replaced unseen, the second hidden: the first is still to be read.
+        let mut replaced = Held::new();
+        replaced.place(LAUNCHER_TAKEN, "");
+        replaced.place(TAKEN, LAUNCHER_TAKEN);
+        assert_eq!(replaced.release("", None), Some(LAUNCHER_TAKEN.into()));
         // Two kept files in one drain (v3 finding 7): one notice names both.
-        let mut kept = Held::new(2);
+        let mut kept = Held::new();
         kept.push(kept_notice(L, "settings.json.unreadable-1", false, true));
         kept.push(kept_notice(U, "userdata.json.unreadable-1", true, true));
-        let both = kept.release(2, "", None).unwrap();
+        let both = kept.release("", None).unwrap();
         assert!(both.contains("settings.json.unreadable-1") && both.contains("userdata.json.unreadable-1"), "{both}");
     }
 }
