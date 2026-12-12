@@ -14,6 +14,7 @@ ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
+ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 
 [features]
