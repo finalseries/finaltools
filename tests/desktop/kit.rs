@@ -7,6 +7,7 @@
 //! injected. Every process a test starts is killed by a guard on every way out. File manager windows are
 //! closed only when they were opened by the test and show one of its own folders, matched by full path.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -1259,6 +1260,53 @@ impl Setup {
         assert_eq!(s.build.as_deref(), Some("desktop-tests"), "not a desktop-tests build: no input is sent");
         l
     }
+
+    /// [`Setup::start`] on the files as the test left them in the data folder: nothing is written first.
+    pub fn start_as_written(&self) -> Launcher {
+        let _ = std::fs::remove_file(self.state_file());
+        let child = ChildGuard::spawn(&mut self.command());
+        let mut l = Launcher { child: Some(child), state: self.state_file(), hwnd: HWND::default(), log: self.data.join("launcher.log") };
+        let title = ft_launcher_win::instance::window_title(&self.data);
+        let mut hwnd = HWND::default();
+        assert!(
+            wait_until(WAIT, || {
+                hwnd = find(ft_launcher_win::instance::CLASS, &title).unwrap_or_default();
+                !hwnd.is_invalid()
+            }),
+            "the launcher window"
+        );
+        l.hwnd = hwnd;
+        l.wait("the catalog scanned", |s| s.all_scanned);
+        l
+    }
+}
+
+/// A hotkey this test process holds, so the launcher cannot register it; released when dropped, on the thread that
+/// took it.
+pub struct HeldChord {
+    id: i32,
+    /// The system gave the chord to this process.
+    pub granted: bool,
+}
+
+/// Takes `mods`+`vk` as a thread hotkey of the test process.
+pub fn hold_chord(mods: HOT_KEY_MODIFIERS, vk: u32) -> HeldChord {
+    static NEXT: AtomicIsize = AtomicIsize::new(0x3E00);
+    let id = NEXT.fetch_add(1, Ordering::SeqCst) as i32;
+    // SAFETY: a thread hotkey of this process, released by the guard.
+    let granted = unsafe { RegisterHotKey(None, id, mods, vk) }.is_ok();
+    HeldChord { id, granted }
+}
+
+impl Drop for HeldChord {
+    fn drop(&mut self) {
+        if self.granted {
+            // SAFETY: releasing the hotkey this guard took, on the thread that took it.
+            unsafe {
+                let _ = UnregisterHotKey(None, self.id);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1343,6 +1391,9 @@ pub struct State {
     pub info: Vec<(String, String)>,
     /// 03: the colour picker's phase while one runs: `starting` or `up`.
     pub picker: Option<String>,
+    /// 04: what each settings group runs, by group (`launcher`, `clipboard`, `actions`, `preferences`), as compact
+    /// JSON.
+    pub settings: BTreeMap<String, String>,
 }
 
 /// 03's colour notice begins with this; the value after it is a picked colour.
@@ -1609,6 +1660,10 @@ fn parse(text: &str) -> Option<State> {
             "info" => s.info_up = f.get(1) == Some(&"up"),
             "info_line" => s.info.push((f.get(1).unwrap_or(&"").to_string(), unescaped(f.get(2).unwrap_or(&"")))),
             "picker" => s.picker = f.get(1).map(|x| x.to_string()),
+            // A shorter row, such as a piece of a notice split by a line break, falls to the arm for unknown lines.
+            "settings" if f.len() >= 3 => {
+                s.settings.insert(f[1].to_string(), f[2..].join("\t"));
+            }
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -2959,4 +3014,21 @@ fn copier_loop(ready: std::sync::mpsc::SyncSender<isize>) {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// v3 finding 6, with no window: a notice split by a line break into a line that is just `settings`, or into one
+/// shaped like a whole row, neither stops the state being read nor wins over the genuine row after it.
+#[test]
+fn the_settings_arm_ignores_a_short_row() {
+    let genuine = r#"{"v":1,"data":{"bring_in":10}}"#;
+    let text = format!("notice\tFinalTools：引擎 a\nsettings\nb 无法打开\nsettings\tactions\t{genuine}\ncatalog\t3\t1\n");
+    let s = parse(&text).expect("the state is read to its end");
+    assert_eq!(s.notice.as_deref(), Some("FinalTools：引擎 a"));
+    assert_eq!(s.settings.get("actions").map(String::as_str), Some(genuine));
+    assert_eq!(s.settings.len(), 1);
+    assert_eq!(s.entries, 3);
+
+    let text = format!("notice\tFinalTools：引擎 a\nsettings\tactions\tnot json\nsettings\tactions\t{genuine}\ncatalog\t3\t1\n");
+    let s = parse(&text).expect("the state is read to its end");
+    assert_eq!(s.settings.get("actions").map(String::as_str), Some(genuine), "the genuine row comes later and wins");
 }

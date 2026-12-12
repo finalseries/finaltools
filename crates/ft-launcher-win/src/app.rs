@@ -35,6 +35,10 @@ use ft_launcher_core::session::{
 use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
 use ft_launcher_core::user::UserItem;
+use ft_prefs_core::groups::Group;
+use ft_prefs_core::hotkey::form;
+use ft_prefs_core::notice::{kept_notice, report_notice, Held};
+use ft_prefs_core::prefs::Prefs;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -66,15 +70,15 @@ use crate::tool::Started;
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
 use crate::live::{
-    ActionMailbox, ActionSettingsLink, Baseline, ClipSettingsLink, LaunchMailbox, SettingsFileWatch, SettingsLink,
-    WM_ACTION_SETTINGS, WM_CLIP_SETTINGS, WM_SETTINGS,
+    ActionMailbox, ActionSettingsLink, ClipSettingsLink, LaunchMailbox, Links, PrefsLink, SettingsFileWatch, SettingsLink,
+    WM_ACTION_SETTINGS, WM_CLIP_SETTINGS, WM_PREFS, WM_SETTINGS, WM_STORE,
 };
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
 use crate::render::{Chip, Marked, Renderer, Scene, SceneLine, CHIP_PAD, FONT, ICON_DIP};
 use crate::sources::SourceDirs;
-use crate::storage::{Flusher, Store};
+use crate::storage::{Flusher, Start, Store};
 use crate::theme::{self, Palette};
 use crate::util::{flush_log, guarded, log, open_log, Apartment};
 
@@ -135,15 +139,6 @@ pub struct Options {
     pub sources: SourceDirs,
     /// Asked before every summon (WIN-10); allows by default. 04-preferences supplies its own.
     pub gate: Box<dyn SummonGate>,
-    /// The in-process entry point for settings (REQ-60). The settings file in the data folder is watched and
-    /// goes through it too.
-    pub settings: SettingsLink,
-    /// The in-process entry point for the clipboard history's settings (02's REQ-297); `clipboard.json` in the data
-    /// folder is watched and goes through it too.
-    pub clip_settings: ClipSettingsLink,
-    /// The in-process entry point for 03's settings (spec 2.8); `actions.json` in the data folder is watched and goes
-    /// through it too.
-    pub actions: ActionSettingsLink,
     /// Lock, sleep, sign out, restart and shut down (03's REQ-312 to REQ-314), handed over by the program's binary.
     /// `None`: each fails with a notice. A `desktop-tests` build ignores it and records what it would have run.
     pub power: Option<fn(Power) -> ActionOutcome>,
@@ -159,15 +154,12 @@ pub struct Options {
 }
 
 impl Options {
-    /// This data folder and these sources, with the default gate and a new settings link.
+    /// This data folder and these sources, with the default gate.
     pub fn new(data_dir: PathBuf, sources: SourceDirs) -> Options {
         Options {
             data_dir,
             sources,
             gate: Box::new(AllowAll),
-            settings: SettingsLink::new(),
-            clip_settings: ClipSettingsLink::new(),
-            actions: ActionSettingsLink::new(),
             power: None,
             #[cfg(feature = "desktop-tests")]
             detach_input_method: false,
@@ -206,6 +198,12 @@ struct App {
     launched: LaunchMailbox,
     actions_link: ActionSettingsLink,
     _actions_watch: Option<SettingsFileWatch>,
+    /// 04's settings now in force (spec 2.9).
+    prefs: Prefs,
+    prefs_link: PrefsLink,
+    _prefs_watch: Option<SettingsFileWatch>,
+    /// While notices are held (at start, and while the mailboxes are drained), the hold.
+    held: Option<Held>,
     /// What actions run against: the real system, or in test builds the recorder.
     system: Arc<dyn System>,
     acted: ActionMailbox,
@@ -393,11 +391,25 @@ pub fn run(opts: Options) -> i32 {
         flush_log(Duration::from_secs(2));
         return 3;
     };
-    let settings = store.load_settings();
+    // Every settings file is loaded, then watched through the store, and each watch's start check reads its file
+    // once more: one cutoff then gives what the program starts on and what the startup notice says, together. A
+    // change accepted after the cutoff reaches the program through its link, as any change to a file does.
+    let _ = store.load_settings();
     let user = store.load_user_data();
-    let clip_settings = store.load_clip_settings();
-    let actions_read = Baseline::of(&opts.data_dir.join(ft_actions_core::settings::FILE));
-    let action_settings = store.load_action_settings();
+    let _ = store.load_clip_settings();
+    let _ = store.load_action_settings();
+    let _ = store.load_prefs();
+    let links = Links::new();
+    store.connect(links.clone());
+    let checker = store.checker();
+    let [settings_watch, clip_watch, actions_watch, prefs_watch] = Group::ALL.map(|g| {
+        let watch = SettingsFileWatch::start_group(&opts.data_dir, g, checker.clone());
+        if watch.is_none() {
+            log(&format!("the {} file cannot be watched; its changes reach this launcher through its link only", g.file()));
+        }
+        watch
+    });
+    let Start { settings, clip: clip_settings, actions: action_settings, prefs, report } = store.cutoff();
     #[cfg(feature = "desktop-tests")]
     if let Some(cut) = opts.work_area {
         let _ = WORK_AREA.set(cut);
@@ -423,12 +435,6 @@ pub fn run(opts: Options) -> i32 {
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let palette = theme::current();
-    let settings_watch = SettingsFileWatch::start(&opts.data_dir, opts.settings.clone());
-    if settings_watch.is_none() {
-        log("the settings file cannot be watched; settings changes reach this launcher through its link only");
-    }
-    let clip_watch = SettingsFileWatch::start_clip(&opts.data_dir, opts.clip_settings.clone());
-    let actions_watch = SettingsFileWatch::start_actions(&opts.data_dir, opts.actions.clone(), actions_read);
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
     // Terminal starts reach only the test's own helper copies, named by the desktop tests at spawn.
     #[cfg(feature = "desktop-tests")]
@@ -446,18 +452,23 @@ pub fn run(opts: Options) -> i32 {
         session,
         history,
         hotkeys,
-        clip_link: opts.clip_settings.clone(),
+        clip_link: links.clip.clone(),
         _clip_watch: clip_watch,
         clip: clip_settings,
         engine_start: None,
         store,
         monitors,
         gate: opts.gate,
-        settings_link: opts.settings.clone(),
+        settings_link: links.settings.clone(),
         _settings_watch: settings_watch,
         launched: LaunchMailbox::default(),
-        actions_link: opts.actions.clone(),
+        actions_link: links.actions.clone(),
         _actions_watch: actions_watch,
+        prefs,
+        prefs_link: links.prefs.clone(),
+        _prefs_watch: prefs_watch,
+        // The startup hold: released once start is over, just before the message loop.
+        held: Some(Held::new()),
         system,
         acted: ActionMailbox::default(),
         tap,
@@ -516,14 +527,22 @@ pub fn run(opts: Options) -> i32 {
     let user_items = user_item_paths();
     register_hotkeys();
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
-    opts.settings.attach(h.hwnd, WM_SETTINGS);
+    links.settings.attach(h.hwnd, WM_SETTINGS);
     // SAFETY: naming our own window; from here a second start finds it.
     if unsafe { SetWindowTextW(h.hwnd, &HSTRING::from(instance::window_title(&opts.data_dir))) }.is_err() {
         log("the launcher window could not be named; a second start will not find it");
     }
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
-    opts.clip_settings.attach(h.hwnd, WM_CLIP_SETTINGS);
-    opts.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
+    links.clip.attach(h.hwnd, WM_CLIP_SETTINGS);
+    links.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
+    links.prefs.attach(h.hwnd, WM_PREFS);
+    with(|a| a.store.announce_to(h.hwnd, WM_STORE));
+    // The startup notice (REQ-408), after the notices start placed and held.
+    let report = report_notice(&report);
+    if let Some(r) = &report {
+        log(&format!("notice: {r}"));
+    }
+    release_notices(report.as_deref());
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -670,11 +689,20 @@ impl Drop for App {
     }
 }
 
-/// Launch and action outcomes and settings that wait in their mailboxes.
+/// Launch and action outcomes and settings that wait in their mailboxes. Notices of this module are held while they
+/// are applied, then shown together after any notice placed meanwhile, so none replaces another.
 fn drain_mailboxes() {
-    let Some((outcomes, acted, settings, clip, actions)) =
-        with(|a| (a.launched.drain(), a.acted.drain(), a.settings_link.take(), a.clip_link.take(), a.actions_link.take()))
-    else {
+    let held = hold_notices();
+    let _ = guarded("mailboxes", drain_mailboxes_held);
+    if held {
+        release_notices(None);
+    }
+}
+
+fn drain_mailboxes_held() {
+    let Some((outcomes, acted, settings, clip, actions, prefs, kept)) = with(|a| {
+        (a.launched.drain(), a.acted.drain(), a.settings_link.take(), a.clip_link.take(), a.actions_link.take(), a.prefs_link.take(), a.store.take_kept())
+    }) else {
         return;
     };
     for (ticket, outcome) in outcomes {
@@ -694,7 +722,19 @@ fn drain_mailboxes() {
     if let Some(s) = actions {
         apply_action_settings(s);
     }
+    if let Some(p) = prefs {
+        apply_prefs(p);
+    }
+    for k in kept {
+        hold_or_show(&kept_notice(k.holder, &k.name, k.unread, k.saved));
+    }
     drain_history_ops();
+}
+
+/// 04's settings, from `preferences.json`, applied without a restart. Nothing reads them yet but the test state.
+fn apply_prefs(p: Prefs) {
+    with(|a| a.prefs = p);
+    write_test_state();
 }
 
 /// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound, until `until`.
@@ -1481,6 +1521,17 @@ fn apply(effect: Effect) {
         }
         Effect::Notify(n) => show_notice(&notice_text(&n)),
         Effect::RegisterHotkey(hk) => {
+            if let Err(e) = form(hk) {
+                // A stored hotkey of a form that is not a hotkey (REQ-416 ③): the old one is released, this one is
+                // not registered, and the notice says so.
+                // SAFETY: releasing our own hotkey on our window.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
+                }
+                log(&format!("hotkey {} cannot be registered ({e:?}); not registered", hotkey_text(hk)));
+                hold_or_show(&launcher_bad_form_text(hk));
+                return;
+            }
             // SAFETY: (re)registering our own hotkey on our window.
             let ok = unsafe {
                 let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
@@ -1800,6 +1851,11 @@ fn register_history_hotkey() {
         let _ = UnregisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID);
     }
     match wanted {
+        Some(hk) if form(hk).is_err() => {
+            let e = form(hk).err();
+            log(&format!("history hotkey {} cannot be registered ({e:?}); not registered", hotkey_text(hk)));
+            hold_or_show(&history_bad_form_text(hk));
+        }
         Some(hk) => {
             // SAFETY: as above.
             let ok = unsafe { RegisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID, modifiers(hk), u32::from(hk.virtual_key)) }.is_ok();
@@ -1814,6 +1870,19 @@ fn register_history_hotkey() {
             ));
         }
     }
+}
+
+/// A stored launcher hotkey of a form that is not a hotkey (REQ-416 ③).
+fn launcher_bad_form_text(hk: Hotkey) -> String {
+    format!(
+        "FinalTools：保存的呼出快捷键 {} 不是可用的组合，没有启用。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
+        hotkey_text(hk)
+    )
+}
+
+/// A stored history hotkey of a form that is not a hotkey (REQ-416 ③).
+fn history_bad_form_text(hk: Hotkey) -> String {
+    format!("FinalTools：保存的剪贴板历史快捷键 {} 不是可用的组合，没有启用。请在设置中更换剪贴板历史的快捷键。", hotkey_text(hk))
 }
 
 fn equal_hotkeys_text(EqualHotkeys(hk): EqualHotkeys, of_history: bool) -> String {
@@ -3616,7 +3685,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_icons();
             Some(LRESULT(0))
         }
-        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS | WM_PASTED => {
+        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS | WM_PASTED | WM_PREFS | WM_STORE => {
             drain_mailboxes();
             Some(LRESULT(0))
         }
@@ -3722,6 +3791,7 @@ fn show_notice(text: &str) {
 fn place_notice(text: &str) {
     let h = handles();
     let (mons, font) = match with(|a| {
+        if let Some(held) = &mut a.held { held.place(text, &a.notice) }
         a.notice = text.to_string();
         (a.monitors.clone(), a.font)
     }) {
@@ -3752,6 +3822,42 @@ fn place_notice(text: &str) {
         SetTimer(Some(h.notice), NOTICE_TIMER, NOTICE_MS, None);
     }
     write_test_state();
+}
+
+/// Begins a hold of notices; false when one is already on, and then the caller releases nothing.
+fn hold_notices() -> bool {
+    with(|a| {
+        if a.held.is_some() {
+            return false;
+        }
+        a.held = Some(Held::new());
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Logs a notice as [`show_notice`] does; holds it while a hold is on, and shows it otherwise.
+fn hold_or_show(text: &str) {
+    log(&format!("notice: {text}"));
+    let held = with(|a| match &mut a.held {
+        Some(h) => {
+            h.push(text.to_string());
+            true
+        }
+        None => false,
+    })
+    .unwrap_or(false);
+    if !held {
+        place_notice(text);
+    }
+}
+
+/// Ends the hold: the notices placed during it and still to be read, the held ones and `report`, joined on one line,
+/// are placed once. Only the notice already on screen: nothing new is placed.
+fn release_notices(report: Option<&str>) {
+    if let Some(text) = with(|a| a.held.take().and_then(|h| h.release(&a.notice, report))).flatten() {
+        place_notice(&text);
+    }
 }
 
 unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -3951,6 +4057,15 @@ fn write_test_state() {
         out.push_str(&format!("origin\t{}\n", a.surface.origin().map_or("-".to_string(), |w| (w.0 as isize).to_string())));
         if a.history.session.visible() {
             out.push_str(&a.history.test_lines());
+        }
+        // What the program runs for each settings group, one line each.
+        for (name, v) in [
+            ("launcher", ft_prefs_core::groups::Value::Launcher(a.session.settings().clone())),
+            ("clipboard", ft_prefs_core::groups::Value::Clipboard(a.clip)),
+            ("actions", ft_prefs_core::groups::Value::Actions(a.session.action_settings().clone())),
+            ("preferences", ft_prefs_core::groups::Value::Preferences(a.prefs.clone())),
+        ] {
+            out.push_str(&format!("settings\t{name}\t{}\n", v.compact()));
         }
         out.push_str(&format!("catalog\t{}\t{}\n", a.session.catalog().entries.len(), u8::from(a.session.catalog().all_scanned())));
         Some((path, out))
@@ -4497,5 +4612,20 @@ mod tests {
         assert_eq!(file_target(Err(Unread::Gone)), "窗口已关闭");
         let long: String = "长".repeat(300);
         assert_eq!(shown_target(long, true).chars().count(), TARGET_CHARS + 1, "cut at 200, with an ellipsis");
+    }
+
+    /// Every hotkey the bad-form guard can name, over every code and modifier set: both texts stay on one line, so the
+    /// notice line of the test state holds them whole (sketch 5.4).
+    #[test]
+    fn bad_form_texts_are_one_line() {
+        for virtual_key in 0..=u16::MAX {
+            for m in 0..16u8 {
+                let hk = Hotkey { ctrl: m & 1 != 0, alt: m & 2 != 0, shift: m & 4 != 0, win: m & 8 != 0, virtual_key };
+                for text in [launcher_bad_form_text(hk), history_bad_form_text(hk)] {
+                    assert!(!text.contains(['\n', '\r', '\t']), "{text:?}");
+                    assert!(text.contains(&hotkey_text(hk)));
+                }
+            }
+        }
     }
 }

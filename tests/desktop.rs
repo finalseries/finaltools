@@ -5352,3 +5352,509 @@ mod small_tools {
         ends_clean(l);
     }
 }
+
+/// 04-preferences, PR 1: the settings files at start and while running, the startup notice, and hotkeys of a form
+/// that is not a hotkey. No input is sent: each test reads the state file, the log, the data folder and the notice
+/// window.
+mod preferences {
+    use super::*;
+    use ft_launcher_core::persist::{encode_settings, SETTINGS_FILE};
+    use ft_launcher_core::placement::Dpi;
+    use ft_launcher_core::settings::Settings;
+    use ft_launcher_win::windows::Win32::Foundation::{HWND, POINT, RECT};
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
+    use ft_prefs_core::groups::{decode, Group, Value};
+    use std::path::Path;
+
+    /// A launcher or history hotkey of a form that is not a hotkey: 0x07 is reserved, so no key sends it.
+    const BAD: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x07 };
+    const BAD_TEXT: &str = "Ctrl+Alt+Shift+0x07";
+    const CTRL_ALT_SHIFT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0);
+    const DARK: &str = r#"{"v":1,"data":{"theme":"dark"}}"#;
+    /// Bring-in off and 锁定 switched off: not 03's defaults.
+    const ACTIONS: &str = r#"{"v":1,"data":{"bring_in_seconds":0,"disabled":["lock"]}}"#;
+
+    fn name(g: Group) -> &'static str {
+        match g {
+            Group::Launcher => "launcher",
+            Group::Clipboard => "clipboard",
+            Group::Actions => "actions",
+            Group::Preferences => "preferences",
+        }
+    }
+
+    /// What group `g` runs, from its `settings` line.
+    fn runs(s: &kit::State, g: Group) -> Value {
+        let line = s.settings.get(name(g)).unwrap_or_else(|| panic!("no settings line for {}", name(g)));
+        decode(g, line).unwrap_or_else(|e| panic!("the {} line does not decode: {e:?}", name(g)))
+    }
+
+    fn file_value(setup: &Setup, g: Group) -> Value {
+        decode(g, &std::fs::read_to_string(setup.data.join(g.file())).unwrap()).unwrap()
+    }
+
+    /// The names of the files kept in the data folder, sorted.
+    fn kept(data: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".unreadable-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn write(setup: &Setup, file: &str, text: &str) {
+        std::fs::write(setup.data.join(file), text).unwrap();
+    }
+
+    /// K-429 (sketch 6.3): an unreadable clipboard.json resets that group alone, is named and kept, and the notice of
+    /// the history hotkey placed first is not cut.
+    #[test]
+    fn k429_unreadable_clipboard_settings() {
+        let _one = serial();
+        let held = hold_chord(HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), 0x56);
+        assert!(held.granted, "the test could take Alt+Shift+V first, so the launcher cannot");
+        let setup = Setup::new("k429");
+        setup.write_settings();
+        write(&setup, "preferences.json", DARK);
+        write(&setup, "actions.json", ACTIONS);
+        write(&setup, "clipboard.json", "这不是设置 {");
+        let l = setup.start_as_written();
+        let s = l.wait("K-429 notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("设置无法读取")));
+        let notice = s.notice.clone().unwrap();
+        for part in ["「剪贴板历史」设置无法读取", "clipboard.json.unreadable-", "Alt+Shift+V 已被其他程序占用"] {
+            assert!(notice.contains(part), "K-429: {part:?} in {notice:?}");
+        }
+        assert!(wait_until(WAIT, || l.notice_shown()), "K-429: the notice is on screen");
+        assert_eq!(runs(&s, Group::Clipboard), Value::default_for(Group::Clipboard));
+        assert_eq!(runs(&s, Group::Launcher), Value::Launcher(setup.settings.clone()));
+        assert_eq!(runs(&s, Group::Actions), file_value(&setup, Group::Actions));
+        assert_ne!(runs(&s, Group::Actions), Value::default_for(Group::Actions));
+        assert_eq!(runs(&s, Group::Preferences), file_value(&setup, Group::Preferences));
+        assert_ne!(runs(&s, Group::Preferences), Value::default_for(Group::Preferences));
+        let names = kept(&setup.data);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with("clipboard.json.unreadable-"));
+        assert_eq!(std::fs::read_to_string(setup.data.join(&names[0])).unwrap(), "这不是设置 {");
+        l.quit();
+        let l = setup.start_as_written();
+        let s = l.state();
+        assert!(!s.notice.as_deref().unwrap_or("").contains("设置无法读取"), "a missing clipboard.json is not a reset: {:?}", s.notice);
+        assert!(!setup.data.join("clipboard.json").exists(), "the launcher does not write clipboard.json");
+        l.quit();
+    }
+
+    #[test]
+    fn two_reset_groups_share_one_notice() {
+        let _one = serial();
+        let setup = Setup::new("two-resets");
+        setup.write_settings();
+        write(&setup, "actions.json", "garbage");
+        write(&setup, "preferences.json", r#"{"v":2,"data":{}}"#);
+        let l = setup.start_as_written();
+        let s = l.wait("the startup notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("设置无法读取")));
+        let notice = s.notice.unwrap();
+        assert!(notice.contains("「动作」「个性化」设置无法读取"), "{notice}");
+        let names = kept(&setup.data);
+        assert_eq!(names.len(), 2, "{names:?}");
+        for n in &names {
+            assert!(notice.contains(n.as_str()), "{n} in {notice}");
+        }
+        assert_eq!(runs(&l.state(), Group::Actions), Value::default_for(Group::Actions));
+        assert_eq!(runs(&l.state(), Group::Preferences), Value::default_for(Group::Preferences));
+        l.quit();
+    }
+
+    #[test]
+    fn a_userdata_json_unreadable_at_start_is_named() {
+        let _one = serial();
+        let setup = Setup::new("userdata-reset");
+        setup.write_settings();
+        write(&setup, "userdata.json", "garbage");
+        let l = setup.start_as_written();
+        let s = l.wait("the startup notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("自添条目")));
+        let notice = s.notice.unwrap();
+        assert!(notice.contains("「自添条目、别名、固定与使用历史」无法读取，现在是空的"), "{notice}");
+        assert!(notice.contains("userdata.json.unreadable-"), "{notice}");
+        l.quit();
+    }
+
+    #[test]
+    fn preferences_json_applies_while_running() {
+        let _one = serial();
+        let setup = Setup::new("prefs-live");
+        let l = setup.start();
+        assert_eq!(runs(&l.state(), Group::Preferences), Value::default_for(Group::Preferences));
+        write(&setup, "preferences.json", DARK);
+        let dark = decode(Group::Preferences, DARK).unwrap();
+        l.wait("the hand edit applies", |s| s.settings.get("preferences").and_then(|t| decode(Group::Preferences, t).ok()) == Some(dark.clone()));
+        write(&setup, "preferences.json", "{ broken");
+        assert!(
+            wait_until(WAIT, || l.log_text().contains("preferences file changed but could not be used")),
+            "the log names the broken edit"
+        );
+        assert_eq!(runs(&l.state(), Group::Preferences), dark, "the last good value stays");
+        l.quit();
+    }
+
+    #[test]
+    fn a_bad_form_hotkey_is_unavailable_and_the_rest_applies() {
+        let _one = serial();
+        let mut setup = Setup::new("bad-launcher");
+        setup.settings = Settings { hotkey: BAD, pinned_limit: 7, ..setup.settings.clone() };
+        let l = setup.start();
+        let s = l.wait("the bad-form notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("不是可用的组合")));
+        let notice = s.notice.clone().unwrap();
+        assert!(notice.contains(&format!("保存的呼出快捷键 {BAD_TEXT} 不是可用的组合")), "{notice}");
+        assert_eq!(runs(&s, Group::Launcher), Value::Launcher(setup.settings.clone()), "pinned 7 and the stored hotkey");
+        assert!(l.log_text().contains(&format!("hotkey {BAD_TEXT} cannot be registered")) && l.log_text().contains("not registered"));
+        l.quit();
+
+        let mut setup = Setup::new("bad-history");
+        setup.history_hotkey = BAD;
+        // A setting away from its default that must survive beside the bad hotkey: 默认取用动作 is 仅复制.
+        setup.copy_only = true;
+        let l = setup.start();
+        let s = l.wait("the bad-form notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("不是可用的组合")));
+        let notice = s.notice.clone().unwrap();
+        assert!(notice.contains(&format!("保存的剪贴板历史快捷键 {BAD_TEXT} 不是可用的组合")), "{notice}");
+        assert_eq!(runs(&s, Group::Clipboard), file_value(&setup, Group::Clipboard), "the stored history hotkey");
+        // Codex 7: a group reset around the kept hotkey would run this, without 仅复制.
+        let hotkey_only = format!(
+            r#"{{ "v": 1, "data": {{ "hotkey": {{ "ctrl": true, "alt": true, "shift": true, "win": false, "virtual_key": {} }} }} }}"#,
+            BAD.virtual_key
+        );
+        assert_ne!(runs(&s, Group::Clipboard), decode(Group::Clipboard, &hotkey_only).unwrap(), "仅复制 survives: the group is kept");
+        assert!(l.log_text().contains(&format!("history hotkey {BAD_TEXT} cannot be registered")));
+        l.quit();
+    }
+
+    /// Finding 11: at start, the held bad-form notice is joined after the "taken" notice placed meanwhile.
+    #[test]
+    fn a_bad_form_launcher_hotkey_and_a_taken_history_hotkey_are_both_named() {
+        let _one = serial();
+        let held = hold_chord(CTRL_ALT_SHIFT, 0x7A);
+        assert!(held.granted, "the test could take Ctrl+Alt+Shift+F11 first");
+        let mut setup = Setup::new("bad-and-taken");
+        setup.settings.hotkey = BAD;
+        let l = setup.start();
+        let both = |n: &str| n.contains(&format!("保存的呼出快捷键 {BAD_TEXT} 不是可用的组合")) && n.contains("Ctrl+Alt+Shift+F11 已被其他程序占用");
+        l.wait("both notices", |s| s.notice.as_deref().is_some_and(both));
+        l.quit();
+    }
+
+    /// Codex 3: both hotkeys taken by another program and one group reset at start: the launcher's notice, the
+    /// history's, and the report are all in the joined notice, in that order.
+    #[test]
+    fn two_taken_hotkeys_and_a_reset_are_all_named() {
+        let _one = serial();
+        let launcher = hold_chord(CTRL_ALT_SHIFT, 0x78);
+        let history = hold_chord(CTRL_ALT_SHIFT, 0x7A);
+        assert!(launcher.granted && history.granted, "the test could take Ctrl+Alt+Shift+F9 and F11 first");
+        let setup = Setup::new("two-taken");
+        setup.write_settings();
+        write(&setup, "preferences.json", "garbage");
+        let l = setup.start_as_written();
+        let parts = ["Ctrl+Alt+Shift+F9 已被其他程序占用，暂时无法用它呼出输入窗", "Ctrl+Alt+Shift+F11 已被其他程序占用，暂时无法用它呼出剪贴板历史", "「个性化」设置无法读取"];
+        let s = l.wait("the joined notice", |s| s.notice.as_deref().is_some_and(|n| parts.iter().all(|p| n.contains(p))));
+        let notice = s.notice.unwrap();
+        let at: Vec<usize> = parts.iter().map(|p| notice.find(p).unwrap()).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "in order: {notice}");
+        l.quit();
+    }
+
+    /// v3 finding 5: one drain applies a bad-form launcher hotkey, and 01 retries the history, whose "taken" notice is
+    /// placed in the same drain: both are named.
+    #[test]
+    fn a_bad_form_launcher_edit_and_a_taken_history_retry_are_both_named() {
+        let _one = serial();
+        let held = hold_chord(CTRL_ALT_SHIFT, 0x7A);
+        assert!(held.granted, "the test could take Ctrl+Alt+Shift+F11 first");
+        let mut setup = Setup::new("bad-edit-retry");
+        setup.settings.hotkey = kit::HISTORY_HOTKEY;
+        let l = setup.start();
+        std::fs::write(setup.data.join(SETTINGS_FILE), encode_settings(&Settings { hotkey: BAD, ..setup.settings.clone() })).unwrap();
+        let both = |n: &str| {
+            n.contains(&format!("保存的呼出快捷键 {BAD_TEXT} 不是可用的组合")) && n.contains("Ctrl+Alt+Shift+F11 已被其他程序占用，暂时无法用它呼出剪贴板历史")
+        };
+        l.wait("both notices", |s| s.notice.as_deref().is_some_and(both));
+        l.quit();
+    }
+
+    /// The owner's gap 4: the longest joined notice a test can make without a race, on screen. Equal bad-form
+    /// hotkeys give the held launcher notice and the "equal" notice placed meanwhile; three files reset at start add
+    /// the report with its userdata clause. The notice window must lie inside its monitor's work area and hold its
+    /// wrapped text, measured from this process with the program's font at the window's DPI. The window's rectangle
+    /// alone is saved for the owner to look at, and only when no other window lies over the notice: the test fails,
+    /// naming the covering window's class and process, when one does at the capture.
+    #[test]
+    fn the_longest_joined_notice_fits_its_monitor() {
+        let _one = serial();
+        let mut setup = Setup::new("longest-notice");
+        setup.settings.hotkey = BAD;
+        setup.history_hotkey = BAD;
+        setup.write_settings();
+        write(&setup, "actions.json", "garbage");
+        write(&setup, "preferences.json", "garbage");
+        write(&setup, "userdata.json", "garbage");
+        let l = setup.start_as_written();
+        let parts = [
+            format!("剪贴板历史的快捷键 {BAD_TEXT} 与输入窗的呼出快捷键相同"),
+            format!("保存的呼出快捷键 {BAD_TEXT} 不是可用的组合"),
+            "「动作」「个性化」设置无法读取".to_string(),
+            "「自添条目、别名、固定与使用历史」无法读取".to_string(),
+            "preferences.json.unreadable-".to_string(),
+        ];
+        let s = l.wait("the joined notice", |s| s.notice.as_deref().is_some_and(|n| parts.iter().all(|p| n.contains(p.as_str()))));
+        let notice = s.notice.unwrap();
+        let chars = notice.chars().count();
+        assert!(chars >= 330, "{chars} characters: {notice}");
+        assert!(wait_until(WAIT, || l.notice_shown()), "the notice is on screen");
+        let window = windows_of_process("FinalTools.Notice", l.pid()).into_iter().find(|h| is_shown(*h)).expect("the notice window");
+        let fit = measure(window, &notice);
+        println!("notice of {chars} characters: {fit:?}");
+        let inside = |r: RECT| r.left >= fit.work.left && r.top >= fit.work.top && r.right <= fit.work.right && r.bottom <= fit.work.bottom;
+        assert!(inside(fit.window), "the notice window lies inside its monitor's work area: {fit:?}");
+        assert_eq!(fit.window.bottom - fit.window.top, fit.place_height + 2 * fit.margin, "this process measures as the program does: {fit:?}");
+        assert_eq!(fit.paint_lines, fit.place_lines, "the frame changes no line break: {fit:?}");
+        assert!(fit.margin + fit.paint_height <= fit.client_height, "the client area holds the wrapped text: {fit:?}");
+        // Each run keeps its own capture.
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ft-captures").join(format!("longest-joined-notice-{secs}-{}.bmp", std::process::id()));
+        let (w, h) = (fit.window.right - fit.window.left, fit.window.bottom - fit.window.top);
+        // The client area, in the capture's coordinates, 2 px in from the frame.
+        let inner = RECT {
+            left: fit.client.left - fit.window.left + 2,
+            top: fit.client.top - fit.window.top + 2,
+            right: fit.client.right - fit.window.left - 2,
+            bottom: fit.client.bottom - fit.window.top - 2,
+        };
+        let mut pixels = Vec::new();
+        // Painted: the client area holds the background and the text, more than one colour.
+        // The capture shows the notice only if no other window lies over it, just before and just after.
+        let painted = wait_until(WAIT, || {
+            assert_uncovered(window, fit.window, "before the capture");
+            pixels = window_pixels(fit.window.left, fit.window.top, w, h);
+            assert_uncovered(window, fit.window, "after the capture");
+            painted(&pixels, w, inner)
+        });
+        assert!(painted, "the notice window's text was painted");
+        save_bmp(&path, w, h, &pixels);
+        println!("the notice window's rectangle, {w} x {h} at DPI {}, is saved as {}", fit.dpi, path.display());
+        l.quit();
+    }
+
+    /// The notice window as this process measures it, in physical pixels.
+    #[derive(Debug)]
+    struct Fit {
+        dpi: u32,
+        window: RECT,
+        work: RECT,
+        client_height: i32,
+        /// The client area, in screen coordinates.
+        client: RECT,
+        /// The top margin the program paints with.
+        margin: i32,
+        /// The text's height and lines wrapped at the width the program paints with (the client area's).
+        paint_height: i32,
+        paint_lines: i32,
+        /// The same at the width the program measured with when it sized the window (the window's).
+        place_height: i32,
+        place_lines: i32,
+    }
+
+    fn measure(window: HWND, text: &str) -> Fit {
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+            ClientToScreen, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetMonitorInfoW, GetTextMetricsW, MonitorFromWindow, SelectObject,
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TEXTMETRICW,
+        };
+        use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        // SAFETY: queries on a window of the launcher, and a memory device context and font made and freed here.
+        unsafe {
+            let dpi = GetDpiForWindow(window).max(96);
+            let px = |dip: u32| Dpi(dpi).px(dip);
+            let rect = rect_of(window);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            assert!(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool(), "the notice's monitor");
+            let mut client = RECT::default();
+            GetClientRect(window, &mut client).expect("the notice's client area");
+            let mut origin = POINT::default();
+            assert!(ClientToScreen(window, &mut origin).as_bool(), "the notice's client origin");
+            // The program's notice font (app.rs `set_edit_font`).
+            let font = CreateFontW(
+                -px(20),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                ft_launcher_win::render::FONT,
+            );
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, font.into());
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(dc, &mut tm);
+            let wrapped = |width: i32| {
+                let mut rc = RECT { left: 0, top: 0, right: width, bottom: 0 };
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(dc, &mut wide, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                rc.bottom
+            };
+            let paint_height = wrapped(client.right - 2 * px(16));
+            let place_height = wrapped(rect.right - rect.left - 2 * px(16));
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(font.into());
+            let line = tm.tmHeight.max(1);
+            Fit {
+                dpi,
+                window: rect,
+                work: mi.rcWork,
+                client_height: client.bottom,
+                client: RECT { left: origin.x, top: origin.y, right: origin.x + client.right, bottom: origin.y + client.bottom },
+                margin: px(12),
+                paint_height,
+                paint_lines: paint_height / line,
+                place_height,
+                place_lines: place_height / line,
+            }
+        }
+    }
+
+    /// Points of a window's rectangle, in screen coordinates: three across, on its top edge, a quarter down, its
+    /// middle and its bottom row.
+    fn probe_points(r: RECT) -> Vec<POINT> {
+        let xs = [r.left, (r.left + r.right) / 2, r.right - 1];
+        let ys = [r.top, r.top + (r.bottom - r.top) / 4, (r.top + r.bottom) / 2, r.bottom - 1];
+        ys.iter().flat_map(|&y| xs.iter().map(move |&x| POINT { x, y })).collect()
+    }
+
+    /// Fails, naming the window by its class and process, when a window other than `window` is the top window at
+    /// any of `probe_points(rect)`: a capture of the rectangle would show that window, not the notice.
+    fn assert_uncovered(window: HWND, rect: RECT, when: &str) {
+        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+        for p in probe_points(rect) {
+            let at = window_at(p.x, p.y);
+            // SAFETY: plain query.
+            let root = if at.is_invalid() { at } else { unsafe { GetAncestor(at, GA_ROOT) } };
+            assert!(
+                root == window,
+                "{when}: at ({}, {}) the top window is {}, not the notice window {:?}; the capture would not show the notice",
+                p.x,
+                p.y,
+                describe_window(root),
+                window.0
+            );
+        }
+    }
+
+    /// The screen's pixels in this rectangle, 32 bits each, top row first.
+    fn window_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+        assert!(w > 0 && h > 0, "an empty rectangle: {w} x {h}");
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: device contexts and a bitmap made and released here; the buffer is sized for the bitmap, which is
+        // out of its device context when its bits are read.
+        let lines = unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp.into());
+            let copied = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok();
+            SelectObject(mem, old);
+            let lines = if copied { GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS) } else { 0 };
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            lines
+        };
+        assert_eq!(lines, h, "the capture of the notice window read {lines} of {h} lines");
+        buf
+    }
+
+    /// Whether the area `inner` of a capture `width` pixels wide, 32 bits a pixel, holds more than one colour.
+    fn painted(pixels: &[u8], width: i32, inner: RECT) -> bool {
+        let at = |x: i32, y: i32| {
+            let i = ((y * width + x) * 4) as usize;
+            &pixels[i..i + 3]
+        };
+        let first = at(inner.left, inner.top);
+        (inner.top..inner.bottom).any(|y| (inner.left..inner.right).any(|x| at(x, y) != first))
+    }
+
+    /// Codex 5, with no window: a blank notice inside a frame of another colour is not painted; one text pixel is.
+    #[test]
+    fn the_painted_check_needs_more_than_the_frame() {
+        let (w, h) = (40, 20);
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let frame = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                pixels.extend_from_slice(if frame { &[0, 0, 0, 0] } else { &[255, 255, 255, 0] });
+            }
+        }
+        let inner = RECT { left: 3, top: 3, right: w - 3, bottom: h - 3 };
+        assert!(!painted(&pixels, w, inner), "a blank client area inside a frame");
+        assert!(painted(&pixels, w, RECT { left: 0, top: 0, right: w, bottom: h }), "the old check, over the frame, passed it");
+        let i = ((10 * w + 10) * 4) as usize;
+        pixels[i..i + 3].copy_from_slice(&[0, 0, 0]);
+        assert!(painted(&pixels, w, inner), "one text pixel");
+    }
+
+    /// With no window: the points the covering check looks at lie inside the rectangle, and its top edge is among them.
+    #[test]
+    fn the_covering_check_looks_at_the_top_edge() {
+        let r = RECT { left: 100, top: 50, right: 820, bottom: 632 };
+        let points = probe_points(r);
+        assert_eq!(points.len(), 12);
+        assert!(points.iter().all(|p| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom), "inside: {points:?}");
+        assert_eq!(points.iter().filter(|p| p.y == r.top).count(), 3, "three on the top edge: {points:?}");
+        assert!(points.iter().any(|p| p.y == r.bottom - 1), "the bottom row: {points:?}");
+    }
+
+    /// A 32-bit top-down BMP file of these pixels.
+    fn save_bmp(path: &Path, w: i32, h: i32, pixels: &[u8]) {
+        let image = pixels.len() as u32;
+        let mut out = Vec::with_capacity(54 + pixels.len());
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + image).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&(-h).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&image.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(pixels);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+}
