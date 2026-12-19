@@ -544,9 +544,7 @@ pub(super) fn withdraw_plugin(id: &str) {
 /// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in.
 fn open_plugin_row(row: usize) {
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
-    let rest = plugins::rest_of(&text);
-    let opened = with(|a| a.plugins.open_row(row, &text)).unwrap_or(false);
-    if opened {
+    if let Some(rest) = with(|a| a.plugins.open_row(row, &text)).flatten() {
         if let Some(i) = input() {
             i.set_text(&rest);
         }

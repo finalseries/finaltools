@@ -91,7 +91,7 @@ pub struct Row {
     pub disabled: bool,
     /// A user item whose path is gone (01's REQ-32).
     pub broken: bool,
-    /// Every name the search matches: the display name and the aliases of an entry, the lookup names of an action.
+    /// Every name the search matches: the display name, aliases and synonyms of an entry, the lookup names of an action.
     names: Vec<IndexedName>,
 }
 
@@ -205,6 +205,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
                 LaunchTarget::Packaged { app_id } => Some(app_id.clone()),
             });
             let mut names = vec![e.name.clone()];
+            names.extend(e.synonyms.iter().cloned());
             names.extend(item.aliases.iter().map(|a| a.name.clone()));
             Row {
                 id: CommandId::Entry(e.key.clone()),
@@ -356,7 +357,7 @@ pub mod text {
     /// The entry of an alias while the catalog is still being read.
     pub const UNKNOWN_OWNER: &str = "（条目读取中）";
     pub const NO_PIN: &str = "内容动作不能固定。";
-    pub const NO_DISABLE_SETTINGS: &str = "「设置」不能停用。";
+    pub const NO_DISABLE_SETTINGS: &str = "「FinalTools 设置」不能停用。";
     pub const NO_ALIAS: &str = "只有条目可以设置别名。";
     pub const NO_REMOVE: &str = "只能移除自添条目。";
     pub const PICK_COMMAND: &str = "请先选择一个指令。";
@@ -544,10 +545,25 @@ mod tests {
     }
 
     #[test]
+    fn localized_system_settings_and_finaltools_are_both_searchable() {
+        let mut w = World::new(&["设置", "calc"], &[], &[]);
+        w.apps[0].target = RawTarget::Packaged { app_id: "Windows.ImmersiveControlPanel_123!App".into() };
+        w.reset();
+        let rows = w.rows();
+        for q in ["setting", "設定"] {
+            let found = filter(&rows, None, q, &mut Matcher::new());
+            let names: Vec<_> = found.iter().map(|&i| rows[i].name.as_str()).collect();
+            assert!(names.contains(&"设置") && names.contains(&"FinalTools 设置"));
+        }
+        assert!(filter(&rows, Some(Category::System), "计算器", &mut Matcher::new()).is_empty());
+        assert_eq!(text::NO_DISABLE_SETTINGS, "「FinalTools 设置」不能停用。");
+    }
+
+    #[test]
     fn req_425_what_each_row_allows() {
         let w = World::new(&["Alpha"], &[r"C:\x.txt"], &[]);
         let rows = w.rows();
-        let settings = by_name(&rows, "设置");
+        let settings = by_name(&rows, "FinalTools 设置");
         assert_eq!(settings.allows(Op::Disable), Err(text::NO_DISABLE_SETTINGS), "K-420, SAFE-401");
         assert_eq!(settings.allows(Op::Pin), Ok(()));
         let url = by_name(&rows, "打开网址");

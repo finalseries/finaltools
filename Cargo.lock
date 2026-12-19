@@ -987,6 +987,7 @@ dependencies = [
 name = "ft-plugin-store"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "ft-plugin-core",
  "ft-update-core",
  "miniz_oxide 0.8.9",

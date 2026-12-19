@@ -228,6 +228,16 @@ fn pinned_and_recent(upto: usize) {
     step(11, &mut h, &["A03"], None);
 }
 
+/// Section 4.6 fixes the number of results independently of CAT-A's localized
+/// lookup names. All five match "t", and only the first still matches "te".
+fn keyboard_list() -> Harness {
+    let rows = ["Test", "Tool", "Timer", "Task", "Tray"]
+        .into_iter()
+        .map(|name| CatRow { id: name.into(), name: name.into(), target: format!(r"C:\Apps\{name}.exe") })
+        .collect();
+    Harness::with_rows(rows)
+}
+
 // ---- 4.10 user items and aliases ----------------------------------------------------------------------------
 
 const REPORT: &str = "D:\\资料\\报告 2026.txt";
@@ -724,15 +734,15 @@ vectors! {
     p_10 { pinned_and_recent(10) }
     p_11 { pinned_and_recent(11) }
 
-    // 4.6: "t" gives five results in CAT-A.
+    // 4.6: navigation in a list of five results.
     k_01 {
-        let mut h = Harness::cat_a();
+        let mut h = keyboard_list();
         assert_eq!(h.search("t").len(), 5);
         h.key(Key::Down);
         assert_eq!(h.s.view().selected, Some(1));
     }
     k_02 {
-        let mut h = Harness::cat_a();
+        let mut h = keyboard_list();
         assert_eq!(h.search("t").len(), 5);
         for _ in 0..4 {
             h.key(Key::Down);
@@ -740,7 +750,7 @@ vectors! {
         assert_eq!(h.s.view().selected, Some(4));
     }
     k_03 {
-        let mut h = Harness::cat_a();
+        let mut h = keyboard_list();
         assert_eq!(h.search("t").len(), 5);
         for _ in 0..4 {
             h.key(Key::Down);
@@ -749,13 +759,13 @@ vectors! {
         assert_eq!(h.s.view().selected, Some(0));
     }
     k_04 {
-        let mut h = Harness::cat_a();
+        let mut h = keyboard_list();
         assert_eq!(h.search("t").len(), 5);
         h.key(Key::Up);
         assert_eq!(h.s.view().selected, Some(4));
     }
     k_05 {
-        let mut h = Harness::cat_a();
+        let mut h = keyboard_list();
         let before = h.search("t");
         h.key(Key::Down);
         h.key(Key::Down);
@@ -768,7 +778,7 @@ vectors! {
         assert_eq!(h.s.view().selected, Some(0));
     }
     k_06 {
-        let mut h = Harness::cat_a();
+        let mut h = keyboard_list();
         assert_eq!(h.search("t").len(), 5);
         h.key(Key::Down);
         let second = h.s.view().rows[1].entry.clone();

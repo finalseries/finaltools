@@ -8,11 +8,28 @@ use ft_actions_core::settings::{decode, encode, ActionSettings};
 #[test]
 fn req_401_the_settings_row() {
     let row = Named::Settings.row();
-    assert_eq!((row.action, row.id, row.display, row.confirm), (Named::Settings, "settings", "设置", false));
-    for name in ["设置", "偏好设置", "Settings", "Preferences", "設定", "偏好設定", "設置", "偏好設置"] {
+    assert_eq!((row.action, row.id, row.display, row.confirm), (Named::Settings, "settings", "FinalTools 设置", false));
+    for name in [
+        "FinalTools 设置",
+        "FinalTools Settings",
+        "FinalTools 設置",
+        "FinalTools 設定",
+        "FinalTools 偏好设置",
+        "FinalTools 偏好設置",
+        "FinalTools 偏好設定",
+        "FinalTools Preferences",
+        "设置",
+        "偏好设置",
+        "Settings",
+        "Preferences",
+        "設定",
+        "偏好設定",
+        "設置",
+        "偏好設置",
+    ] {
         assert!(row.names.contains(&name), "设置 is found by {name}");
     }
-    assert_eq!(row.english(), "Settings");
+    assert_eq!(row.english(), "FinalTools Settings");
     assert_eq!(Named::Settings.power(), None);
     assert_eq!(Named::from_id("settings"), Some(Named::Settings));
     assert_eq!(Builtin::from_id("settings"), Some(Builtin::Named(Named::Settings)));

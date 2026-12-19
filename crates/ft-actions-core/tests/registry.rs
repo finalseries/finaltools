@@ -9,17 +9,17 @@ type Words = &'static [&'static str];
 const NAMES: [(Named, &str, Words, Words, Words); 13] = [
     (Named::Lock, "锁屏", &["锁屏", "锁定屏幕"], &["Lock Screen"], &["鎖屏", "鎖定螢幕"]),
     (Named::Sleep, "睡眠", &["睡眠"], &["Sleep"], &["睡眠"]),
-    (Named::SignOut, "注销", &["注销", "退出登录"], &["Sign Out", "Log Off"], &["登出"]),
-    (Named::Restart, "重启", &["重启"], &["Restart", "Reboot"], &["重新啟動"]),
-    (Named::ShutDown, "关机", &["关机"], &["Shutdown"], &["關機"]),
+    (Named::SignOut, "注销", &["注销", "退出登录"], &["Sign Out", "Log Off", "Log Out", "Logout"], &["登出", "退出登入"]),
+    (Named::Restart, "重启", &["重启", "重新启动"], &["Restart", "Reboot"], &["重新啟動"]),
+    (Named::ShutDown, "关机", &["关机", "关闭电脑"], &["Shutdown", "Power Off"], &["關機", "關閉電腦"]),
     (Named::ClearUsageHistory, "清空使用历史", &["清空使用历史"], &["Clear History"], &["清空使用紀錄", "清空使用歷史"]),
     (Named::WindowInfo, "窗口信息", &["窗口信息"], &["Window Info"], &["視窗資訊"]),
     (Named::ClipboardHistory, "剪贴板历史", &["剪贴板历史"], &["Clipboard History"], &["剪貼簿歷史"]),
     (Named::Screenshot, "截图", &["截图", "截屏"], &["Screenshot"], &["截圖"]),
-    (Named::ColorPicker, "取色", &["取色", "屏幕取色"], &["Color Picker"], &["取色", "螢幕取色"]),
+    (Named::ColorPicker, "取色", &["取色", "屏幕取色"], &["Color Picker", "Eyedropper"], &["取色", "螢幕取色"]),
     (Named::NoSummonAdd, "加入不呼出名单", &["加入不呼出名单"], &["Add to Do-Not-Summon List"], &["加入不呼出名單"]),
-    (Named::Quit, "退出", &["退出", "退出 FinalTools"], &["Quit", "Exit"], &["退出"]),
-    (Named::Settings, "设置", &["设置", "偏好设置"], &["Settings", "Preferences"], &["設定", "偏好設定", "設置", "偏好設置"]),
+    (Named::Quit, "退出 FinalTools", &["退出", "退出 FinalTools"], &["Quit", "Exit"], &["退出"]),
+    (Named::Settings, "FinalTools 设置", &["设置", "偏好设置"], &["Settings", "Preferences"], &["設定", "偏好設定", "設置", "偏好設置"]),
 ];
 
 #[test]

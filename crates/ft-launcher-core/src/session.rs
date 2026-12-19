@@ -64,7 +64,9 @@ pub struct Row {
     pub section: Section,
     /// The alias the match went through (REQ-34).
     pub alias: Option<Box<str>>,
-    /// Character indices to mark in the alias when `alias` is set, else in the display name (REQ-51).
+    /// A system synonym when it won the match.
+    pub matched: Option<Box<str>>,
+    /// Character indices in the winning alias, synonym or display name (REQ-51).
     pub highlights: Vec<u32>,
 }
 
@@ -1867,7 +1869,7 @@ impl Session {
                     match r {
                         Ranked::Entry(h) => {
                             view.lines.push(Line::Row(view.rows.len()));
-                            view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, highlights: h.m.highlights });
+                            view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, matched: h.matched, highlights: h.m.highlights });
                         }
                         Ranked::Named(h) => {
                             let action = match &h.item.action {
@@ -1931,7 +1933,7 @@ impl Session {
                             Zoned::Extension(e) => view.push_extension(e, section, Vec::new(), None),
                             Zoned::Entry(entry) => {
                                 view.lines.push(Line::Row(view.rows.len()));
-                                view.rows.push(Row { entry, section, alias: None, highlights: Vec::new() });
+                                view.rows.push(Row { entry, section, alias: None, matched: None, highlights: Vec::new() });
                             }
                             Zoned::Named(n) => {
                                 view.lines.push(Line::Action(view.actions.len()));

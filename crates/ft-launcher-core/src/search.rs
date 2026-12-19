@@ -28,7 +28,7 @@ pub struct SearchItem {
 
 impl SearchItem {
     fn names(&self) -> impl Iterator<Item = &IndexedName> {
-        std::iter::once(&self.entry.name).chain(self.aliases.iter().map(|a| &a.name))
+        std::iter::once(&self.entry.name).chain(self.aliases.iter().map(|a| &a.name)).chain(&self.entry.synonyms)
     }
 }
 
@@ -72,9 +72,11 @@ impl SearchSet {
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub entry: Arc<Entry>,
-    /// The alias the best match went through (REQ-34); `None` when it was the display name.
+    /// The user alias the best match went through (REQ-34).
     pub alias: Option<Box<str>>,
-    /// Highlights index the characters of the alias when `alias` is set, else of the display name.
+    /// The system synonym, distinct from editable aliases.
+    pub matched: Option<Box<str>>,
+    /// Highlights index the winning alias, synonym or display name.
     pub m: Match,
     /// The REQ-55 level used for sorting: 0 exact, 1 prefix, 2 word initials, 3 inner.
     pub class: u8,
@@ -110,7 +112,8 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
         if let Some((w, m)) = winner(q, item.names(), matcher) {
             hits.push(Hit {
                 entry: item.entry.clone(),
-                alias: (w > 0).then(|| item.aliases[w - 1].text.clone()),
+                alias: (1..=item.aliases.len()).contains(&w).then(|| item.aliases[w - 1].text.clone()),
+                matched: (w > item.aliases.len()).then(|| item.entry.synonyms[w - 1 - item.aliases.len()].display.clone()),
                 class: class(&m),
                 m,
                 learned: history.learned(&q.key, &item.entry.key),
@@ -148,7 +151,8 @@ struct Rank<'a> {
 /// never learned (03's REQ-305), after them by the order it was offered in.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Tie<'a> {
-    Key(&'a EntryKey),
+    Entry(&'a EntryKey),
+    Named(&'a EntryKey),
     Offered(usize),
 }
 
@@ -158,7 +162,7 @@ fn rank<'a>(m: &Match, class: u8, learned: (u32, u64), total: u32, name: &'a Ind
 
 impl Hit {
     fn rank(&self) -> Rank<'_> {
-        rank(&self.m, self.class, self.learned, self.total, &self.entry.name, Tie::Key(&self.entry.key))
+        rank(&self.m, self.class, self.learned, self.total, &self.entry.name, Tie::Entry(&self.entry.key))
     }
 }
 
@@ -190,7 +194,7 @@ pub struct NamedHit<T = Named> {
 
 impl<T> NamedHit<T> {
     fn rank(&self) -> Rank<'_> {
-        rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], Tie::Key(&self.item.key))
+        rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], Tie::Named(&self.item.key))
     }
 }
 

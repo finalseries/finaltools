@@ -502,11 +502,15 @@ impl Harness {
         let mut m = Matcher::new();
         for r in &v.rows {
             assert_eq!(r.section, Section::Results, "{text:?}");
-            let name = match &r.alias {
-                Some(a) => IndexedName::new(a),
-                None => r.entry.name.clone(),
+            assert!(r.alias.is_none() || r.matched.is_none());
+            let name = match (&r.alias, &r.matched) {
+                (Some(a), _) => IndexedName::new(a),
+                (_, Some(s)) => r.entry.synonyms.iter().find(|n| n.display == *s).expect("known system synonym").clone(),
+                _ => r.entry.name.clone(),
             };
-            assert!(m.match_name(&q, &name).is_some(), "{text:?}: row {} is not a match", r.entry.name.display);
+            let hit = m.match_name(&q, &name).unwrap_or_else(|| panic!("{text:?}: row {} is not a match", r.entry.name.display));
+            assert_eq!(r.highlights, hit.highlights);
+            assert!(r.highlights.iter().all(|&i| i < name.char_count));
         }
         assert_eq!(v.selected, if v.rows.is_empty() { None } else { Some(0) }, "{text:?}");
         if v.rows.is_empty() {

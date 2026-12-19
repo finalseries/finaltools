@@ -9,6 +9,7 @@ pub mod persist;
 pub mod placement;
 pub mod search;
 pub mod session;
+mod system_names;
 pub mod settings;
 pub mod user;
 

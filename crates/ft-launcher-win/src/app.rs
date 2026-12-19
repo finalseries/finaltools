@@ -5198,24 +5198,41 @@ fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
     ]
 }
 
+/// An action line as the session shows it: a renamed built-in shows its new name, marked where the match falls in it.
 fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, Marked, char) {
-    let (mut name, second, glyph) = action_text(row);
-    if let Action::Named(n) = row.action {
-        name.text = session.named_display(n).into();
-    }
-    (name, second, glyph)
+    let name = match row.action {
+        Action::Named(n) => session.named_display(n).to_owned(),
+        _ => row.action.display().into_owned(),
+    };
+    labelled_action_text(row, name)
 }
 
-/// An action line's name, second line and glyph. The marks go where the match was: a named action found by another
-/// of its lookup names shows that name on the second line, marked; otherwise the name is marked and the second line
-/// is the target, or a named action's English name.
+#[cfg(test)]
 fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
+    labelled_action_text(row, row.action.display().into_owned())
+}
+
+/// Preserve the branded label when the winning lookup name is part of it.
+/// Otherwise show the alternate name itself so highlights always have a home.
+fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char) {
     let (target, glyph) = action_face(&row.action);
-    let name = row.action.display().into_owned();
-    match &row.matched {
-        Some(m) => (Marked { text: name, marks: Vec::new() }, Marked { text: m.to_string(), marks: row.highlights.clone() }, glyph),
-        None => (Marked { text: name, marks: row.highlights.clone() }, Marked { text: target, marks: Vec::new() }, glyph),
+    let marked = |text: String, byte: usize| {
+        let shift = text[..byte].chars().count() as u32;
+        let marks = row.highlights.iter().map(|i| i + shift).collect();
+        Marked { text, marks }
+    };
+    let Some(m) = row.matched.as_deref() else {
+        return (marked(name, 0), Marked::plain(target), glyph);
+    };
+    if matches!(row.action, Action::Named(_)) {
+        if let Some(pos) = name.find(m) {
+            return (marked(name, pos), Marked::plain(target), glyph);
+        }
+        if let Some(pos) = target.to_ascii_lowercase().find(&m.to_ascii_lowercase()) {
+            return (Marked::plain(name), marked(target, pos), glyph);
+        }
     }
+    (Marked::plain(name), marked(m.to_owned(), 0), glyph)
 }
 
 /// What the input window draws now, for a client area `height_px` high at `dpi`: the chip, the lines, and what the
@@ -5287,10 +5304,11 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let row = &v.rows[*r];
                 let e = &row.entry;
                 let detail = e.detail.clone();
-                let (name, second) = match &row.alias {
-                    Some(alias) => {
-                        let mut text = format!("别名：{alias}");
-                        let shift = "别名：".chars().count() as u32;
+                let (name, second) = match row.alias.as_ref().or(row.matched.as_ref()) {
+                    Some(term) => {
+                        let prefix = if row.alias.is_some() { "别名：" } else { "" };
+                        let mut text = format!("{prefix}{term}");
+                        let shift = prefix.chars().count() as u32;
                         if let Some(d) = &detail {
                             text.push_str("  ·  ");
                             text.push_str(d);
@@ -7410,6 +7428,38 @@ mod tests {
         assert_eq!((second.text.as_str(), second.marks.as_slice()), ("Restart", &[][..]));
     }
 
+    #[test]
+    fn branded_action_labels_keep_their_highlights() {
+        for (action, term, count, line, offset) in
+            [(Named::Settings, "设置", 2, 0, 11), (Named::Settings, "Settings", 7, 1, 11), (Named::Quit, "退出", 2, 0, 0), (Named::Quit, "quit", 4, 1, 0)]
+        {
+            let row = ActionRow { action: Action::Named(action), section: Section::Results, matched: Some(term.into()), highlights: (0..count).collect() };
+            let (name, second, _) = action_text(&row);
+            assert_eq!(name.text, action.row().display);
+            assert_eq!(second.text, action.row().english());
+            let lines = [name, second];
+            assert_eq!(lines[line].marks, (offset..offset + count).collect::<Vec<_>>());
+            assert!(lines[1 - line].marks.is_empty());
+            for l in lines {
+                assert!(l.marks.iter().all(|&i| (i as usize) < l.text.chars().count()));
+            }
+        }
+    }
+
+    /// A renamed built-in found by its original name: the marks sit on that name inside the shown label.
+    #[test]
+    fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
+        let (mut s, _) = shown_session();
+        s.replace_extensions([], Some("系统截图工具"));
+        let original = Named::Screenshot.row().display;
+        let count = original.chars().count() as u32;
+        let row = ActionRow { action: Action::Named(Named::Screenshot), section: Section::Results, matched: Some(original.into()), highlights: (0..count).collect() };
+        let (name, _, _) = displayed_action(&s, &row);
+        assert_eq!(name.text, "系统截图工具");
+        let marked: String = name.marks.iter().map(|&i| name.text.chars().nth(i as usize).unwrap()).collect();
+        assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
+    }
+
     /// A configured engine's name is the user's text too: the failure notice clips it as it clips an address.
     #[test]
     fn a_web_search_failure_clips_the_engine_name() {
@@ -7470,7 +7520,7 @@ mod tests {
         let mut shown = "mock 你好".to_string();
         boxed(&mut shown, &s.handle(3, Event::TextChanged("mock 你好".into())), false);
         let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
-        assert!(p.open_row(0, s.text()));
+        assert!(p.open_row(0, s.text()).is_some());
         assert!(yield_panel(&mut s, &mut p).is_none(), "no step: the panel stays");
         assert!(p.is_open());
         let hotkey = ft_launcher_core::settings::Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x75 };
@@ -7501,7 +7551,7 @@ mod tests {
         let mut shown = "mock abc".to_string();
         boxed(&mut shown, &s.handle(3, Event::TextChanged("mock abc".into())), false);
         let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
-        assert!(p.open_row(0, s.text()));
+        assert!(p.open_row(0, s.text()).is_some());
         // Typed in the panel: the plug-in's input, not the session's.
         shown = "xyz".to_string();
         p.input(&shown);
@@ -7519,7 +7569,7 @@ mod tests {
     fn a_panel_keeps_the_window_through_a_deactivation() {
         let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
         assert!(deactivation_hides(p.is_open()), "no panel: the window hides as before");
-        assert!(p.open_row(0, "mock"));
+        assert!(p.open_row(0, "mock").is_some());
         assert!(!deactivation_hides(p.is_open()), "a panel open: it stays");
         p.close();
         assert!(deactivation_hides(p.is_open()), "the panel closed: it hides again");

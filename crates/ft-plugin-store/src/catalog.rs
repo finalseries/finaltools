@@ -28,15 +28,30 @@ pub struct Listing<'a> {
     pub standing: Standing,
 }
 
-/// Whether `entry` is found by `query`: a case-insensitive substring of its id, name, author, description or a
-/// keyword; an empty query finds everything.
+/// Short names and inferred terms use launcher matching. Keep prose searches linear.
 pub fn found(entry: &Entry, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    use ft_common::{
+        concepts::{plugin_phrases, plugin_synonyms},
+        han::simplify,
+        matcher::Matcher,
+        name::IndexedName,
+        text::Query,
+    };
+
+    let needle = simplify(query.trim()).to_lowercase();
+    let Some(q) = Query::parse(&needle) else { return true };
+    let mut matcher = Matcher::new();
+    let mut hit = |s: &str| matcher.match_name(&q, &IndexedName::new(&simplify(s))).is_some();
+    if hit(&entry.id)
+        || hit(&entry.name)
+        || entry.keywords.iter().any(|k| hit(k))
+        || simplify(&entry.author).to_lowercase().contains(&needle)
+        || simplify(&entry.description).to_lowercase().contains(&needle)
+    {
         return true;
     }
-    let hit = |s: &str| s.to_lowercase().contains(&q);
-    hit(&entry.id) || hit(&entry.name) || hit(&entry.author) || hit(&entry.description) || entry.keywords.iter().any(|k| hit(k))
+    let terms = plugin_synonyms(&entry.id, &entry.name, &entry.keywords, &entry.description);
+    terms.iter().chain(plugin_phrases(&terms)).any(|term| hit(term))
 }
 
 fn standing(entry: &Entry, installed: &[Plugin], broken: &[&str]) -> Standing {
@@ -105,6 +120,15 @@ mod tests {
 
     fn installed(list: &[(&str, &str)]) -> Vec<Plugin> {
         list.iter().map(|(id, v)| manifest::check(&Manifest { id: id.to_string(), version: v.to_string(), ..crate::package::tests::manifest() }).unwrap()).collect()
+    }
+
+    #[test]
+    fn localized_compression_search() {
+        let mut e = entries(&[("tinyimg", "1.0.0", 1)]).pop().unwrap();
+        e.name = "图片压缩".into();
+        for q in ["壓縮", "compress", "yasuo", "ys", "tpys", "圖片", "圖片壓縮", "nyim", "image compress"] {
+            assert!(found(&e, q), "{q}");
+        }
     }
 
     #[test]

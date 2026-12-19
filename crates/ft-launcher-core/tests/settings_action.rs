@@ -8,7 +8,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, Sc
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{Action, ActionOutcome, ActionSettings, Command, Effect, Event, Key, Pick, Section, Session, Tool};
 use ft_launcher_core::settings::Settings;
-use ft_launcher_core::user::UserData;
+use ft_launcher_core::user::{UserData, LEARN_AFTER};
 
 const AT: PlaceInput = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
 
@@ -128,15 +128,96 @@ fn settings_becomes_recent_and_can_be_pinned() {
     assert_eq!(h.s.user().pinned, [key()]);
 }
 
-/// 6.2: the action and a packaged app named 设置 tie on everything but their keys, and `action|settings` sorts first.
 #[test]
-fn settings_comes_before_the_windows_settings_app() {
-    let mut h = H::program(ActionSettings::default(), UserData::default(), vec![windows_settings_app()]);
-    for q in ["shezhi", "设置", "sz", "she", "设"] {
-        h.type_text(q);
+fn windows_settings_then_finaltools_before_third_party_settings() {
+    for display in ["设置", "設定", "Settings"] {
+        let windows = RawItem { display_name: display.into(), ..windows_settings_app() };
+        let dolby = RawItem { display_name: "Dolby Settings".into(), target: RawTarget::Packaged { app_id: "Dolby!App".into() }, ..windows_settings_app() };
+        let clock =
+            RawItem { display_name: "时钟".into(), target: RawTarget::Packaged { app_id: "Microsoft.WindowsAlarms!App".into() }, ..windows_settings_app() };
+        let mut h = H::program(ActionSettings::default(), UserData::default(), vec![dolby, clock, windows]);
+        for q in ["setting", "settings", "设置", "設定", "設置", "shezhi", "she", "设"] {
+            h.type_text(q);
+            let picks = h.picks();
+            assert!(picks[0].0.starts_with("app|windows.immersivecontrolpanel"), "{display} {q}: {picks:?}");
+            assert_eq!(picks[1].0, "action settings", "{display} {q}: {picks:?}");
+            if matches!(q, "setting" | "settings") {
+                assert_eq!(picks[2].0, "app|Dolby!App");
+            }
+        }
+        // 时钟 shares the initials and sorts first by length or folded name (REQ-55).
+        h.type_text("sz");
         let picks = h.picks();
-        assert_eq!(picks[0].0, "action settings", "{q}: {picks:?}");
-        assert!(picks[1].0.starts_with("app|"), "{q}: the app second: {picks:?}");
+        assert_eq!(picks[0].0, "app|Microsoft.WindowsAlarms!App", "{display}: {picks:?}");
+        assert!(picks[1].0.starts_with("app|windows.immersivecontrolpanel"), "{display}: {picks:?}");
+        assert_eq!(picks[2].0, "action settings", "{display}: {picks:?}");
+        for q in ["finaltools", "finaltools setting", "finaltools 设置", "preferences", "偏好设置"] {
+            h.type_text(q);
+            assert_eq!(h.picks()[0].0, "action settings", "{display} {q}");
+        }
+    }
+}
+
+#[test]
+fn req_55_exact_app_name_precedes_the_settings_prefix() {
+    let app = RawItem { display_name: "FinalTools".into(), target: RawTarget::Packaged { app_id: "FinalTools!App".into() }, ..windows_settings_app() };
+    let mut h = H::program(ActionSettings::default(), UserData::default(), vec![app]);
+    h.type_text("finaltools");
+    assert_eq!(h.picks()[0].0, "app|FinalTools!App");
+    assert_eq!(h.picks()[1].0, "action settings");
+}
+
+#[test]
+fn req_56_finaltools_settings_can_be_learned_ahead_of_windows_settings() {
+    let mut h = H::program(ActionSettings::default(), UserData::default(), vec![windows_settings_app()]);
+    h.type_text("setting");
+    assert_eq!(h.picks()[1].0, "action settings");
+    for _ in 0..LEARN_AFTER {
+        let index = h.picks().iter().position(|(p, _)| p == "action settings").unwrap();
+        for _ in 0..index {
+            h.ev(Event::KeyMade { key: Key::Down, composing: false, held: false, made: 0 });
+        }
+        let ticket = match h.enter()[..] {
+            [Effect::Tool { ticket, tool: Tool::Settings }] => ticket,
+            ref other => panic!("{other:?}"),
+        };
+        h.ev(Event::ToolOpened { hand_back: false });
+        h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+        h.ev(Event::Hotkey { focused: false, at: AT });
+        h.type_text("setting");
+    }
+    assert_eq!(h.s.user().history.learned("setting", &key()).0, LEARN_AFTER);
+    assert_eq!(h.picks()[0].0, "action settings");
+}
+
+#[test]
+fn localized_system_synonyms_are_searchable_but_never_aliases() {
+    for (id, queries) in [
+        ("Microsoft.WindowsCalculator_123!App", ["Calculator", "计算器", "計算機"]),
+        ("Microsoft.WindowsNotepad!App", ["Notepad", "记事本", "記事本"]),
+        ("Microsoft.Paint", ["Paint", "画图", "小畫家"]),
+        ("Microsoft.WindowsTerminal", ["Terminal", "终端", "終端機"]),
+        ("C:/Windows/System32/TaskMgr.EXE", ["Task Manager", "任务管理器", "工作管理員"]),
+        ("C:/WINDOWS/system32/control.exe", ["Control Panel", "控制面板", "控制台"]),
+        ("C:/Windows/explorer.exe", ["File Explorer", "文件资源管理器", "檔案總管"]),
+    ] {
+        let mut app = windows_settings_app();
+        app.display_name = "Localized".into();
+        if id.contains('/') {
+            app.source = SourceId::StartMenuUser;
+            app.file = Some("C:/Menu/app.lnk".into());
+            app.target = RawTarget::File { path: id.into(), arguments: String::new(), working_dir: String::new() };
+        } else {
+            app.target = RawTarget::Packaged { app_id: id.into() };
+        }
+        let mut h = H::program(ActionSettings::default(), UserData::default(), vec![app]);
+        for q in queries {
+            h.type_text(q);
+            let row = &h.s.view().rows[0];
+            assert_eq!(row.alias, None);
+            assert_eq!(row.matched.as_deref(), Some(q));
+            assert!(row.highlights.iter().all(|&i| (i as usize) < q.chars().count()));
+        }
     }
 }
 

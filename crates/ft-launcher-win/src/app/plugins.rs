@@ -6,10 +6,9 @@
 //! close) and hands it the person's input, the panel's events and the files dropped on the panel. The installed
 //! plug-ins come from the data folder's `plugins/<id>/` ([`Installed`]); the test builds add the mock ([`mock`]).
 //!
-//! **Rows.** While no panel is open, the first word typed is compared with every plug-in's keywords: a keyword it
-//! begins puts the plug-in's row at the top of the result area, the exact ones first; a keyword it equals selects the
-//! first row, so Enter opens the panel (and what follows the word on the line goes to the plug-in as its first
-//! input). At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). The rows and the
+//! **Rows.** Keywords, names, ids and bilingual terms can find a plug-in. Exact matches select the
+//! first row. A first-word match passes the rest to the plug-in, while a whole-name match consumes the line.
+//! At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). The rows and the
 //! session's picks make one column for the arrow keys ([`move_selection`]).
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
@@ -61,6 +60,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ft_common::concepts::{plugin_phrases, plugin_synonyms};
+use ft_common::han::simplify;
+use ft_common::matcher::{Form, Matcher, Tier};
+use ft_common::name::IndexedName;
+use ft_common::text::Query;
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_plugin_store::index::{self, Entry, Index};
@@ -495,16 +499,26 @@ const MAX_HELD: u64 = 2 * MAX_PAYLOAD as u64;
 const MAX_LOOKED: usize = 4096;
 const MAX_DROPPED: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchOn {
+    Keyword,
+    Name,
+    Alias,
+}
+
 /// A plug-in's row for the typed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
     /// Into [`Runtime::plugins`].
     pub index: usize,
-    /// The keyword the typed word begins.
+    pub on: MatchOn,
+    /// Only a match on the first word leaves input for the plug-in.
+    pub pass_rest: bool,
+    /// Keyword or alternate lookup term for the second line.
     pub keyword: String,
-    /// The typed word is the whole keyword.
+    /// An exact literal match selects the row.
     pub exact: bool,
-    /// The characters of the keyword the typed word covers.
+    /// Character offsets in the matched name or second-line term.
     pub marks: Vec<u32>,
 }
 
@@ -515,36 +529,50 @@ fn split_word(text: &str) -> (&str, &str) {
     (&text[..end], text[end..].trim_start())
 }
 
-/// The plug-ins whose keyword the first typed word begins, one row each: the plug-ins with a keyword the word equals
-/// first, then the others, each group in the plug-ins' order; an exact keyword is preferred among a plug-in's own.
-/// Case does not count. Nothing for an empty text.
+/// Keep the best match per plug-in. Ties keep declaration order within a plug-in
+/// and installation order across plug-ins.
 pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
-    let (word, _) = split_word(text);
-    if word.is_empty() {
-        return Vec::new();
-    }
-    let word: Vec<char> = word.chars().flat_map(char::to_lowercase).collect();
-    let mut found: Vec<Match> = plugins
-        .iter()
-        .enumerate()
-        .filter_map(|(index, p)| {
-            let mut best: Option<Match> = None;
-            for keyword in &p.keywords {
-                let lower: Vec<char> = keyword.chars().flat_map(char::to_lowercase).collect();
-                if lower.len() < word.len() || lower[..word.len()] != word[..] {
-                    continue;
-                }
-                let m = Match { index, keyword: keyword.clone(), exact: lower.len() == word.len(), marks: (0..word.len() as u32).collect() };
-                if best.as_ref().is_none_or(|b| !b.exact && m.exact) {
-                    best = Some(m);
+    let (word, rest) = split_word(text);
+    let Some(first) = Query::parse(&simplify(word)) else { return Vec::new() };
+    let whole = (!rest.is_empty()).then(|| Query::parse(&simplify(text.trim()))).flatten();
+    let mut matcher = Matcher::new();
+    let infer_first = first.chars.len() >= 2 || !first.key.is_ascii();
+    let mut found = Vec::new();
+    for (index, p) in plugins.iter().enumerate() {
+        let mut best = None;
+        let mut consider = |on: MatchOn, candidate: &str, query: &Query, pass_rest: bool| {
+            let Some(m) = matcher.match_name(query, &IndexedName::new(&simplify(candidate))) else { return };
+            let exact = m.tier == Tier::Exact && m.form == Form::Literal;
+            let rank = (!exact, on, m.tier, m.jumps, m.start, m.alt);
+            if best.as_ref().is_none_or(|(prev, _)| rank < *prev) {
+                let keyword = if on == MatchOn::Name { p.keywords.first().unwrap_or(&p.id).clone() } else { candidate.to_owned() };
+                best = Some((rank, Match { index, on, pass_rest, keyword, exact, marks: m.highlights }));
+            }
+        };
+        for kw in &p.keywords {
+            consider(MatchOn::Keyword, kw, &first, true);
+        }
+        consider(MatchOn::Name, &p.name, whole.as_ref().unwrap_or(&first), rest.is_empty());
+        consider(MatchOn::Alias, &p.id, &first, true);
+        if infer_first || whole.is_some() {
+            let terms = plugin_synonyms(&p.id, &p.name, &p.keywords, &p.description);
+            if let Some(q) = &whole {
+                for term in plugin_phrases(&terms).iter().chain(&terms) {
+                    consider(MatchOn::Alias, term, q, false);
                 }
             }
-            best
-        })
-        .collect();
-    // A stable sort: the exact ones first, the plug-ins' order kept inside each group.
-    found.sort_by_key(|m| !m.exact);
-    found
+            if infer_first {
+                for term in terms {
+                    consider(MatchOn::Alias, term, &first, true);
+                }
+            }
+        }
+        if let Some(hit) = best {
+            found.push(hit);
+        }
+    }
+    found.sort_by_key(|(rank, m)| (*rank, m.index));
+    found.into_iter().map(|(_, m)| m).collect()
 }
 
 /// How many plug-in rows show above the session's lines when `found` match and the placement has `max_lines`: at
@@ -1661,7 +1689,7 @@ impl Plugins {
         self.selected = selected;
     }
 
-    /// The text of the box is now this, typed or put there by the program: an exact keyword selects its plug-in's
+    /// The text of the box is now this, typed or put there by the program: an exact match selects its plug-in's
     /// row (the first, as the exact ones come first); anything else leaves the session's selection.
     pub fn text_changed(&mut self, text: &str) {
         self.selected = self.matches(text).first().filter(|m| m.exact).map(|_| 0);
@@ -1675,25 +1703,24 @@ impl Plugins {
             let Some(p) = self.runtime.plugins().get(m.index) else { continue };
             let (id, name) = (p.id.clone(), p.name.clone());
             let icon = self.icons.get(&id).cloned().flatten();
-            let shift = ROW_PREFIX.chars().count() as u32;
-            out.push(SceneLine::Row {
-                selected: self.selected == Some(j),
-                name: Marked::plain(name),
-                second: Some(Marked { text: format!("{ROW_PREFIX}{}", m.keyword), marks: m.marks.iter().map(|k| k + shift).collect() }),
-                flag: None,
-                icon,
-            });
+            let mut name = Marked::plain(name);
+            let mut second = Marked::plain(format!("{ROW_PREFIX}{}", m.keyword));
+            if m.on == MatchOn::Name {
+                name.marks = m.marks;
+            } else {
+                let shift = ROW_PREFIX.chars().count() as u32;
+                second.marks = m.marks.iter().map(|k| k + shift).collect();
+            }
+            out.push(SceneLine::Row { selected: self.selected == Some(j), name, second: Some(second), flag: None, icon });
         }
         out
     }
 
-    /// Opens the plug-in of row `row` of the rows for `text`, with what follows the keyword as its first input. The
-    /// plug-in starts on its own thread; the panel shows 正在打开插件… until its first tree. `false` when there is
-    /// no such row or its thread could not start.
-    pub fn open_row(&mut self, row: usize, text: &str) -> bool {
-        let Some(m) = self.matches(text).into_iter().nth(row) else { return false };
-        let rest = rest_of(text);
-        self.open_index(m.index, &rest)
+    /// Return the same initial input to the edit box that the plug-in receives.
+    pub fn open_row(&mut self, row: usize, text: &str) -> Option<String> {
+        let m = self.matches(text).into_iter().nth(row)?;
+        let input = if m.pass_rest { rest_of(text) } else { String::new() };
+        self.open_index(m.index, &input).then_some(input)
     }
 
     fn open_index(&mut self, index: usize, rest: &str) -> bool {
@@ -2485,16 +2512,89 @@ mod panel_tests {
         assert_eq!(matches(&plugins, ""), []);
         assert_eq!(matches(&plugins, "   "), []);
         let found = matches(&plugins, "Ti");
-        assert_eq!(found, [Match { index: 0, keyword: "tinyimg".into(), exact: false, marks: vec![0, 1] }]);
+        assert_eq!(found, [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "tinyimg".into(), exact: false, marks: vec![0, 1] }]);
         let found = matches(&plugins, "img a.png");
-        assert_eq!(found, [Match { index: 0, keyword: "img".into(), exact: true, marks: vec![0, 1, 2] }], "the exact keyword is preferred");
+        assert_eq!(
+            found,
+            [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "img".into(), exact: true, marks: vec![0, 1, 2] }],
+            "the exact keyword is preferred"
+        );
         assert_eq!(rest_of("img  a.png b.png"), "a.png b.png");
         assert_eq!(rest_of("img"), "");
         let found = matches(&plugins, "换");
-        assert_eq!(found, [Match { index: 1, keyword: "换算".into(), exact: false, marks: vec![0] }]);
-        assert_eq!(matches(&plugins, "con"), [Match { index: 1, keyword: "convert".into(), exact: false, marks: vec![0, 1, 2] }]);
+        assert_eq!(found, [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "换算".into(), exact: false, marks: vec![0] }]);
+        assert_eq!(
+            matches(&plugins, "con"),
+            [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "convert".into(), exact: false, marks: vec![0, 1, 2] }]
+        );
         assert_eq!(matches(&plugins, "tinyimgx"), [], "longer than the keyword");
         assert_eq!(matches(&plugins, "c").len(), 1);
+    }
+
+    #[test]
+    fn compression_matches_both_scripts_pinyin_and_english_with_visible_marks() {
+        let plugin = Plugin { name: "图片压缩".into(), ..plugin("tinyimg", &["tiny"]) };
+        let mut h = scripted_among(vec![plugin], Box::new(|_, _| Ok(vec![])));
+        for (q, exact, on) in [
+            ("compress", true, MatchOn::Alias),
+            ("comp", false, MatchOn::Alias),
+            ("壓縮", true, MatchOn::Alias),
+            ("压缩", true, MatchOn::Alias),
+            ("壓", false, MatchOn::Name),
+            ("yasuo", false, MatchOn::Alias),
+            ("ys", false, MatchOn::Alias),
+            ("tpys", false, MatchOn::Name),
+            ("圖片壓縮", true, MatchOn::Name),
+            ("image compress", true, MatchOn::Alias),
+            ("tinyimg", true, MatchOn::Alias),
+            ("nyim", false, MatchOn::Alias),
+        ] {
+            h.p.text_changed(q);
+            assert_eq!(h.p.selected(), exact.then_some(0), "{q}");
+            let hits = h.p.matches(q);
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].on, on, "{q}");
+            let lines = h.p.lines(q, MAX_ROWS);
+            let SceneLine::Row { name, second: Some(second), .. } = &lines[0] else { panic!("{q}") };
+            assert_eq!(name.text, "图片压缩");
+            assert_eq!(name.marks.is_empty(), on != MatchOn::Name);
+            assert_eq!(second.marks.is_empty(), on == MatchOn::Name);
+            for line in [name, second] {
+                assert!(line.marks.iter().all(|&i| (i as usize) < line.text.chars().count()), "{q}");
+            }
+        }
+        assert_eq!(h.p.open_row(0, "image compress").as_deref(), Some(""));
+        h.p.settle();
+        assert_eq!(*h.seen.lock().unwrap(), [Got::Open]);
+    }
+
+    #[test]
+    fn localized_keywords_and_names_only_forward_unconsumed_input() {
+        let tool = Plugin { name: "Text Assistant".into(), ..plugin("tool", &["翻譯"]) };
+        let mut h = scripted_among(vec![tool], Box::new(|_, _| Ok(vec![])));
+        for q in ["翻译", "翻譯", "fanyi", "fy", "translate"] {
+            assert_eq!(h.p.matches(q).len(), 1, "{q}");
+        }
+        assert_eq!(h.p.open_row(0, "翻译  hello world").as_deref(), Some("hello world"));
+        h.p.settle();
+        assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input("hello world".into())]);
+    }
+
+    #[test]
+    fn only_the_complete_multiword_name_selects_the_plugin_and_consumes_the_line() {
+        let tool = Plugin { name: "Text Assistant".into(), ..plugin("tool", &["helper"]) };
+        let mut h = scripted_among(vec![tool], Box::new(|_, _| Ok(vec![])));
+        for (query, exact) in [("text assist", false), ("Text Assistant", true)] {
+            let hit = &h.p.matches(query)[0];
+            assert_eq!(hit.on, MatchOn::Name);
+            assert_eq!(hit.exact, exact);
+            assert!(!hit.pass_rest);
+            h.p.text_changed(query);
+            assert_eq!(h.p.selected(), exact.then_some(0));
+        }
+        assert_eq!(h.p.open_row(0, "Text Assistant").as_deref(), Some(""));
+        h.p.settle();
+        assert_eq!(*h.seen.lock().unwrap(), [Got::Open]);
     }
 
     #[test]
@@ -2527,7 +2627,7 @@ mod panel_tests {
         assert_eq!(p.selected(), None, "a prefix selects nothing");
         p.text_changed("mock 你好");
         assert_eq!(p.selected(), Some(0), "the whole keyword selects the row");
-        assert!(p.open_row(0, "mock 你好"));
+        assert!(p.open_row(0, "mock 你好").is_some());
         assert!(p.is_open());
         assert_eq!(p.open_plugin().map(|x| x.id.as_str()), Some(mock::ID));
         p.settle();
@@ -2583,7 +2683,7 @@ mod panel_tests {
                 _ => Ok(Vec::new()),
             }),
         );
-        assert!(h.p.open_row(0, "bad"));
+        assert!(h.p.open_row(0, "bad").is_some());
         h.p.settle();
         assert!(h.p.panel_scene().is_some());
         h.p.input("x");
@@ -2605,7 +2705,7 @@ mod panel_tests {
             }
             Ok(vec![ui(node("r", Kind::Divider))])
         }));
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         let scene = h.p.panel_scene().expect("a panel");
         assert!(matches!(&scene.tree.root.kind, Kind::Text { text, .. } if text == STARTING), "{:?}", scene.tree);
         go.send(()).unwrap();
@@ -2626,7 +2726,7 @@ mod panel_tests {
         let mut h = scripted_among(plugins.to_vec(), Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))])));
         h.p.text_changed("tiny");
         assert_eq!(h.p.selected(), Some(0));
-        assert!(h.p.open_row(0, "tiny"));
+        assert!(h.p.open_row(0, "tiny").is_some());
         assert_eq!(h.p.open_plugin().map(|x| x.id.as_str()), Some("tiny"));
         h.p.close();
     }
@@ -2702,7 +2802,7 @@ mod panel_tests {
             Got::Event(pui::Event::Clicked { .. }) => Ok(vec![ui(bare())]),
             _ => Ok(Vec::new()),
         }));
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         let events = |seen: &Seen| seen.lock().unwrap().iter().filter(|m| matches!(m, Got::Event(_))).count();
         // Round 2, item 1: no settle between them. Every event below is made on the tree on screen, where go is
@@ -2775,7 +2875,7 @@ mod panel_tests {
         // Counted by its size when dropped: a file that was as large as the limit then.
         h.files.lock().unwrap().insert(FileId(50), Dropped { path: small.clone(), name: "s.bin".into(), size: MAX_READING });
         h.files.lock().unwrap().insert(FileId(51), Dropped { path: small.clone(), name: "s.bin".into(), size: 5 });
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         let answers = |seen: &Seen| seen.lock().unwrap().iter().filter_map(|m| if let Got::File { request, outcome, len } = m { Some((request.0, outcome.clone(), *len)) } else { None }).collect::<Vec<_>>();
         h.p.input("big");
@@ -2847,7 +2947,7 @@ mod panel_tests {
             Ok(out)
         }));
         h.pictures = pictures;
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         drop_on(&mut h.p, "drop", paths);
         let o = h.p.open.as_ref().unwrap();
@@ -2882,7 +2982,7 @@ mod panel_tests {
     #[test]
     fn closing_a_plugin_at_work_stops_it() {
         let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
-        assert!(p.open_row(0, "mock"));
+        assert!(p.open_row(0, "mock").is_some());
         p.settle();
         p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "busy".into() }));
         std::thread::sleep(Duration::from_millis(100));
@@ -2907,7 +3007,7 @@ mod panel_tests {
             },
             _ => Ok(vec![ui(node("r", Kind::Divider))]),
         }));
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         h.p.close();
         let took = threads_end(&h.p, CLOSE_GRACE + Duration::from_secs(5));
@@ -2916,7 +3016,7 @@ mod panel_tests {
 
         // A plug-in that closes at once ends at once.
         let mut h = scripted(Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))])));
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         h.p.close();
         let took = threads_end(&h.p, Duration::from_secs(5));
@@ -2929,7 +3029,7 @@ mod panel_tests {
     #[test]
     fn a_plugin_out_of_time_says_so_on_its_panel() {
         let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
-        assert!(p.open_row(0, "mock"));
+        assert!(p.open_row(0, "mock").is_some());
         p.settle();
         p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "timeout".into() }));
         assert!(!p.settle().closed, "the panel stays");
@@ -2998,7 +3098,7 @@ mod panel_tests {
             http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| None),
         };
         let mut p = Plugins::with_system(Box::new(mock::MockRuntime::new()), quiet(), system);
-        assert!(p.open_row(0, "mock"));
+        assert!(p.open_row(0, "mock").is_some());
         p.settle();
         let enabled = |p: &Plugins, id: &str| matches!(p.panel_scene().unwrap().tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. }));
         assert!(!enabled(&p, "write") && !enabled(&p, "reveal"), "nothing dropped, nothing written yet");
@@ -3097,7 +3197,7 @@ mod panel_tests {
         let data = spinning_plugin("spin-time");
         let limits = Limits { fuel_per_slice: 100_000, time_per_message: Duration::from_millis(300), ..Limits::default() };
         let mut p = Plugins::new(Box::new(Installed::scan(&data, limits)), quiet());
-        assert!(p.open_row(0, "spin"));
+        assert!(p.open_row(0, "spin").is_some());
         assert!(!p.settle().closed);
         assert!(p.is_open());
         assert_eq!(p.panel_scene().unwrap().notice, Some(Notice { text: TIMED_OUT.into(), level: Level::Error }));
@@ -3112,7 +3212,7 @@ mod panel_tests {
     fn closing_stops_a_spinning_plugin_in_the_host() {
         let data = spinning_plugin("spin-stop");
         let mut p = Plugins::new(Box::new(Installed::scan(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() })), quiet());
-        assert!(p.open_row(0, "spin"));
+        assert!(p.open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.alive.load(Ordering::Acquire), 1, "still spinning");
         p.close();
@@ -3219,7 +3319,7 @@ mod panel_tests {
         });
         let (seen_by_plugin, files, pictures): (Seen, FileMap, Pictures) = Default::default();
         let mut p = Plugins::with_system(Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen_by_plugin.clone(), files, pictures)), quiet(), loopback_system());
-        assert!(p.open_row(0, "p go"));
+        assert!(p.open_row(0, "p go").is_some());
         p.settle();
         let answers: Vec<Got> = seen_by_plugin.lock().unwrap().iter().filter(|g| matches!(g, Got::Http { .. })).cloned().collect();
         assert_eq!(answers.len(), 2, "both answered: {answers:?}");
@@ -3286,7 +3386,7 @@ mod panel_tests {
         });
         let (seen_by_plugin, files, pictures): (Seen, FileMap, Pictures) = Default::default();
         let mut p = Plugins::with_system(Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen_by_plugin.clone(), files, pictures)), quiet(), loopback_system());
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         answered(&mut p);
         began.recv_timeout(Duration::from_secs(20)).expect("the answer began");
         p.close();
@@ -3323,7 +3423,7 @@ mod panel_tests {
         });
         let (seen_by_plugin, files, pictures): (Seen, FileMap, Pictures) = Default::default();
         let mut p = Plugins::with_system(Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen_by_plugin.clone(), files, pictures)), quiet(), system);
-        assert!(p.open_row(0, "p many"));
+        assert!(p.open_row(0, "p many").is_some());
         answered(&mut p);
         let http = |s: &Seen| s.lock().unwrap().iter().filter_map(|g| if let Got::Http { request, outcome, .. } = g { Some((request.0, outcome.clone())) } else { None }).collect::<Vec<_>>();
         assert_eq!(http(&seen_by_plugin), [(MAX_REQUESTS as u32 + 1, HttpOutcome::Unreachable)], "the one past the limit, at once");
@@ -3405,7 +3505,7 @@ mod panel_tests {
         install(&data, "spin");
         install(&data, "stay");
         let mut p = Plugins::scanned_with(scan_of(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }), quiet(), loopback_system());
-        assert!(p.open_row(0, "stay"));
+        assert!(p.open_row(0, "stay").is_some());
         std::thread::sleep(Duration::from_millis(200));
         install(&data, "new");
         assert!(p.rescan());
@@ -3415,7 +3515,7 @@ mod panel_tests {
         p.close();
         threads_end(&p, Duration::from_secs(10));
 
-        assert!(p.open_row(0, "spin"));
+        assert!(p.open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.alive.load(Ordering::Acquire), 1, "spinning");
         std::fs::write(data.join("plugins").join(DISABLED_FILE), "spin
@@ -3519,7 +3619,7 @@ mod panel_tests {
         let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
         assert_eq!(row_names(&p, "spin"), ["Spin"]);
 
-        assert!(p.open_row(0, "spin"));
+        assert!(p.open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.alive.load(Ordering::Acquire), 1, "spinning");
         let before = told();
@@ -3535,7 +3635,7 @@ mod panel_tests {
         window_follows(&mut p, before);
         assert_eq!(row_names(&p, "spin"), ["Spin"], "switched on again");
 
-        assert!(p.open_row(0, "spin"));
+        assert!(p.open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         let before = told();
         act(PluginsAct::Remove("spin".into()));
@@ -3555,7 +3655,7 @@ mod panel_tests {
         store_over(&data);
         install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
         let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
-        assert!(p.open_row(0, "spin"));
+        assert!(p.open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         let before = told();
         install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
@@ -3564,7 +3664,7 @@ mod panel_tests {
         assert!(threads_end(&p, Duration::from_secs(10)) < Duration::from_secs(5), "the old one stopped at once");
         assert_eq!(row_names(&p, "spin"), ["Spin 2"]);
         assert_eq!(p.runtime.plugins().iter().find(|q| q.id == "spin").map(|q| q.version.to_string()), Some("0.2.0".to_string()));
-        assert!(p.open_row(0, "spin"), "the new version opens");
+        assert!(p.open_row(0, "spin").is_some(), "the new version opens");
         assert_eq!(p.open_plugin().map(|q| q.name.clone()), Some("Spin 2".to_string()));
         p.close();
         threads_end(&p, Duration::from_secs(10));
@@ -3600,7 +3700,7 @@ mod panel_tests {
         store_over(&data);
         install_package(&spinning_package("kw", "0.1.0", "Kw"), "Kw");
         let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
-        assert!(p.open_row(0, "kw"));
+        assert!(p.open_row(0, "kw").is_some());
         let before = told();
         act(PluginsAct::Keywords("kw".into(), Some(vec!["zz".into(), "图".into()])));
         let out = window_follows(&mut p, before);
@@ -3610,7 +3710,7 @@ mod panel_tests {
         threads_end(&p, Duration::from_secs(10));
         assert_eq!(row_names(&p, "zz"), ["Kw"]);
         assert_eq!(row_names(&p, "图"), ["Kw"]);
-        assert_eq!(row_names(&p, "kw"), Vec::<String>::new(), "the manifest's keyword no longer");
+        assert_eq!(p.matches("kw")[0].on, MatchOn::Name, "still searchable by name after replacing the keyword");
 
         let before = told();
         act(PluginsAct::Keywords("kw".into(), None));
@@ -3658,7 +3758,7 @@ mod panel_tests {
         store_over(&data);
         install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
         let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
-        assert!(p.borrow_mut().open_row(0, "spin"));
+        assert!(p.borrow_mut().open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.borrow().alive.load(Ordering::Acquire), 1, "spinning");
         let manifest = data.join("plugins").join("spin").join("plugin.json");
@@ -3696,7 +3796,7 @@ mod panel_tests {
         install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
         no_withdraw();
         assert_eq!(row_names(&p.borrow(), "spin"), Vec::<String>::new(), "withheld");
-        assert!(!p.borrow_mut().open_row(0, "spin"), "Enter opens nothing");
+        assert!(p.borrow_mut().open_row(0, "spin").is_none(), "Enter opens nothing");
         assert!(!p.borrow_mut().open_index(0, ""), "nor does its place in the list as it was read");
         assert!(!p.borrow().is_open());
         // The rescan started before the change: its list does not end the withholding.
@@ -3705,7 +3805,7 @@ mod panel_tests {
         // The window follows the store: the list read after the change.
         window_follows(&mut p.borrow_mut(), before);
         assert_eq!(row_names(&p.borrow(), "spin"), ["Spin 2"]);
-        assert!(p.borrow_mut().open_row(0, "spin"));
+        assert!(p.borrow_mut().open_row(0, "spin").is_some());
         assert_eq!(p.borrow().open_plugin().map(|q| q.version.to_string()), Some("0.2.0".to_string()));
         p.borrow_mut().close();
         threads_end(&p.borrow(), Duration::from_secs(10));
@@ -3750,7 +3850,7 @@ mod panel_tests {
         let installed = Installed::scan_with(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }, &Disabled::default());
         let (p, tasks) = Plugins::stepped(Box::new(Watched(Box::new(installed), seen.clone())), System::real(), None);
         let p = Rc::new(RefCell::new(p));
-        assert!(p.borrow_mut().open_row(0, "spin"));
+        assert!(p.borrow_mut().open_row(0, "spin").is_some());
         assert!(seen.lock().unwrap().is_empty(), "the opener has not run");
         let told_window = window_withdraws(&p, String::new);
         install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
@@ -3774,7 +3874,7 @@ mod panel_tests {
         store_over(&data);
         install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
         let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
-        assert!(p.borrow_mut().open_row(0, "spin"));
+        assert!(p.borrow_mut().open_row(0, "spin").is_some());
         std::thread::sleep(Duration::from_millis(300));
         let (list, folder) = (data.join("plugins").join(install::DISABLED), data.join("plugins").join("spin"));
         let seen = window_withdraws(&p, move || format!("listed:{} folder:{}", std::fs::read_to_string(&list).unwrap_or_default().lines().any(|l| l == "spin"), folder.is_dir()));
@@ -3809,7 +3909,7 @@ mod panel_tests {
                 },
                 _ => Ok(vec![ui(node("r", Kind::Divider))]),
             }));
-            assert!(h.p.open_row(0, "p"));
+            assert!(h.p.open_row(0, "p").is_some());
             h.p.settle();
             h.p.close();
             let t = Instant::now();
@@ -3854,7 +3954,7 @@ mod panel_tests {
         let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         p.close();
         assert_eq!(*seen.lock().unwrap(), [Got::Open], "the close waits for the plug-in's loop");
@@ -3998,7 +4098,7 @@ mod panel_tests {
                 let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
                 let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
                 let (mut p, tasks) = Plugins::stepped(runtime, system, None);
-                assert!(p.open_row(0, "p"));
+                assert!(p.open_row(0, "p").is_some());
                 run_dry(&mut p, &tasks, &mut |_, _| {});
                 assert!(p.open.as_ref().unwrap().tree.is_some());
                 p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() }));
@@ -4059,7 +4159,7 @@ mod panel_tests {
             })
         }));
         h.files.lock().unwrap().insert(FileId(1), Dropped { path: file.clone(), name: "f.bin".into(), size: 4096 });
-        assert!(h.p.open_row(0, "p"));
+        assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         h.p.input("go");
         let t = Instant::now();
@@ -4099,7 +4199,7 @@ mod panel_tests {
         };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         (p, tasks, seen)
     }
@@ -4224,7 +4324,7 @@ mod panel_tests {
         });
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         p.input("go");
         run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
@@ -4256,7 +4356,7 @@ mod panel_tests {
         };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         p.input("go");
         run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
@@ -4292,7 +4392,7 @@ mod panel_tests {
         });
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         // As if a write as large as the writes' limit were on its way: with the read, the whole is held.
         let write = p.open.as_ref().unwrap().books.take(Hold::Write, MAX_WRITING).unwrap();
@@ -4339,7 +4439,7 @@ mod panel_tests {
         let system = System { downloads: Arc::new(|| None), reveal: Arc::new(|_: &Path| {}), http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| None) };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         p.input("go");
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
@@ -4375,7 +4475,7 @@ mod panel_tests {
         });
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
         p.input("a");
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
@@ -4413,7 +4513,7 @@ mod panel_tests {
         });
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
-        assert!(p.open_row(0, "p"));
+        assert!(p.open_row(0, "p").is_some());
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
         p.poll();
         assert_eq!(p.pending, 0, "no decode started");
@@ -4804,7 +4904,7 @@ mod panel_tests {
             for _ in 0..80 {
                 match rng.below(13) {
                     0 if !p.is_open() => {
-                        if p.open_row(0, "p") {
+                        if p.open_row(0, "p").is_some() {
                             current = Some(sessions.load(Ordering::SeqCst));
                         }
                     }
